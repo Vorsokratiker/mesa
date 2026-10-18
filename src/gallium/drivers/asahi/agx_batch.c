@@ -5,6 +5,7 @@
  */
 
 #include <xf86drm.h>
+#include "util/os_time.h"
 #include "asahi/lib/agx_device_virtio.h"
 #include "asahi/lib/decode.h"
 #include "util/bitset.h"
@@ -127,6 +128,9 @@ agx_batch_init(struct agx_context *ctx,
 
    batch->apple9_render_initialized = false;
    batch->apple9_draw_count = 0;
+   batch->g15_prims = 0;
+   batch->g15_draws = 0;
+   batch->g15_uncounted = false;
 
    if (agx_batch_is_compute(batch)) {
       batch->cdm = agx_encoder_allocate(dev, false);
@@ -143,6 +147,7 @@ agx_batch_init(struct agx_context *ctx,
 
    batch->clear = 0;
    batch->apple9_color_reloaded = false;
+   batch->apple9_color_clear_launch = 0;
    batch->apple9_color_reload_launch = 0;
    batch->apple9_color_store_launch = 0;
    batch->draw = 0;
@@ -284,6 +289,9 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    agx_bo_unreference(dev, batch->cdm.bo);
    batch->apple9_render_initialized = false;
    batch->apple9_draw_count = 0;
+   batch->g15_prims = 0;
+   batch->g15_draws = 0;
+   batch->g15_uncounted = false;
    agx_pool_cleanup(&batch->pool);
    agx_pool_cleanup(&batch->pipeline_pool);
    agx_pool_cleanup(&batch->apple9_context_pool);
@@ -703,6 +711,9 @@ agx_add_sync(struct drm_asahi_sync *syncs, unsigned *count, uint32_t handle)
    };
 }
 
+/* ASAHI_G15_TIMING: set by agx_flush_batch. */
+uint64_t agx_g15_t_flush;
+
 #define MAX_ATTACHMENTS 16
 
 struct attachments {
@@ -728,6 +739,11 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_screen *screen = agx_screen(ctx->base.screen);
+
+   if (dev->g15_graphics && (!render || compute || batch->cdm.bo)) {
+      fprintf(stderr, "G15 graphics cannot submit compute or mixed commands\n");
+      abort();
+   }
 
    /* We allocate the worst-case sync array size since this won't be excessive
     * for most workloads
@@ -979,7 +995,14 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       .cmdbuf_size = cmdbuf.size,
    };
 
+   static int g15_timing = -1;
+   if (g15_timing < 0)
+      g15_timing = dev->g15_graphics && getenv("ASAHI_G15_TIMING") != NULL;
+   uint64_t t_in = g15_timing ? os_time_get_nano() : 0;
    int ret = dev->ops.submit(dev, &submit, &virt);
+   if (g15_timing)
+      fprintf(stderr, "G15M flush=%" PRIu64 " ioctl_in=%" PRIu64 " ioctl_out=%" PRIu64 "\n",
+              agx_g15_t_flush, t_in, os_time_get_nano());
 
    u_rwlock_rdunlock(&screen->destroy_lock);
 
@@ -995,6 +1018,22 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             "DRM_IOCTL_ASAHI_SUBMIT render failed: %m (%dx%d tile %dx%d layers %d samples %d)\n",
             c->width_px, c->height_px, c->utile_width_px, c->utile_height_px,
             c->layers, c->samples);
+         struct pipe_framebuffer_state *fb = &batch->key;
+         for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+            if (!fb->cbufs[i].texture)
+               continue;
+            struct agx_resource *r = agx_resource(fb->cbufs[i].texture);
+            fprintf(stderr, "  cbuf%u %s %ux%u level %u/%u tiling %d size 0x%" PRIx64
+                    " va 0x%" PRIx64 "\n", i, util_format_short_name(fb->cbufs[i].format),
+                    r->base.width0, r->base.height0, fb->cbufs[i].level,
+                    r->layout.levels, r->layout.tiling, (uint64_t)r->layout.size_B,
+                    agx_map_gpu(r));
+         }
+         if (fb->zsbuf.texture)
+            fprintf(stderr, "  zs %s depth 0x%" PRIx64 " stencil 0x%" PRIx64
+                    " zls 0x%" PRIx64 " pixels 0x%x\n",
+                    util_format_short_name(fb->zsbuf.format), (uint64_t)c->depth.base,
+                    (uint64_t)c->stencil.base, (uint64_t)c->zls_ctrl, c->isp_zls_pixels);
       }
 
       /* A failed submit has not published the timeline point allocated for

@@ -191,6 +191,22 @@ struct drm_asahi_params_global {
 	 * seconds, rather than hardcoding a particular firmware's rate.
 	 */
 	__u64 command_timestamp_frequency_hz;
+
+	/**
+	 * @usc_window_start: Extra VM_BIND window for USC code, entries and
+	 * tables, or 0. G15 fetches use a fixed 1-TiB base plus a 32-bit offset
+	 * regardless of queue usc_exec_base; this window is outside vm_start/end.
+	 */
+	__u64 usc_window_start;
+
+	/** @usc_window_end: End (exclusive) of the USC window, or 0. */
+	__u64 usc_window_end;
+
+	/** @render_context_start: G15 user VDM/PPP window start, or 0. */
+	__u64 render_context_start;
+
+	/** @render_context_end: End (exclusive) of the VDM/PPP window, or 0. */
+	__u64 render_context_end;
 };
 
 /**
@@ -806,6 +822,12 @@ enum drm_asahi_render_flags {
 	 * hazards. Requires @DRM_ASAHI_FEATURE_FRAGMENT_BARRIER.
 	 */
 	DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT = (1U << 3),
+
+	/*
+	 * J613 G15 (private): the render may give a tile list past byte 0x40
+	 * of a 128-byte chunk; the kernel serializes TA->3D and relinks it.
+	 */
+	DRM_ASAHI_RENDER_G15_LONG_LISTS = (1U << 27),
 
 	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.

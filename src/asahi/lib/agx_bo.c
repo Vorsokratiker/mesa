@@ -415,6 +415,12 @@ agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    if (bo->shim_cpu_epoch)
       *bo->shim_cpu_epoch = 0; /* Cache reuse must opt in again. */
    bo->label = label;
+   /* G15 multi-process diagnostic: ASAHI_G15_BO_LOG=1 prints every BO's VA
+    * range and label, to name the buffers near the GPU fault addresses. */
+   if (debug_get_bool_option("ASAHI_G15_BO_LOG", false))
+      fprintf(stderr, "asahi/g15 bo: va %#" PRIx64 "..%#" PRIx64 " size %#zx flags %#x %s\n",
+              (uint64_t)bo->va->addr, (uint64_t)(bo->va->addr + bo->size), (size_t)bo->size,
+              (unsigned)flags, label);
    if (getenv("AGX_BO_TRACE_LABELS"))
       fprintf(stderr, "AGX_BO_LABEL fd=%d handle=%u flags=%u size=%zu label=%s\n",
               dev->fd, bo->uapi_handle, bo->flags, bo->size, label);

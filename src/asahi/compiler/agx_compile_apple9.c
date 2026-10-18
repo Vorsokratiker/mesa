@@ -1495,6 +1495,22 @@ apple9_varying_index(const struct agx_apple9_varying_layout *layout,
 }
 
 static uint32_t
+apple9_center_perspective_reciprocal(struct apple9_dag_lower *lower)
+{
+   if (!lower->perspective_ready) {
+      uint32_t denominator = apple9_dag_emit(
+         lower, AGX_APPLE9_VIR_ITER, AGX_APPLE9_ENC_ITER, NULL, 0, 0);
+      uint32_t reciprocal = apple9_dag_emit(lower, AGX_APPLE9_VIR_FRCP,
+         AGX_APPLE9_ENC_FLOAT_SPECIAL, &denominator, 1, 3);
+      if (reciprocal == AGX_APPLE9_VREG_INVALID)
+         return reciprocal;
+      lower->perspective_reciprocal = reciprocal;
+      lower->perspective_ready = true;
+   }
+   return lower->perspective_reciprocal;
+}
+
+static uint32_t
 apple9_lower_interpolated_input(struct apple9_dag_lower *lower,
                                 nir_scalar scalar)
 {
@@ -1546,18 +1562,13 @@ apple9_lower_interpolated_input(struct apple9_dag_lower *lower,
                              at_position ? &position : NULL, at_position, index + 1);
    }
    uint32_t reciprocal;
-   if (at_position || !lower->perspective_ready) {
+   if (at_position) {
       uint32_t denominator = apple9_dag_emit(
-         lower, AGX_APPLE9_VIR_ITER, encoding,
-         at_position ? &position : NULL, at_position, 0);
+         lower, AGX_APPLE9_VIR_ITER, encoding, &position, 1, 0);
       reciprocal = apple9_dag_emit(lower, AGX_APPLE9_VIR_FRCP,
          AGX_APPLE9_ENC_FLOAT_SPECIAL, &denominator, 1, 3);
-      if (!at_position) {
-         lower->perspective_reciprocal = reciprocal;
-         lower->perspective_ready = true;
-      }
    } else {
-      reciprocal = lower->perspective_reciprocal;
+      reciprocal = apple9_center_perspective_reciprocal(lower);
    }
    uint32_t coefficient = apple9_dag_emit(
       lower, AGX_APPLE9_VIR_ITER, encoding,
@@ -4438,6 +4449,31 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          }
       }
    }
+   /* The center-perspective reciprocal is shared by all smooth inputs.
+    * Its first demand can be in one branch and a later demand in the merge.
+    * Define the cached value in the entry prologue, as with system values. */
+   if (lower.structured_cf && nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool needs_center_perspective = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
+               continue;
+            nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
+            needs_center_perspective |= bary &&
+               bary->intrinsic == nir_intrinsic_load_barycentric_pixel &&
+               (nir_intrinsic_interp_mode(bary) == INTERP_MODE_SMOOTH ||
+                nir_intrinsic_interp_mode(bary) == INTERP_MODE_NONE);
+         }
+      }
+      if (needs_center_perspective &&
+          apple9_center_perspective_reciprocal(&lower) == AGX_APPLE9_VREG_INVALID) {
+         *reason = "could not initialize Apple9 perspective interpolation";
+         goto fail;
+      }
+   }
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE) &&
        apple9_dag_system(&lower, (struct apple9_system_source){.selector = 0xc5}) ==
@@ -4762,6 +4798,8 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    out->info.apple9_reads_primitive_id = lower.reads_primitive_id;
    out->info.depth_layout = lower.writes_z ? FRAG_DEPTH_LAYOUT_ANY
                                           : FRAG_DEPTH_LAYOUT_UNCHANGED;
+   out->info.early_fragment_tests = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                                     nir->info.fs.early_fragment_tests;
    out->info.apple9_reads_point_coord = lower.reads_point_coord;
    out->info.apple9_writes_point_size = nir->info.stage == MESA_SHADER_VERTEX &&
       (nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ));
@@ -5313,6 +5351,23 @@ apple9_lower_rectangle(nir_builder *b, nir_instr *instr, UNUSED void *data)
    return true;
 }
 
+/* The state tracker expands external YUV sampling before driver compilation.
+ * Each remaining external sample is an ordinary normalized 2D plane fetch. */
+static bool
+apple9_lower_external_sampler(UNUSED nir_builder *b, nir_instr *instr,
+                              UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_EXTERNAL)
+      return false;
+
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   return true;
+}
+
 /* LOD queries use the texture unit's derivative and clamp machinery. The
  * hardware returns continuous LODs; GL additionally applies mip selection to
  * the first component. Bias goes through the normal sample-bias operand. */
@@ -5368,6 +5423,8 @@ agx_nir_lower_apple9_sampler_state(
    } while (optimized);
    nir_lower_samplers(nir);
    nir_opt_constant_folding(nir);
+   nir_shader_instructions_pass(nir, apple9_lower_external_sampler,
+                                nir_metadata_control_flow, NULL);
    nir_shader_instructions_pass(nir, apple9_lower_rectangle,
                                 nir_metadata_control_flow, NULL);
    const nir_lower_tex_options options = {
@@ -6682,6 +6739,10 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    if (!reason)
       reason = &unused_reason;
    memset(out, 0, sizeof(*out));
+   bool uses_discard = nir->info.stage == MESA_SHADER_FRAGMENT &&
+                       nir->info.fs.uses_discard;
+   bool writes_sample_mask = nir->info.stage == MESA_SHADER_FRAGMENT &&
+      (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
    if (reason)
       *reason = NULL;
    /* Legacy gl_FragColor broadcasts to each enabled draw buffer. */
@@ -6753,8 +6814,13 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    /* Use the same structured mask/loop model as compute. Continuations become
     * masked regions with one backedge before instruction selection. */
    nir_lower_continue_constructs(nir);
-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      if (nir->info.fs.early_fragment_tests) {
+         agx_nir_lower_discard_zs_emit(nir);
+         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      }
       apple9_collect_color(nir);
+   }
    /* As on Apple8, promote direct accesses to SSA, keep small arrays in
     * registers, and lower larger dynamically indexed arrays to scratch. */
    nir_lower_array_deref_of_vec(nir, nir_var_function_temp, NULL,
@@ -6922,7 +6988,11 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
       nir_shader_intrinsics_pass(nir, apple9_lower_clip_distance,
                                  nir_metadata_control_flow, (void *)&state);
    }
-   return apple9_compile_dag(nir, out, NULL, &varyings, reason);
+   if (!apple9_compile_dag(nir, out, NULL, &varyings, reason))
+      return false;
+   out->info.apple9_actual_discard = uses_discard || writes_sample_mask ||
+                                    (blend && blend[0].disabled_samples);
+   return true;
 }
 
 bool

@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "util/format/u_formats.h"
 
 #include "asahi/lib/agx_apple9_layout.h"
@@ -54,7 +56,9 @@ struct agx_apple9_render_stage {
    struct agx_apple9_texture_mapping texture_mapping;
    bool uses_texel_fetch;
    bool uses_discard;
+   bool actual_discard;
    bool writes_depth;
+   bool early_fragment_tests;
    bool reads_tile;
    bool disable_tri_merging;
 
@@ -71,6 +75,118 @@ struct agx_apple9_render_stage {
    bool reads_point_coord;
    uint8_t render_targets;
 };
+
+static inline bool
+agx_g15_graphics_stage_supported(const struct agx_apple9_render_stage *s,
+                                  bool fragment)
+{
+   if (!s)
+      return false;
+
+   /* Graphics roots carry API UBOs, vertex buffers and the private sysval
+    * buffer. Keep buffer stores and SSBOs outside the G15 graphics profile.
+    * The graphics compiler's image mask describes fragment block exports. */
+   bool resources = s->resource_count <= AGX_APPLE9_MAX_GRAPHICS_BUFFERS;
+   for (unsigned i = 0; resources && i < s->resource_count; ++i)
+      resources = s->resource_binding[i] <= AGX_APPLE9_GRAPHICS_SYSVAL_BINDING &&
+                  (!fragment || s->resource_binding[i] < 32 ||
+                   s->resource_binding[i] == AGX_APPLE9_GRAPHICS_SYSVAL_BINDING);
+   return s->binary && s->binary_size && s->publication_count_valid &&
+          s->preamble_size <= AGX_APPLE9_MAX_PREAMBLE_BYTES &&
+          !s->scratch_size && resources &&
+          !s->resource_ssbo_mask && !s->resource_write_mask &&
+          (fragment ||
+           (!s->texture_mask && !s->sampler_mask && !s->image_mask)) &&
+          s->varying_components <= AGX_APPLE9_MAX_VARYING_COMPONENTS &&
+          !s->apple9_linear_mask.lo && !s->apple9_linear_mask.hi &&
+          !s->apple9_flat_mask.lo && !s->apple9_flat_mask.hi &&
+          !s->actual_discard && (!s->uses_discard || s->writes_depth) &&
+          (fragment || !s->writes_depth) &&
+          !(s->writes_depth && s->early_fragment_tests) &&
+          !s->reads_tile && !s->apple9_reads_z && !s->reads_primitive_id &&
+          !s->writes_point_size && !s->writes_layer_viewport &&
+          !s->reads_point_coord &&
+          s->position_components == (fragment ? 0 : 4) &&
+          s->render_targets == (fragment ? 1 : 0);
+}
+
+static inline bool
+agx_g15_feature_allowed(const char *allow, const char *feature)
+{
+   if (!allow)
+      return false;
+   if (!strcmp(allow, "all"))
+      return true;
+
+   const size_t feature_len = strlen(feature);
+   for (const char *token = allow; *token;) {
+      const char *end = strchr(token, ',');
+      const size_t token_len = end ? (size_t)(end - token) : strlen(token);
+      if (token_len == feature_len && !strncmp(token, feature, feature_len))
+         return true;
+      if (!end)
+         break;
+      token = end + 1;
+   }
+   return false;
+}
+
+/* The G15 gate actually applied: fragment shaders that read the tile
+ * (blending, logic ops) are admitted unless ASAHI_G15_ALLOW names a list
+ * without blend (or none). Qualified discard and non-perspective
+ * interpolation and qualified vertex textures follow the same default-on
+ * policy. */
+static inline bool
+agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
+                               bool fragment)
+{
+   if (!s)
+      return false;
+
+   const char *allow = getenv("ASAHI_G15_ALLOW");
+   struct agx_apple9_render_stage t = *s;
+
+   if (t.reads_tile &&
+       (!allow || agx_g15_feature_allowed(allow, "blend")))
+      t.reads_tile = false;
+
+   if (t.actual_discard &&
+       (!allow || agx_g15_feature_allowed(allow, "discard"))) {
+      t.actual_discard = false;
+      t.uses_discard = false;
+   }
+
+   if ((t.apple9_linear_mask.lo || t.apple9_linear_mask.hi) &&
+       (!allow || agx_g15_feature_allowed(allow, "linear")))
+      t.apple9_linear_mask = (struct agx_apple9_interp_mask){0};
+
+   /* Texture and sampler tables are stage-generic in the Apple9 launch ABI.
+    * Keep vertex sampling opt-in until the exact-image hardware qualification
+    * is complete. Images remain outside the bounded graphics profile. */
+   if (!fragment && !t.image_mask &&
+       (t.texture_mask || t.sampler_mask) &&
+       (!allow || agx_g15_feature_allowed(allow, "vertex_texture"))) {
+      t.texture_mask = 0;
+      t.sampler_mask = 0;
+   }
+
+   /* G2 diagnostic only: one writable fragment SSBO at API binding zero.
+    * Clear only the gate copy; submission retains the real BO write mask. */
+   const char *progress = getenv("ASAHI_G15_FS_PROGRESS");
+   unsigned ssbo = t.resource_ssbo_mask;
+   bool one_ssbo = ssbo && !(ssbo & (ssbo - 1));
+   unsigned slot = one_ssbo ? __builtin_ctz(ssbo) : 32;
+   if (fragment && progress && !strcmp(progress, "1") &&
+       slot < t.resource_count && t.resource_binding[slot] == 0 &&
+       one_ssbo && t.resource_write_mask == ssbo &&
+       !t.texture_mask && !t.sampler_mask && !t.image_mask &&
+       !t.writes_depth && !t.actual_discard && !t.reads_tile) {
+      t.resource_ssbo_mask = 0;
+      t.resource_write_mask = 0;
+   }
+
+   return agx_g15_graphics_stage_supported(&t, fragment);
+}
 
 struct agx_apple9_render_pipeline {
    /* Vertex fetch is lowered into the API vertex program. */

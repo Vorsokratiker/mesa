@@ -167,6 +167,7 @@ struct agx_shader_info {
    uint32_t apple9_texture_mask, apple9_sampler_mask, apple9_image_mask;
    bool apple9_uses_texel_fetch;
    bool apple9_uses_discard;
+   bool apple9_actual_discard;
 
    union agx_varyings varyings;
 

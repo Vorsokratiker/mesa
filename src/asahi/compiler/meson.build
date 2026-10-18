@@ -110,6 +110,42 @@ libasahi_compiler = static_library(
 
 if with_tests or with_tools.contains('drm-shim')
   executable(
+    'agx_apple9_fs_progress_fixture',
+    files('test/apple9-fs-progress-fixture.c'),
+    c_args : [no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
+
+  executable(
+    'agx_apple9_depth_fixtures',
+    files('test/apple9-depth-fixtures.c'),
+    c_args : [no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
+
+  executable(
+    'agx_apple9_runtime_fixtures',
+    files('test/apple9-runtime-fixtures.c'),
+    c_args : [no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
+
+  executable(
+    'agx_apple9_write1337',
+    files('test/apple9-write1337.c'),
+    c_args : [no_override_init_args],
+    gnu_symbol_visibility : 'hidden',
+    dependencies : [idep_nir, idep_mesautil],
+    link_with : [libasahi_compiler],
+  )
+
+  executable(
     'agx_apple9_tiny_tool',
     files('test/apple9-tiny-tool.c'),
     c_args : [no_override_init_args],

@@ -80,15 +80,16 @@ store_shader(enum tool_program program, unsigned first, unsigned second)
 
 static nir_shader *
 render_shader(bool fragment, bool constant, bool perspective, bool small,
-              bool alternate)
+              bool alternate, bool linear, bool discard)
 {
    nir_builder b = nir_builder_init_simple_shader(
       fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX, &agx_nir_options,
       "apple9_render_tool");
    nir_def *color;
    if (fragment) {
-      nir_def *bary =
-         nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *bary = nir_load_barycentric_pixel(
+         &b, 32,
+         .interp_mode = linear ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH);
       color = nir_load_interpolated_input(
          &b, 3, 32, bary, nir_imm_int(&b, 0),
          .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
@@ -106,6 +107,8 @@ render_shader(bool fragment, bool constant, bool perspective, bool small,
                             nir_imm_float(&b, 1))
                  : nir_vec4(&b, nir_fmul(&b, r, r), nir_fadd_imm(&b, g, 0.125),
                             nir_fmul_imm(&b, blue, 0.5), nir_imm_float(&b, 1));
+      if (discard)
+         nir_demote_if(&b, nir_flt_imm(&b, r, 0.5));
       nir_store_output(
          &b, color, nir_imm_int(&b, 0), .write_mask = 15,
          .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
@@ -174,7 +177,7 @@ usage:
       fprintf(stderr, "       %s OUTPUT vertex|vertex-w|vertex-small\n",
               argv[0]);
       fprintf(stderr,
-              "       %s OUTPUT fragment|fragment-alt|fragment-constant\n",
+              "       %s OUTPUT fragment|fragment-alt|fragment-constant|fragment-linear|fragment-discard\n",
               argv[0]);
       fprintf(stderr, "       %s OUTPUT dag\n", argv[0]);
       fprintf(stderr, "       %s OUTPUT select-dag\n", argv[0]);
@@ -188,11 +191,13 @@ usage:
    bool perspective = argc == 3 && !strcmp(argv[2], "vertex-w");
    bool small = argc == 3 && !strcmp(argv[2], "vertex-small");
    bool alternate = argc == 3 && !strcmp(argv[2], "fragment-alt");
+   bool linear = argc == 3 && !strcmp(argv[2], "fragment-linear");
+   bool discard = argc == 3 && !strcmp(argv[2], "fragment-discard");
    bool vertex =
       perspective || small || (argc == 3 && !strcmp(argv[2], "vertex"));
    bool constant = argc == 3 && !strcmp(argv[2], "fragment-constant");
-   bool fragment =
-      alternate || constant || (argc == 3 && !strcmp(argv[2], "fragment"));
+   bool fragment = alternate || constant || linear || discard ||
+                   (argc == 3 && !strcmp(argv[2], "fragment"));
    if (vertex || fragment) {
    } else if (argc == 3 && strcmp(argv[2], "gid") == 0) {
       program = TOOL_PROGRAM_GLOBAL_ID;
@@ -220,8 +225,11 @@ usage:
 
    nir_shader *nir =
       vertex || fragment
-         ? render_shader(fragment, constant, perspective, small, alternate)
+         ? render_shader(fragment, constant, perspective, small, alternate,
+                         linear, discard)
          : store_shader(program, first, second);
+   if (fragment)
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    struct agx_shader_part compiled = {0};
    struct agx_apple9_compute_profile profile = {0};
    const char *reason = NULL;
@@ -259,7 +267,14 @@ usage:
    for (unsigned i = 0; i < profile.resource_binding_count; ++i)
       fprintf(stderr, "%sarg%u=b%u", i ? "," : "", i,
               profile.resource_binding[i]);
-   fprintf(stderr, ")\n");
+   fprintf(stderr,
+           "; linear=%u flat=%u actual_discard=%u uses_discard=%u)\n",
+           compiled.info.apple9_linear_mask.lo != 0 ||
+              compiled.info.apple9_linear_mask.hi != 0,
+           compiled.info.apple9_flat_mask.lo != 0 ||
+              compiled.info.apple9_flat_mask.hi != 0,
+           compiled.info.apple9_actual_discard,
+           compiled.info.apple9_uses_discard);
    free(compiled.binary);
    ralloc_free(nir);
    return EXIT_SUCCESS;

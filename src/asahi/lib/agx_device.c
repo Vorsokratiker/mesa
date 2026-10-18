@@ -6,6 +6,8 @@
  */
 
 #include "agx_device.h"
+#include "agx_g15_compute.h"
+#include "agx_g15_graphics.h"
 #include "agx_apple9_layout.h"
 #include <inttypes.h>
 #include "clc/asahi_clc.h"
@@ -551,12 +553,39 @@ agx_open_device(void *memctx, struct agx_device *dev)
       drmFreeVersion(version);
    }
 
+   memset(&dev->params, 0, sizeof(dev->params));
    params_size = dev->ops.get_params(dev, &dev->params, sizeof(dev->params));
    if (params_size <= 0) {
       assert(0);
       return false;
    }
-   assert(params_size >= sizeof(dev->params));
+   const char *g15_opt = getenv("ASAHI_G15_COMPUTE");
+   const char *g15_graphics_opt = getenv("ASAHI_G15_GRAPHICS");
+   bool compute_requested = g15_opt && strcmp(g15_opt, "1") == 0;
+   if (!agx_g15_graphics_select(&dev->params, params_size,
+                               g15_graphics_opt && strcmp(g15_graphics_opt, "1") == 0,
+                               compute_requested, dev->is_virtio,
+                               &dev->g15_graphics) ||
+       (!dev->g15_graphics &&
+        !agx_g15_compute_select(&dev->params, params_size,
+                               g15_opt && strcmp(g15_opt, "1") == 0,
+                               dev->is_virtio, &dev->g15_compute))) {
+      fprintf(stderr, "G15 requires exactly one explicit compute/graphics mode "
+                      "and its complete window contract\n");
+      return false;
+   }
+
+   /* The G15 kernel refuses SUBMIT from a client that has not opted in to
+    * its experimental contract (DRM_IOCTL_ASAHI_G15_OPT_IN, private UAPI). */
+   if ((dev->g15_graphics || dev->g15_compute) && !dev->is_virtio) {
+      struct {
+         uint32_t version, flags;
+      } opt_in = {.version = 1};
+      if (drmIoctl(dev->fd, DRM_IOW(DRM_COMMAND_BASE + 13, opt_in), &opt_in)) {
+         fprintf(stderr, "G15 opt-in failed: %s\n", strerror(errno));
+         return false;
+      }
+   }
 
    assert(dev->params.gpu_generation >= 13);
    const char *variant = " Unknown";
@@ -611,7 +640,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * for the complete 4-GiB heap there, so use the hardware address directly
     * instead of requiring a kernel-side alias.
     */
-   if (fixed_apple9_usc_base) {
+   if (fixed_apple9_usc_base || dev->g15_compute || dev->g15_graphics) {
       dev->shader_base = 1ull << 40;
    } else {
       // Put the USC heap at the bottom of the user address space, 4GiB aligned
@@ -633,12 +662,16 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * so this is a Mesa compatibility guard, not a hardware address limit.
     * Executable/AGX_BO_LOW_VA allocations still use usc_heap.
     */
-   uint64_t user_start = fixed_apple9_usc_base
+   uint64_t user_start = (dev->g15_compute || dev->g15_graphics)
+                            ? default_shader_base + shader_size
+                            : fixed_apple9_usc_base
                             ? default_shader_base
                             : dev->shader_base + shader_size;
 
-   assert(dev->shader_base >= dev->params.vm_start);
-   assert(dev->shader_base + shader_size < dev->params.vm_end);
+   if (!dev->g15_compute && !dev->g15_graphics) {
+      assert(dev->shader_base >= dev->params.vm_start);
+      assert(dev->shader_base + shader_size < dev->params.vm_end);
+   }
    assert(user_start < dev->params.vm_end);
 
    dev->agxdecode = agxdecode_new_context(dev->shader_base);
@@ -716,7 +749,24 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    simple_mtx_init(&dev->vma_lock, mtx_plain);
    util_vma_heap_init(&dev->main_heap, user_start, user_size);
-   util_vma_heap_init(&dev->usc_heap, dev->shader_base, shader_size);
+
+   /* G15 multi-process diagnostic: ASAHI_G15_VA_SKEW=<bytes> reserves that
+    * much at the top of the main heap (allocations come from the top), so
+    * this process's buffers sit lower than another process's and a GPU fault
+    * address identifies which process's memory it names. */
+   if (dev->g15_graphics || dev->g15_compute) {
+      uint64_t skew = debug_get_num_option("ASAHI_G15_VA_SKEW", 0);
+      if (skew) {
+         skew = ALIGN_POT(skew, AIL_PAGESIZE);
+         uint64_t hole = util_vma_heap_alloc(&dev->main_heap, skew, AIL_PAGESIZE);
+         fprintf(stderr, "asahi/g15: VA skew %#" PRIx64 " reserved at %#" PRIx64 "\n", skew, hole);
+      }
+   }
+   uint64_t usc_start = (dev->g15_compute || dev->g15_graphics) ? dev->params.usc_window_start
+                                        : dev->shader_base;
+   uint64_t usc_size = (dev->g15_compute || dev->g15_graphics)
+                         ? dev->params.usc_window_end - usc_start : shader_size;
+   util_vma_heap_init(&dev->usc_heap, usc_start, usc_size);
    /* The low 64 MiB contain existing fixed context/firmware aliases. The
     * kernel owns the top of this aperture on native G16. PPP and VDM records
     * occupy the remaining interval and are retained by their submitting batch.
@@ -725,8 +775,16 @@ agx_open_device(void *memctx, struct agx_device *dev)
    uint64_t context_end =
       MIN2(vm_create.kernel_start,
            AGX_APPLE9_RENDER_CONTEXT_BASE + (1ull << 32));
+   if (dev->g15_graphics) {
+      context_start = dev->params.render_context_start;
+      context_end = dev->params.render_context_end;
+      if (context_end > user_start || context_end > vm_create.kernel_start ||
+          context_start >= context_end)
+         return false;
+   }
    util_vma_heap_init(&dev->context_heap, context_start,
-                      fixed_apple9_usc_base ? context_end - context_start : 0);
+                      (fixed_apple9_usc_base || dev->g15_graphics)
+                         ? context_end - context_start : 0);
    dev->context_heap.alloc_high = false;
 
    /* The compact Apple9 entry arena must start at the USC base. Allocate
@@ -734,7 +792,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * use the remaining 4-GiB aperture. Resource tables use full addresses.
     * Older generations retain Mesa's usual high-to-low allocation policy.
     */
-   if (dev->params.gpu_generation >= 16)
+   if (dev->params.gpu_generation >= 16 || dev->g15_compute || dev->g15_graphics)
       dev->usc_heap.alloc_high = false;
 
    dev->vm_id = vm_create.vm_id;
@@ -771,10 +829,56 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    /* Apple9 GPUs require their generation-specific graphics path. */
    dev->apple9_direct_render =
-      dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G17P;
+      dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G17P || dev->g15_graphics;
    dev->apple9_trace = agx_apple9_trace_enabled();
+   const char *mesa_eot = getenv("ASAHI_G15_MESA_EOT");
+   /* Mesa's own background and end-of-tile programs and the extra target
+    * formats are the default; ASAHI_G15_MESA_EOT=0, ASAHI_G15_MESA_BG=0 or
+    * ASAHI_G15_FORMATS=0 falls back to the bridge bundle's programs. */
+   dev->g15_mesa_eot = dev->g15_graphics && !(mesa_eot && !strcmp(mesa_eot, "0"));
+   const char *mesa_bg = getenv("ASAHI_G15_MESA_BG");
+   dev->g15_mesa_bg = dev->g15_graphics && !(mesa_bg && !strcmp(mesa_bg, "0"));
+   const char *formats = getenv("ASAHI_G15_FORMATS");
+   dev->g15_formats = dev->g15_mesa_bg && dev->g15_mesa_eot &&
+                      !(formats && !strcmp(formats, "0"));
+   const char *g15_stencil = getenv("ASAHI_G15_STENCIL");
+   /* Default on (stencil stored and loaded; the kernel's g15_render_stencil);
+    * ASAHI_G15_STENCIL=0 keeps stencil in tile memory only. */
+   dev->g15_stencil = dev->g15_graphics && !(g15_stencil && !strcmp(g15_stencil, "0"));
+   const char *g15_mips = getenv("ASAHI_G15_MIPS");
+   /* Default on: exact on hardware for every level up to 4096x4096, and the
+    * full glmark2 run is clean with it (n6mips2-*). */
+   dev->g15_mips = dev->g15_graphics && !(g15_mips && !strcmp(g15_mips, "0"));
+   const char *g15_depthonly = getenv("ASAHI_G15_DEPTHONLY");
+   /* Default on: exact at 128..2560x1664 with Z32F and Z16 (n6big2). */
+   dev->g15_depthonly = dev->g15_graphics && !(g15_depthonly && !strcmp(g15_depthonly, "0"));
+   const char *g15_z16 = getenv("ASAHI_G15_Z16");
+   /* Default on: depth modes exact against llvmpipe at 128..2560x1664
+    * (n6-z16); ASAHI_G15_Z16=0 refuses Z16 targets. */
+   dev->g15_z16 = dev->g15_graphics && !(g15_z16 && !strcmp(g15_z16, "0"));
+   const char *mesa_partial = getenv("ASAHI_G15_MESA_PARTIAL");
+   /* The built-in G15 profile has no executable partial-render programs.
+    * Use Mesa's reload/store helpers by default; 0 keeps the captured
+    * programs for diagnostics with an installed bridge bundle. */
+   dev->g15_mesa_partial =
+      dev->g15_graphics && !(mesa_partial && !strcmp(mesa_partial, "0"));
+   const char *batch_prims = getenv("ASAHI_G15_BATCH_PRIMS");
+   /* No cap by default: with the kernel's Fragment 0x15021 bit 0 clear and
+    * Mesa's partial programs, uncapped glmark2 runs every scene with 0
+    * errors (score 468 against 91 at 32 primitives, f1fix-001330), and one
+    * 262,144-triangle render retires four exact partials (f2grid-005247).
+    * ASAHI_G15_BATCH_PRIMS=N caps renders at N primitives (diagnostics). */
+   dev->g15_batch_prims = batch_prims ? atoi(batch_prims) : 0;
+   const char *batch_draws = getenv("ASAHI_G15_BATCH_DRAWS");
+   /* No cap either; ASAHI_G15_BATCH_DRAWS=N ends a render after N draws. */
+   dev->g15_batch_draws = batch_draws ? atoi(batch_draws) : 0;
+   const char *long_list_prims = getenv("ASAHI_G15_LONG_LIST_PRIMS");
+   /* 50: 50 full-target triangles keep every tile list within byte 0x40 at
+    * 1280..2560 wide; 51 cross it. */
+   dev->g15_long_list_prims = long_list_prims ? atoi(long_list_prims) : 50;
 
-   if (dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G17P) {
+   if (dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G17P ||
+       dev->g15_compute || dev->g15_graphics) {
       simple_mtx_init(&dev->apple9_entry_lock, mtx_plain);
       util_vma_heap_init(&dev->apple9_entry_heap, AGX_APPLE9_ENTRY_HEADER_SIZE,
                         AGX_APPLE9_ENTRY_ARENA_SIZE - AGX_APPLE9_ENTRY_HEADER_SIZE);
@@ -787,7 +891,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
                        AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK |
                           AGX_BO_READONLY, "Apple9 shader entries");
       if (!dev->apple9_entries ||
-          dev->apple9_entries->va->addr != dev->shader_base) {
+          dev->apple9_entries->va->addr != usc_start) {
          fprintf(stderr, "Failed to reserve compact Apple9 shader entries\n");
          return false;
       }
@@ -851,7 +955,8 @@ agx_close_device(struct agx_device *dev)
    agx_bo_unreference(dev, dev->scratch_bo);
    u_printf_destroy(&dev->printf);
    agx_bo_cache_evict_all(dev);
-   if (dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G17P) {
+   if (dev->chip == AGX_CHIP_G16G || dev->chip == AGX_CHIP_G17P ||
+       dev->g15_compute || dev->g15_graphics) {
       util_vma_heap_finish(&dev->apple9_entry_heap);
       simple_mtx_destroy(&dev->apple9_entry_lock);
    }
@@ -871,7 +976,13 @@ agx_create_command_queue(struct agx_device *dev,
                          enum drm_asahi_priority priority)
 {
 
-   if (dev->debug & AGX_DBG_1QUEUE) {
+   /* G15: every context shares one kernel queue. The kernel places each render
+    * queue's TVB blocks at the profile's fixed VAs, so a second queue in the
+    * same VM fails with EBUSY (Hyprland opens two contexts); G15 runs one job
+    * at a time anyway. */
+   bool one_queue = (dev->debug & AGX_DBG_1QUEUE) || dev->g15_graphics;
+
+   if (one_queue) {
       // Abuse this lock for this, it's debug only anyway
       simple_mtx_lock(&dev->vma_lock);
       if (dev->queue_id) {
@@ -893,7 +1004,7 @@ agx_create_command_queue(struct agx_device *dev,
       assert(0);
    }
 
-   if (dev->debug & AGX_DBG_1QUEUE) {
+   if (one_queue) {
       dev->queue_id = queue_create.queue_id;
       simple_mtx_unlock(&dev->vma_lock);
    }
@@ -904,7 +1015,7 @@ agx_create_command_queue(struct agx_device *dev,
 int
 agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id)
 {
-   if (dev->debug & AGX_DBG_1QUEUE)
+   if ((dev->debug & AGX_DBG_1QUEUE) || dev->g15_graphics)
       return 0;
 
    struct drm_asahi_queue_destroy queue_destroy = {
@@ -1084,7 +1195,7 @@ agx_gather_device_key(struct agx_device *dev)
                    dev->params.num_dies > 1;
 
    return (struct agx_device_key){
-      .shader_isa = dev->params.gpu_generation >= 16
+      .shader_isa = dev->params.gpu_generation >= 16 || dev->g15_compute || dev->g15_graphics
                        ? AGX_SHADER_ISA_APPLE9
                        : AGX_SHADER_ISA_APPLE8,
       .needs_g13x_coherency = u_tristate_make(g13x_coh),

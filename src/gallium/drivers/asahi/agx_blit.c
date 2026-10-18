@@ -920,7 +920,10 @@ agx_apple9_reload_color(struct agx_batch *batch)
       entry = _mesa_hash_table_insert(r->shaders, saved_key, fs);
    }
    struct hash_entry *store_entry = NULL;
-   {
+   /* G15 keeps the bridge bundle's end-of-tile store unless Mesa's is
+    * selected; the background reload is always Mesa's. */
+   struct agx_device *dev = agx_device(pctx->screen);
+   if (!dev->g15_graphics || dev->g15_mesa_eot || dev->g15_mesa_partial) {
       struct agx_color_reload_key store_key = key;
       store_key.store = true;
       store_entry = _mesa_hash_table_search(r->shaders, &store_key);
@@ -1029,6 +1032,36 @@ agx_apple9_reload_color(struct agx_batch *batch)
    util_blitter_restore_render_cond(r->blitter);
    util_blitter_unset_running_flag(r->blitter);
    pctx->set_active_query_state(pctx, queries);
+   return emitted;
+}
+
+bool
+agx_apple9_clear_color(struct agx_batch *batch,
+                       const union pipe_color_union *color)
+{
+   struct agx_context *ctx = batch->ctx;
+
+   if (!color)
+      return false;
+
+   /* Compile the ordinary Mesa clear draw against this batch's render target,
+    * but retain only its fragment launch. The background dispatcher invokes
+    * that launch once per tile, so emitting its full-screen primitive here
+    * would clear the target twice and mark every tile nonempty. */
+   agx_blitter_save(ctx, ctx->blitter, ASAHI_CLEAR);
+
+   unsigned helper_draw = batch->apple9_draw_count;
+   batch->apple9_preparing_tile_helper = true;
+   util_blitter_clear(ctx->blitter, batch->key.width, batch->key.height,
+                      util_framebuffer_get_num_layers(&batch->key),
+                      PIPE_CLEAR_COLOR0, color, 0.0, 0,
+                      batch->tilebuffer_layout.nr_samples > 1);
+   batch->apple9_preparing_tile_helper = false;
+
+   bool emitted = batch->apple9_draw_count == helper_draw + 1;
+   if (emitted)
+      batch->apple9_color_clear_launch = batch->apple9_previous_draw.launch[1];
+
    return emitted;
 }
 

@@ -1257,6 +1257,10 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       result = VK_ERROR_INCOMPATIBLE_DRIVER;
       goto fail_pdev_alloc;
    }
+   if (pdev->dev.g15_compute || pdev->dev.g15_graphics) {
+      result = vk_error(instance, VK_ERROR_INCOMPATIBLE_DRIVER);
+      goto fail_agx_device;
+   }
 
    struct vk_physical_device_dispatch_table dispatch_table;
    vk_physical_device_dispatch_table_from_entrypoints(

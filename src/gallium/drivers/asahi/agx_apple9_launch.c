@@ -59,7 +59,7 @@ encode_allocation(uint8_t out[8], enum agx_apple9_launch_stage stage,
 }
 
 static void
-encode_target(uint8_t out[10], uint32_t entry_offset)
+encode_compact_target(uint8_t out[10], uint32_t entry_offset)
 {
    /* EXP200: the header and fixed control fields were constructed from live
     * bit-forcing/clearing tests with authored shaders, including multi-frame
@@ -75,6 +75,42 @@ encode_target(uint8_t out[10], uint32_t entry_offset)
    out[4] = entry >> 16;
    out[7] = 2;
    out[8] = 0x80;
+}
+
+static bool
+target_valid(const struct agx_apple9_launch_parameters *params)
+{
+   switch (params->target_format) {
+   case AGX_APPLE9_LAUNCH_TARGET_COMPACT:
+      return params->entry_offset <= AGX_APPLE9_ENTRY_MAX_OFFSET &&
+             !(params->entry_offset & 1);
+   case AGX_APPLE9_LAUNCH_TARGET_G15_ABSOLUTE:
+      /* The fixed base and u32 offset bound the sum to the 4-GiB window
+       * without overflow. Native VS entries demonstrate 64-byte alignment. */
+      return params->shader_base == (UINT64_C(1) << 40) &&
+             !(params->entry_offset & 63);
+   default:
+      return false;
+   }
+}
+
+static void
+encode_target(uint8_t out[10], enum agx_apple9_launch_stage stage,
+              const struct agx_apple9_launch_parameters *params)
+{
+   if (params->target_format == AGX_APPLE9_LAUNCH_TARGET_COMPACT) {
+      encode_compact_target(out, params->entry_offset);
+      return;
+   }
+
+   uint64_t target = params->shader_base + params->entry_offset;
+   memset(out, 0, 10);
+   write16(out, 0x177);
+   out[2] = 0x2a | (((target >> 6) & 1) << 7);
+   for (unsigned byte = 0; byte < 5; ++byte)
+      out[3 + byte] = (target >> 7) >> (8 * byte);
+   /* Captured native controls, separate from the address ending at byte 7. */
+   out[8] = stage == AGX_APPLE9_LAUNCH_VERTEX ? 0 : 4;
 }
 
 static void
@@ -100,8 +136,8 @@ agx_apple9_launch_build(uint8_t *out, size_t capacity,
    bool compute = stage == AGX_APPLE9_LAUNCH_COMPUTE;
    size_t size = compute ? AGX_APPLE9_COMPUTE_LAUNCH_SIZE
                          : AGX_APPLE9_GRAPHICS_LAUNCH_SIZE;
-   if (capacity < size || params->entry_offset > AGX_APPLE9_ENTRY_MAX_OFFSET ||
-       (params->entry_offset & 1) || params->publication_count > 1022 ||
+   if (capacity < size || !target_valid(params) ||
+       params->publication_count > 1022 ||
        (params->threadgroup_memory_bytes &&
         (!compute || !agx_apple9_launch_threadgroup_memory_supported(
                         params->threadgroup_memory_bytes))) ||
@@ -133,7 +169,7 @@ agx_apple9_launch_build(uint8_t *out, size_t capacity,
    }
    encode_allocation(program + at, stage, params);
    at += 8;
-   encode_target(program + at, params->entry_offset);
+   encode_target(program + at, stage, params);
    at += 10;
    encode_frame(program + at, params);
    at += 10;

@@ -14,6 +14,13 @@ enum agx_apple9_launch_stage {
    AGX_APPLE9_LAUNCH_COMPUTE,
 };
 
+enum agx_apple9_launch_target_format {
+   /* Default for existing G16/G17 callers. */
+   AGX_APPLE9_LAUNCH_TARGET_COMPACT = 0,
+   /* Target encoding only, not a complete G15 launch ABI. */
+   AGX_APPLE9_LAUNCH_TARGET_G15_ABSOLUTE,
+};
+
 enum {
    AGX_APPLE9_GRAPHICS_LAUNCH_SIZE = 256,
    AGX_APPLE9_COMPUTE_LAUNCH_SIZE = 1024,
@@ -37,6 +44,9 @@ struct agx_apple9_launch_parameters {
     * Its BO has the same ownership/lifetime as the main shader. */
    uint64_t preamble_address;
    uint64_t launch_address;
+   /* G15 requires shader_base == 1 << 40 and a 64-byte-aligned entry_offset
+    * within that 4-GiB USC window. Other setup fields retain their existing ABI. */
+   enum agx_apple9_launch_target_format target_format;
 };
 
 /* Current T8132 execution evidence covers these allocation sizes. This does

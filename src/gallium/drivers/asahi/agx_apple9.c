@@ -8,6 +8,7 @@
 #include "asahi/lib/pool.h"
 #include "pipe/p_defines.h"
 #include "agx_apple9_launch.h"
+#include "asahi/lib/agx_g15_compute.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -204,7 +205,7 @@ apple9_build_sentinel_constant_program(uint8_t *out, unsigned slots)
 }
 
 static bool
-apple9_build_compute_launch(uint8_t *out, uint64_t usc_exec_base,
+apple9_build_compute_launch(uint8_t *out, struct agx_device *dev,
                             uint64_t launch_address, uint64_t resource_address,
                             uint32_t main_offset,
                             const struct agx_apple9_compute_profile *profile,
@@ -220,8 +221,10 @@ apple9_build_compute_launch(uint8_t *out, uint64_t usc_exec_base,
       .publication_count = profile->publication_count,
       .preamble_address = preamble_address,
       .launch_address = launch_address,
+      .target_format = dev->g15_compute ? AGX_APPLE9_LAUNCH_TARGET_G15_ABSOLUTE
+                                       : AGX_APPLE9_LAUNCH_TARGET_COMPACT,
    };
-   params.shader_base = usc_exec_base;
+   params.shader_base = dev->shader_base;
    params.resource_table = resource_address;
    params.resource_count =
       profile->abi == AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES
@@ -395,7 +398,8 @@ apple9_shader_entry(struct agx_device *dev, struct agx_bo *body, bool compute)
             memcpy(bytes + 0x40, apple9_compute_constant, 0x40);
          }
          if (apple9_build_body_entry(bytes + AGX_APPLE9_ENTRY_CODE_OFFSET,
-                                     dev->shader_base + entry, body->va->addr)) {
+                                     dev->apple9_entries->va->addr + entry,
+                                     body->va->addr)) {
             agx_bo_note_cpu_write(dev->apple9_entries, block,
                                   AGX_APPLE9_ENTRY_BLOCK_SIZE);
             body->apple9_entry_offset = entry;
@@ -424,9 +428,22 @@ agx_apple9_prepare_compute_dispatch(
        resource_count != profile->resource_binding_count ||
        !!preamble_address != !!profile->preamble_size)
       return false;
+   if (dev->g15_compute &&
+       (!agx_g15_compute_shader_supported(profile) || !resources[0] ||
+        textures || samplers ||
+        geometry->mode != AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT ||
+        geometry->threads[0] != 1 || geometry->threads[1] != 1 ||
+        geometry->threads[2] != 1 || geometry->local[0] != 1 ||
+        geometry->local[1] != 1 || geometry->local[2] != 1))
+      return false;
 
    uint32_t entry = apple9_shader_entry(dev, body, true);
    if (!entry)
+      return false;
+   uint32_t target_offset;
+   if (!agx_apple9_entry_target_offset(dev->shader_base,
+                                       dev->apple9_entries->va->addr,
+                                       entry, &target_offset))
       return false;
 
    size_t record_size = apple9_compute_resource_record_size_for_abi(abi);
@@ -452,8 +469,8 @@ agx_apple9_prepare_compute_dispatch(
 
    struct agx_ptr launch = agx_pool_alloc_aligned(
       usc_pool, agx_apple9_compute_launch_size(profile), 64);
-   if (!apple9_build_compute_launch(launch.cpu, dev->shader_base, launch.gpu,
-                                    record.gpu, entry, profile, preamble_address))
+   if (!apple9_build_compute_launch(launch.cpu, dev, launch.gpu,
+                                    record.gpu, target_offset, profile, preamble_address))
       return false;
    *launch_address = launch.gpu;
    return true;
@@ -464,7 +481,7 @@ agx_apple9_compute_enabled(const struct agx_device *dev)
 {
    /* These generated launch and resource encodings have been exercised on
     * T8132. Shared Apple9 ISA support alone does not validate G17P launch ABI. */
-   return dev->chip == AGX_CHIP_G16G;
+   return dev->chip == AGX_CHIP_G16G || dev->g15_compute;
 }
 
 bool
@@ -717,7 +734,8 @@ apple9_build_cf_bindings(uint8_t *table, unsigned components,
 }
 
 static void
-apple9_build_direct_bind_group(uint8_t *page, unsigned varying_components)
+apple9_build_direct_bind_group(uint8_t *page, unsigned varying_components,
+                                bool g15)
 {
    static const struct {
       uint16_t offset;
@@ -744,6 +762,13 @@ apple9_build_direct_bind_group(uint8_t *page, unsigned varying_components)
    apple9_put_u32(page + 0x20, 0);
    apple9_put_u32(page + 0x2c, 4);
    apple9_put_u32(page + 0x5c, 0x0001ffff);
+
+   /* G15 cap5 PRE3 PPP+0x900: the no-varying fragment prefix has zero
+    * words +4/+8/+0x18, with the launch at +0x14. With varyings, G15 takes
+    * the T8132 coefficient layout below: smooth gradients are exact, and
+    * without its byte deltas the fragment shader reads no varyings. */
+   if (g15 && !varying_components)
+      return;
 
    /* Small G16 packing deltas established independently on T8132. */
    page[0x05] = 0x01;
@@ -788,6 +813,16 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
                         struct agx_apple9_uniform_draw *draw,
                         const struct agx_apple9_uniform_draw *previous)
 {
+   if (dev->g15_graphics &&
+       (!agx_g15_graphics_stage_allowed(&pipeline->vertex, false) ||
+        !agx_g15_graphics_stage_allowed(&pipeline->fragment, true) ||
+        pipeline->samples != 1 ||
+        (pipeline->color_formats[0] != PIPE_FORMAT_R8G8B8A8_UNORM &&
+         !(dev->g15_formats &&
+           (pipeline->color_formats[0] == PIPE_FORMAT_B8G8R8A8_UNORM ||
+            pipeline->color_formats[0] == PIPE_FORMAT_B8G8R8X8_UNORM ||
+            pipeline->color_formats[0] == PIPE_FORMAT_R8G8B8X8_UNORM)))))
+      return false;
    const struct agx_apple9_render_stage *stages[] = {&pipeline->vertex,
                                                      &pipeline->fragment};
    unsigned tile_bytes = 0;
@@ -819,6 +854,12 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
                  stage, (unsigned long long)draw->code[stage]);
          return false;
       }
+      uint32_t target;
+      if (!agx_apple9_entry_target_offset(dev->shader_base,
+                                          dev->apple9_entries->va->addr,
+                                          offsets[stage], &target))
+         return false;
+      offsets[stage] = target;
    }
    for (unsigned stage = 0; stage < 2; stage++) {
       const struct agx_apple9_render_stage *shader = stages[stage];
@@ -863,6 +904,8 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
          .frame_extent_b = shader->scratch_size,
          .tile_bytes = stage ? tile_bytes : 0,
          .samples = stage ? samples : 0,
+         .target_format = (dev->g15_compute || dev->g15_graphics) ? AGX_APPLE9_LAUNCH_TARGET_G15_ABSOLUTE
+                                          : AGX_APPLE9_LAUNCH_TARGET_COMPACT,
       };
       if (!agx_apple9_launch_build(
              roots + 0x100, launch_size,
@@ -882,6 +925,13 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
          return false;
       }
       draw->launch[stage] = agx_usc_addr(dev, state.gpu + 0x100);
+      if (dev->apple9_trace) {
+         fprintf(stderr, "APPLE9_LAUNCH stage=%u roots=0x%" PRIx64 " entry=0x%x usc=0x%x bytes=",
+                 stage, state.gpu, offsets[stage], draw->launch[stage]);
+         for (unsigned i = 0; i < 0x100 + launch_size; ++i)
+            fprintf(stderr, "%02x", roots[i]);
+         fprintf(stderr, "\n");
+      }
    }
    bool reuse_coefficients = previous && pipeline->vertex.program_id &&
                              pipeline->fragment.program_id &&
@@ -889,7 +939,10 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
                              previous->program_id[1] == draw->program_id[1] &&
                              previous->flatshade_first == draw->flatshade_first;
    unsigned cf_count;
-   if (reuse_coefficients) {
+   if (dev->g15_graphics && !pipeline->vertex.varying_components) {
+      draw->coefficients = 0;
+      cf_count = 0;
+   } else if (reuse_coefficients) {
       draw->coefficients = previous->coefficients;
       cf_count = previous->cf_count;
    } else {
@@ -915,8 +968,10 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    }
    apple9_put_u32(ppp + 4, counts[0] | (counts[1] << 8) | (counts[2] << 16));
    uint8_t *group = ppp + 0x40;
-   apple9_build_direct_bind_group(group, pipeline->vertex.varying_components);
-   apple9_put_u32(group + 8, draw->coefficients);
+   apple9_build_direct_bind_group(group, pipeline->vertex.varying_components,
+                                   dev->g15_graphics);
+   if (!dev->g15_graphics || pipeline->vertex.varying_components)
+      apple9_put_u32(group + 8, draw->coefficients);
    if (pipeline->fragment.apple9_reads_z)
       apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | (1u << 21));
    if (pipeline->fragment.reads_primitive_id)
@@ -936,7 +991,8 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    /* Match the textured setup's native state, including with two user
     * varyings. This field's full resource-count formula is unresolved;
     * the varying-only estimate is insufficient to describe the captures. */
-   apple9_put_u32(group + 0x18, MAX2(apple9_get_u32(group + 0x18), 1));
+   if (!dev->g15_graphics || pipeline->vertex.varying_components)
+      apple9_put_u32(group + 0x18, MAX2(apple9_get_u32(group + 0x18), 1));
    apple9_put_u32(group + 0x14, draw->launch[1] / 0x40);
    apple9_put_u32(group + 0x5c, tile_bytes ? 0x1ffff : 0);
    /* Explicit per-sample stores preserve the omitted samples and require
@@ -1002,6 +1058,22 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    apple9_put_u32(ppp + 0xf0, 0x100);
    apple9_put_u32(ppp + 0xf4, draw->scissor_index |
                                  ((uint32_t)draw->depth_bias_index << 16));
+   /* G2 single-factor A/Bs against the native p1-hotspot x192 PPP
+    * (tools/g15-g2-ppp-audit.py), one per process: ASAHI_G15_PPP_AB=
+    * cf0 (direct-bind +0x18 count = 0), wclamp (native W clamp 0x1e3ce508
+    * and Cull2 clamp-W bit 5), stencil0 (inactive stencil masks 0). */
+   {
+      const char *ab = getenv("ASAHI_G15_PPP_AB");
+      if (ab && !strcmp(ab, "cf0"))
+         apple9_put_u32(group + 0x18, 0);
+      else if (ab && !strcmp(ab, "wclamp")) {
+         apple9_put_u32(group + 0x64, 0x1e3ce508);
+         apple9_put_u32(group + 0x68, apple9_get_u32(group + 0x68) | 0x20);
+      } else if (ab && !strcmp(ab, "stencil0")) {
+         apple9_put_u32(group + 0x3c, apple9_get_u32(group + 0x3c) & ~0xffffu);
+         apple9_put_u32(group + 0x44, apple9_get_u32(group + 0x44) & ~0xffffu);
+      }
+   }
    /* Compare only this canonical 256-byte record, in CPU storage. This
     * bounded check reuses an immutable allocation; it neither scans an arena
     * nor derives byte-range patches. A new batch has no predecessor. */
@@ -1014,6 +1086,12 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
       assert(address >= AGX_APPLE9_RENDER_CONTEXT_BASE &&
              address - AGX_APPLE9_RENDER_CONTEXT_BASE <= UINT32_MAX);
       draw->ppp = address - AGX_APPLE9_RENDER_CONTEXT_BASE;
+      if (dev->apple9_trace) {
+         fprintf(stderr, "APPLE9_PPP address=0x%" PRIx64 " bytes=", address);
+         for (unsigned i = 0; i < sizeof(draw->ppp_record); ++i)
+            fprintf(stderr, "%02x", ppp[i]);
+         fprintf(stderr, "\n");
+      }
    }
    return true;
 }

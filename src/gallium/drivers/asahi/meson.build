@@ -39,9 +39,10 @@ if with_tests
     'agx_apple9_launcher_tests',
     executable(
       'agx_apple9_launcher_tests',
-      files('test/test-apple9-launch.cpp', 'agx_apple9_launch.c'),
+      files('test/test-apple9-launch.cpp', 'test/test-g15-compute.cpp',
+            'agx_apple9_launch.c'),
       include_directories : [inc_src],
-      dependencies : [idep_gtest],
+      dependencies : [idep_gtest, idep_mesautil],
     ),
     suite : ['asahi'],
     protocol : 'gtest',

@@ -415,6 +415,7 @@ struct agx_batch {
    uint32_t clear, draw, load, resolve, feedback;
    bool initialized;
    bool apple9_color_reloaded;
+   uint32_t apple9_color_clear_launch;
    uint32_t apple9_color_reload_launch;
    uint32_t apple9_color_store_launch;
    /* Prepare background/EOT state without emitting a rasterized draw. */
@@ -480,6 +481,19 @@ struct agx_batch {
    bool apple9_render_initialized;
    struct agx_pool apple9_context_pool;
    unsigned apple9_draw_count;
+   /* G15: primitives recorded in this batch (long-list marking and
+    * ASAHI_G15_BATCH_PRIMS). */
+   unsigned g15_prims;
+   /* G15: draws in this batch (ASAHI_G15_BATCH_DRAWS). */
+   unsigned g15_draws;
+   /* G15: a draw whose primitives the per-render cap does not count
+    * (multi-draw or unsplit stencil). */
+   bool g15_uncounted;
+   /* Identity of the last application draw. Tile-helper preparation also
+    * updates apple9_previous_draw, so it cannot provide this at flush time. */
+   uint64_t g15_app_program_id[2];
+   uint64_t g15_app_code[2];
+   uint32_t g15_app_launch[2];
    struct agx_apple9_uniform_draw apple9_previous_draw;
 
    /* Apple9 direct records appended to cdm for this command. */
@@ -508,6 +522,10 @@ struct agx_batch {
    unsigned fs_preamble_scratch;
    unsigned cs_preamble_scratch;
 };
+
+bool agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb);
+bool agx_g15_stencil_storable(const struct pipe_framebuffer_state *fb);
+extern uint64_t agx_g15_t_flush;
 
 struct agx_zsa {
    struct pipe_depth_stencil_alpha_state base;
@@ -643,6 +661,7 @@ struct asahi_blitter {
 struct agx_oq_heap;
 
 struct agx_context {
+
    struct pipe_context base;
    struct agx_compiled_shader *vs, *fs, *gs, *tcs;
    struct {
@@ -764,6 +783,9 @@ struct agx_context {
    struct agx_scratch scratch_vs;
    struct agx_scratch scratch_fs;
    struct agx_scratch scratch_cs;
+
+   /* G15 depth-only passes: the scratch colour target (ASAHI_G15_DEPTHONLY). */
+   struct pipe_resource *g15_scratch_rt;
 };
 
 static inline unsigned
@@ -1251,6 +1273,8 @@ void agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
 
 void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 bool agx_apple9_reload_color(struct agx_batch *batch);
+bool agx_apple9_clear_color(struct agx_batch *batch,
+                            const union pipe_color_union *color);
 void agx_destroy_color_reload(struct agx_context *ctx);
 
 void agx_resource_copy_region(struct pipe_context *pctx,

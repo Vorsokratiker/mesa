@@ -7139,6 +7139,51 @@ TEST(Apple9Compiler, TextureCoordinatesAndResultUseAllocatedRegisters)
    ralloc_free(b.shader);
 }
 
+TEST(Apple9Compiler, ExternalSamplerUsesOrdinary2DHardwarePath)
+{
+   std::vector<std::vector<uint8_t>> binaries;
+   for (auto dim : {GLSL_SAMPLER_DIM_2D, GLSL_SAMPLER_DIM_EXTERNAL}) {
+      SCOPED_TRACE(dim);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_external_texture");
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = dim;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->texture_index = 3;
+      tex->sampler_index = 5;
+      tex->src[0].src_type = nir_tex_src_coord;
+      tex->src[0].src = nir_src_for_ssa(nir_imm_vec2(&b, .375, .875));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0),
+                       .write_mask = 15, .src_type = nir_type_float32,
+                       .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                        .num_slots = 1});
+      b.shader->info.io_lowered = true;
+
+      agx_apple9_sampler_key key[32] = {};
+      agx_apple9_texture_mapping mapping = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_nir_lower_apple9_sampler_state(
+         b.shader, key, &mapping, &reason)) << (reason ?: "");
+      EXPECT_EQ(tex->sampler_dim, GLSL_SAMPLER_DIM_2D);
+
+      agx_shader_part compiled = {};
+      ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(compiled.info.apple9_texture_mask, 1u << 3);
+      EXPECT_EQ(compiled.info.apple9_sampler_mask, 1u << 5);
+      auto *code = static_cast<uint8_t *>(compiled.binary);
+      binaries.emplace_back(code, code + compiled.info.binary_size);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+   ASSERT_EQ(binaries.size(), 2u);
+   EXPECT_EQ(binaries[0], binaries[1]);
+}
+
 TEST(Apple9Compiler, TextureLodQueryUsesNativeSamplerOperation)
 {
    for (unsigned filter : {PIPE_TEX_MIPFILTER_NONE, PIPE_TEX_MIPFILTER_NEAREST,

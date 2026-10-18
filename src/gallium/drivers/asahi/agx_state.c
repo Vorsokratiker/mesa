@@ -14,6 +14,8 @@
 static _Atomic uint64_t apple9_program_serial;
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/compiler/agx_compile_apple9.h"
+#include "asahi/lib/agx_g15_compute.h"
+#include "agx_g15_graphics_nir.h"
 #include "asahi/compiler/agx_nir.h"
 #include "asahi/genxml/agx_pack.h"
 #include "asahi/layout/layout.h"
@@ -1068,6 +1070,39 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
 
    util_copy_framebuffer_state(&ctx->framebuffer, state);
 
+   /* G15 (ASAHI_G15_DEPTHONLY=1): a depth-only pass gets a scratch RGBA8
+    * colour target of its size, so it runs on the colour-plus-depth path
+    * the kernel and Mesa's tile programs support. Colour writes land in the
+    * scratch target and are never read. */
+   struct pipe_framebuffer_state *fb = &ctx->framebuffer;
+   if (agx_device(pctx->screen)->g15_depthonly && fb->nr_cbufs == 0 &&
+       fb->zsbuf.texture && fb->width && fb->height) {
+      struct pipe_resource *s = ctx->g15_scratch_rt;
+      if (!s || s->width0 != fb->width || s->height0 != fb->height) {
+         pipe_resource_reference(&ctx->g15_scratch_rt, NULL);
+         const struct pipe_resource templ = {
+            .target = PIPE_TEXTURE_2D,
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .width0 = fb->width,
+            .height0 = fb->height,
+            .depth0 = 1,
+            .array_size = 1,
+            .bind = PIPE_BIND_RENDER_TARGET,
+         };
+         ctx->g15_scratch_rt =
+            pctx->screen->resource_create(pctx->screen, &templ);
+      }
+      if (ctx->g15_scratch_rt) {
+         struct pipe_surface *c = &fb->cbufs[0];
+         pipe_resource_reference(&c->texture, ctx->g15_scratch_rt);
+         c->format = PIPE_FORMAT_R8G8B8A8_UNORM;
+         c->level = 0;
+         c->first_layer = c->last_layer = 0;
+         c->nr_samples = 0;
+         fb->nr_cbufs = 1;
+      }
+   }
+
    for (unsigned i = 0; i < ctx->framebuffer.nr_cbufs; ++i) {
       agx_legalize_compression(ctx,
                                agx_resource(ctx->framebuffer.cbufs[i].texture),
@@ -1834,6 +1869,19 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
          FREE(compiled);
          return NULL;
       }
+      if (dev->g15_compute &&
+          (!agx_g15_compute_shader_supported(&compiled->apple9_compute_profile) ||
+           early->info.cs.has_variable_shared_mem ||
+           compiled->b.info.apple9_texture_mask ||
+           compiled->b.info.apple9_sampler_mask ||
+           compiled->b.info.apple9_image_mask)) {
+         fprintf(stderr, "Experimental G15 compute requires one SSBO0, "
+                         "local[1,1,1], and no setup/scratch/texture helpers\n");
+         free(compiled->b.binary);
+         ralloc_free(early);
+         FREE(compiled);
+         return NULL;
+      }
 
       for (unsigned i = 0; i < 32; ++i)
          compiled->apple9_compute_textures.samplers[i] = i;
@@ -2000,6 +2048,9 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
          if (key_->fs.apple9_polygon_stipple)
             NIR_PASS(_, apple9_nir, agx_nir_lower_poly_stipple);
       }
+      if (!fragment && dev->g15_graphics)
+         NIR_PASS(_, apple9_nir, nir_shader_intrinsics_pass,
+                  agx_g15_lower_fixed_draw_sysval, nir_metadata_control_flow, NULL);
       if (!fragment && !key_->vs.apple9_inputs.capture_xfb)
          agx_nir_lower_apple9_sysvals(apple9_nir, MESA_SHADER_VERTEX);
       if (fragment && key_->fs.nr_samples <= 1) {
@@ -2035,9 +2086,23 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
       ralloc_free(apple9_nir);
    }
 
-   struct agx_compiled_shader *compiled = agx_compile_nir(
-      dev, nir, &pctx->debug, so->type, false, so->type != MESA_SHADER_FRAGMENT,
-      false, 0, attrib_components_read);
+   struct agx_compiled_shader *compiled;
+   if (dev->g15_graphics && apple9_render &&
+       so->type == MESA_SHADER_FRAGMENT && nir->info.internal &&
+       apple9_stage.info.apple9_image_mask) {
+      /* The tile-store helper uses Apple9 workgroup coordinates and physical
+       * tile formats that the legacy fragment compiler cannot represent.
+       * Its actual compiler already supplies the metadata and executable.
+       */
+      compiled = CALLOC_STRUCT(agx_compiled_shader);
+      compiled->stage = so->type;
+      compiled->b.info = apple9_stage.info;
+      compiled->b.info.binary_size = 0;
+   } else {
+      compiled = agx_compile_nir(
+         dev, nir, &pctx->debug, so->type, false,
+         so->type != MESA_SHADER_FRAGMENT, false, 0, attrib_components_read);
+   }
 
    if (so->type == MESA_SHADER_FRAGMENT) {
       /* XXX: don't replicate this all over the driver */
@@ -2121,7 +2186,9 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
             .texture_mapping = apple9_texture_mapping,
             .uses_texel_fetch = apple9_stage.info.apple9_uses_texel_fetch,
             .uses_discard = apple9_stage.info.apple9_uses_discard,
+            .actual_discard = apple9_stage.info.apple9_actual_discard,
             .writes_depth = apple9_stage.info.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED,
+            .early_fragment_tests = apple9_stage.info.early_fragment_tests,
             .disable_tri_merging = apple9_stage.info.disable_tri_merging,
          };
       } else {
@@ -2188,6 +2255,13 @@ agx_get_shader_variant(struct agx_screen *screen, struct pipe_context *pctx,
                        struct agx_uncompiled_shader *so,
                        union asahi_shader_key *key)
 {
+   if ((screen->dev.g15_compute && so->type != MESA_SHADER_COMPUTE) ||
+       (screen->dev.g15_graphics && so->type != MESA_SHADER_VERTEX &&
+        so->type != MESA_SHADER_FRAGMENT)) {
+      fprintf(stderr, "Experimental G15 mode rejects shader stage %s\n",
+              mesa_shader_stage_name(so->type));
+      return NULL;
+   }
    bool apple9_compute = so->type == MESA_SHADER_COMPUTE &&
                          agx_apple9_compute_enabled(&screen->dev);
    bool apple9_render =
@@ -2202,6 +2276,27 @@ agx_get_shader_variant(struct agx_screen *screen, struct pipe_context *pctx,
       compiled = agx_compile_variant(&screen->dev, pctx, so, key);
       if (!compiled)
          return NULL;
+
+      if (screen->dev.g15_graphics &&
+          !agx_g15_graphics_stage_allowed(&compiled->apple9_render_stage,
+                                          so->type == MESA_SHADER_FRAGMENT)) {
+         const struct agx_apple9_render_stage *rs = &compiled->apple9_render_stage;
+         fprintf(stderr,
+                 "G15 graphics stage %s outside the bounded profile: resources=%u "
+                 "binding0=%u varyings=%u linear=%d flat=%d preamble=%u scratch=%u "
+                 "ubo=%x tex=%x discard=%d psiz=%d layer=%d clip=%u pos=%u rts=%u\n",
+                 mesa_shader_stage_name(so->type), rs->resource_count,
+                 rs->resource_count ? rs->resource_binding[0] : 0,
+                 rs->varying_components,
+                 rs->apple9_linear_mask.lo || rs->apple9_linear_mask.hi,
+                 rs->apple9_flat_mask.lo || rs->apple9_flat_mask.hi,
+                 rs->preamble_size, rs->scratch_size, rs->ubo_mask,
+                 rs->texture_mask, rs->uses_discard, rs->writes_point_size,
+                 rs->writes_layer_viewport, rs->clip_distance_count,
+                 rs->position_components, rs->render_targets);
+         agx_delete_compiled_shader(&screen->dev, compiled);
+         return NULL;
+      }
 
       if (!apple9_bounded)
          agx_disk_cache_store(screen->disk_cache, so, key, compiled);
@@ -3952,6 +4047,10 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
                    void *args, size_t arg_size)
 {
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
+   if (dev->g15_compute || dev->g15_graphics) {
+      fprintf(stderr, "Experimental G15 cannot execute precompiled helpers\n");
+      abort();
+   }
    struct agx_precompiled_shader *cs =
       agx_get_precompiled(&batch->ctx->bg_eot, program);
 
@@ -4235,17 +4334,28 @@ agx_batch_init_state(struct agx_batch *batch)
    bool apple9_direct =
       agx_apple9_direct_render_enabled(agx_device(batch->ctx->base.screen));
 
-   if (apple9_direct) {
+   /* ASAHI_G15_VDM_BARRIER=0 drops the barrier on G15 (for comparison). */
+   static int g15_barrier = -1;
+   if (g15_barrier < 0) {
+      const char *env = getenv("ASAHI_G15_VDM_BARRIER");
+      g15_barrier = !(env && !strcmp(env, "0"));
+   }
+
+   if (apple9_direct && (!agx_device(batch->ctx->base.screen)->g15_graphics ||
+                         g15_barrier)) {
       /* Completed render work can leave stale resources cached for the next
        * batch. T8132 requires all three bits; the older USC-invalidate bit
        * alone does not make texture, sampler and depth/stencil reuse coherent.
+       * G15 needs the same barrier: without it a texture the CPU rewrote
+       * between batches samples the previous contents (piglit
+       * teximage-colors, draw-copypixels-sync).
        */
       agx_push(out, VDM_BARRIER_G16, cfg) {
          cfg.unk_0 = true;
          cfg.unk_1 = true;
          cfg.unk_4 = true;
       }
-   } else {
+   } else if (!apple9_direct) {
       /* Barrier to enforce GPU-CPU coherency, in case this batch is back to
        * back with another that caused stale data to be cached and the CPU
        * wrote to it in the meantime.
@@ -4299,7 +4409,8 @@ agx_batch_init_state(struct agx_batch *batch)
 
    /* The direct stages use API-ordered raw words, including padded R16F
     * slots. Four samples use a 32x16 local-memory launch layout. */
-   if (agx_device(batch->ctx->base.screen)->chip == AGX_CHIP_G16G &&
+   if ((agx_device(batch->ctx->base.screen)->chip == AGX_CHIP_G16G ||
+        agx_device(batch->ctx->base.screen)->g15_graphics) &&
        agx_apple9_direct_render_enabled(agx_device(batch->ctx->base.screen))) {
       struct agx_tilebuffer_layout *tib = &batch->tilebuffer_layout;
       unsigned bytes = 0;
@@ -6337,6 +6448,95 @@ agx_apple9_upload_compute_textures(struct agx_batch *batch,
       fprintf(stderr, "APPLE9_COMPUTE_TEXTURES stage=%u masks=%x,%x tables=%llx,%llx abi=%u pubs=%u\n", cs->stage, bindings.texture_mask, bindings.sampler_mask, (unsigned long long)*textures, (unsigned long long)*samplers, cs->apple9_compute_profile.abi, cs->apple9_compute_profile.publication_count);
 }
 
+/* ASAHI_G15_ALLOW: comma-separated G15 draw gates to lift, for hardware
+ * qualification of features the general Apple9 path implements but G15 has
+ * not proven: index, restart, instance, multidraw, prims, scissor, dbias,
+ * fill, blend, colormask, stencil, query, logicop, a2c; or "all". blend
+ * (or all) also admits tile-reading fragment shaders. */
+static bool
+agx_g15_allow(const char *feature)
+{
+   /* Every gated feature passed the desktop-GL qualification with no
+    * baseline loss (G3: 305/617, 78 more than without them), so they are
+    * on by default. ASAHI_G15_ALLOW=none turns them all off; a list enables
+    * only the named ones. */
+   const char *env = getenv("ASAHI_G15_ALLOW");
+   if (!env || !strcmp(env, "all"))
+      return true;
+   if (!strcmp(env, "none"))
+      return false;
+   size_t n = strlen(feature);
+   for (const char *p = env; *p;) {
+      const char *end = strchr(p, ',');
+      size_t len = end ? (size_t)(end - p) : strlen(p);
+      if (len == n && !strncmp(p, feature, n))
+         return true;
+      if (!end)
+         break;
+      p = end + 1;
+   }
+   return false;
+}
+
+/* The bounded G15 bridge profile: returns the first unsupported property of
+ * this draw, or NULL. */
+static const char *
+agx_g15_draw_unsupported(struct agx_context *ctx,
+                         const struct pipe_draw_info *info,
+                         unsigned drawid_offset,
+                         const struct pipe_draw_indirect_info *indirect,
+                         const struct pipe_draw_start_count_bias *draws,
+                         unsigned num_draws)
+{
+   const struct agx_blend_key *blend = &ctx->blend->key;
+#define G15_REJECT(cond) if (cond) return #cond
+   G15_REJECT(num_draws != 1 && !agx_g15_allow("multidraw"));
+   G15_REJECT(indirect);
+   G15_REJECT(info->mode != MESA_PRIM_TRIANGLES &&
+              info->mode != MESA_PRIM_TRIANGLE_STRIP &&
+              info->mode != MESA_PRIM_TRIANGLE_FAN && !agx_g15_allow("prims"));
+   G15_REJECT(info->index_size && !agx_g15_allow("index"));
+   G15_REJECT(info->primitive_restart && !agx_g15_allow("restart"));
+   G15_REJECT(info->instance_count != 1 && !agx_g15_allow("instance"));
+   G15_REJECT(info->start_instance && !agx_g15_allow("instance"));
+   G15_REJECT(draws->count < 3 && !agx_g15_allow("prims"));
+   G15_REJECT(drawid_offset && !agx_g15_allow("multidraw"));
+   /* active_queries is gallium's "queries enabled" flag, true by default;
+    * reject queries that are actually running. */
+   G15_REJECT(ctx->occlusion_query && !agx_g15_allow("query"));
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->prims_generated); ++i) {
+      G15_REJECT(ctx->prims_generated[i]);
+      G15_REJECT(ctx->tf_prims_generated[i]);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->pipeline_statistics); ++i)
+      G15_REJECT(ctx->pipeline_statistics[i]);
+   G15_REJECT(ctx->time_elapsed);
+   G15_REJECT(ctx->in_tess);
+   G15_REJECT(ctx->stage[MESA_SHADER_GEOMETRY].shader);
+   G15_REJECT(ctx->stage[MESA_SHADER_TESS_CTRL].shader);
+   G15_REJECT(ctx->stage[MESA_SHADER_TESS_EVAL].shader);
+   G15_REJECT(!agx_g15_render_target_supported(&ctx->framebuffer));
+   G15_REJECT(ctx->rast->base.scissor && !agx_g15_allow("scissor"));
+   G15_REJECT(ctx->rast->depth_bias && !agx_g15_allow("dbias"));
+   G15_REJECT(ctx->rast->base.fill_front != PIPE_POLYGON_MODE_FILL &&
+              !agx_g15_allow("fill"));
+   G15_REJECT(ctx->rast->base.fill_back != PIPE_POLYGON_MODE_FILL &&
+              !agx_g15_allow("fill"));
+   G15_REJECT(blend->logicop_enable && !agx_g15_allow("logicop"));
+   G15_REJECT(blend->alpha_to_coverage && !agx_g15_allow("a2c"));
+   G15_REJECT(blend->alpha_to_one);
+   G15_REJECT(blend->rt[0].advanced_blend);
+   G15_REJECT(blend->rt[0].mode != agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO) &&
+              !agx_g15_allow("blend"));
+   G15_REJECT(blend->rt[0].colormask != 0xf && !agx_g15_allow("colormask"));
+   G15_REJECT(ctx->zs->base.stencil[0].enabled && !agx_g15_allow("stencil"));
+   G15_REJECT(ctx->zs->base.stencil[1].enabled && !agx_g15_allow("stencil"));
+#undef G15_REJECT
+   return NULL;
+}
+
 static void
 agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              unsigned drawid_offset,
@@ -6346,6 +6546,66 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    struct agx_context *ctx = agx_context(pctx);
    struct agx_device *dev = agx_device(pctx->screen);
    struct agx_screen *screen = agx_screen(pctx->screen);
+
+   if (dev->g15_graphics) {
+      const char *why = agx_g15_draw_unsupported(ctx, info, drawid_offset,
+                                                 indirect, draws, num_draws);
+      if (why) {
+         fprintf(stderr, "G15 graphics accepts one nonindexed opaque triangle only: %s\n",
+                 why);
+         return;
+      }
+      /* Optional per-render caps (ASAHI_G15_BATCH_PRIMS and
+       * ASAHI_G15_BATCH_DRAWS, default none; diagnostics): split long
+       * triangle lists and strips, and end the batch before a draw would
+       * pass a cap. The next batch reloads colour and depth. */
+      /* The reload/store helpers' own draws belong to the batch they are
+       * prepared for: never split, flush or count them. */
+      struct agx_batch *capped = agx_get_batch(ctx);
+      unsigned prims = capped->apple9_preparing_tile_helper ? 0 :
+         u_decomposed_prims_for_vertices(info->mode, draws->count);
+      bool split_stencil = capped->key.zsbuf.texture &&
+                           util_format_has_stencil(
+                              util_format_description(capped->key.zsbuf.format)) &&
+                           !agx_g15_stencil_storable(&capped->key);
+      if (dev->g15_batch_prims && prims > dev->g15_batch_prims &&
+          num_draws == 1 && !indirect &&
+          !split_stencil &&
+          (info->mode == MESA_PRIM_TRIANGLES ||
+           info->mode == MESA_PRIM_TRIANGLE_STRIP)) {
+         bool list = info->mode == MESA_PRIM_TRIANGLES;
+         unsigned step = list ? 3 * dev->g15_batch_prims : MAX2(dev->g15_batch_prims & ~1u, 2);
+         for (unsigned at = 0; at + 3 <= draws->count; at += step) {
+            struct pipe_draw_start_count_bias part = *draws;
+            part.start = draws->start + at;
+            part.count = MIN2(draws->count - at, list ? step : step + 2);
+            agx_draw_vbo(pctx, info, drawid_offset, NULL, &part, 1);
+         }
+         return;
+      }
+      /* A multidraw recurses through util_draw_multi below, one draw at a
+       * time; only those calls count. */
+      /* Unless it is stored and loaded (ASAHI_G15_STENCIL=1), stencil
+       * lives only in tile memory on G15, so splitting a render with a
+       * stencil attachment loses it: such renders are not capped (they keep
+       * the overflow risk). */
+      bool has_stencil = capped->key.zsbuf.texture &&
+                         util_format_has_stencil(
+                            util_format_description(capped->key.zsbuf.format)) &&
+                         !agx_g15_stencil_storable(&capped->key);
+      if (num_draws == 1 && !has_stencil) {
+         if (prims && capped->apple9_draw_count &&
+             ((dev->g15_batch_prims &&
+               capped->g15_prims + prims > dev->g15_batch_prims) ||
+              (dev->g15_batch_draws &&
+               capped->g15_draws + 1 > dev->g15_batch_draws)))
+            agx_flush_batch_for_reason(ctx, capped, "G15 per-render primitive cap");
+         agx_get_batch(ctx)->g15_prims += prims;
+         agx_get_batch(ctx)->g15_draws += prims ? 1 : 0;
+      } else if (prims) {
+         agx_get_batch(ctx)->g15_uncounted = true;
+      }
+   }
 
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
@@ -6568,8 +6828,20 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 #endif
 
    agx_batch_init_state(batch);
-   if (agx_apple9_direct_render_enabled(dev) && !agx_apple9_reload_color(batch))
+   if (agx_apple9_direct_render_enabled(dev) && !dev->g15_graphics &&
+       !agx_apple9_reload_color(batch))
       return;
+   /* G15 R7: a batch that keeps its target's contents reloads them with
+    * Mesa's background program instead of the bundle's clear. */
+   if (dev->g15_graphics && !batch->apple9_preparing_tile_helper &&
+       ((batch->load & ~batch->clear & PIPE_CLEAR_COLOR0) || dev->g15_mesa_eot ||
+        dev->g15_mesa_partial || dev->g15_mesa_bg) &&
+       (!agx_apple9_reload_color(batch) || !batch->apple9_color_reload_launch ||
+        ((dev->g15_mesa_eot || dev->g15_mesa_partial) &&
+         !batch->apple9_color_store_launch))) {
+      fprintf(stderr, "G15 colour reload/store program unavailable\n");
+      return;
+   }
 
    /* Dirty track the reduced prim: lines vs points vs triangles. Happens before
     * agx_update_vs/agx_update_fs, which specialize based on primitive.
@@ -6859,13 +7131,16 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       agx_get_scissor_extents(&ctx->viewport[0],
                               ctx->rast->base.scissor ? &ctx->scissor[0] : NULL,
                               &batch->key, &minx, &miny, &maxx, &maxy);
-      /* Canonicalize empty intersections before unsigned region packing. */
-      if (minx >= maxx || miny >= maxy)
-         minx = miny = maxx = maxy = 0;
-      record->scissor_min[0] = minx;
-      record->scissor_min[1] = miny;
-      record->scissor_max[0] = maxx;
-      record->scissor_max[1] = maxy;
+      /* The SCISSOR descriptor keeps the raw extents: min > max is how the
+       * hardware sees an empty scissor (as agx_upload_viewport_scissor
+       * does). Only the tile-granular region clip needs a canonical,
+       * unsigned-safe empty rectangle.
+       */
+      bool empty = minx >= maxx || miny >= maxy;
+      record->scissor_min[0] = empty ? 0 : minx;
+      record->scissor_min[1] = empty ? 0 : miny;
+      record->scissor_max[0] = empty ? 0 : maxx;
+      record->scissor_max[1] = empty ? 0 : maxy;
       struct agx_scissor_packed scissor;
       float minz, maxz;
       util_viewport_zmin_zmax(&ctx->viewport[0], ctx->rast->base.clip_halfz,
@@ -6890,6 +7165,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 &scissor, sizeof(scissor));
       }
       record->reads_tile = pipeline.fragment.reads_tile;
+      /* A fragment shader with memory writes (only the G2 progress
+       * diagnostic is admitted) must run for every covered fragment: ordered
+       * tile access keeps hidden-surface removal from culling earlier
+       * primitives' side effects. */
+      record->reads_tile |= pipeline.fragment.resource_write_mask != 0;
       record->uses_discard = pipeline.fragment.uses_discard;
       record->writes_depth = pipeline.fragment.writes_depth;
       record->disable_tri_merging = pipeline.fragment.disable_tri_merging;
@@ -6922,7 +7202,20 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
             agx_upload_depth_bias(batch, &ctx->rast->base);
          }
       }
-      record->depth_control = 0x200 | (1u << 16) |
+      /* The native G15 triangle sets bit 18 where T8132 always sets bit 16
+       * (scissor enable, set here only when the scissor is on). */
+      /* G15: bit 18 without a depth buffer (native colour triangle), clear
+       * with one (native D32F captures). */
+      /* Scissor enable is bit 16 on G15 as on G13. It once looked like
+       * "bit 16 rasterizes nothing": the scissor array then still came from
+       * the bundle, all zero. With the command's own array it clips exactly
+       * (gl-1.0-scissor-offscreen, -polygon).
+       */
+      bool g15_scissor = dev->g15_graphics && ctx->rast->base.scissor;
+      record->depth_control = 0x200 |
+                              (!dev->g15_graphics ? (1u << 16) :
+                               batch->key.zsbuf.texture ? 0 : (1u << 18)) |
+                              (g15_scissor ? (1u << 16) : 0) |
                               (depth_bias_enabled ? (1u << 17) : 0) |
                               (stencil_enabled ? (3u << 18) : 0);
       if (ctx->active_queries && ctx->occlusion_query) {
@@ -7044,6 +7337,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                                    &batch->apple9_context_pool,
                                    &pipeline,
                                    record, previous)) {
+         /* The bounded G15 profile refuses the draw instead. */
+         if (dev->g15_graphics) {
+            fprintf(stderr, "G15 draw state outside the bounded profile\n");
+            return;
+         }
          fprintf(stderr, "Failed to encode Apple9 draw state\n");
          abort();
       }
@@ -7051,8 +7349,16 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       ++batch->apple9_draw_count;
       pipeline.ppp = record->ppp;
       pipeline.vertex_launch = record->launch[0] / 0x40;
-      /* Native vertex launch configuration. It is not a header address. */
+      /* Native vertex launch configuration. It is not a header address.
+       * G2 A/B (ASAHI_G15_VDM_VARY40=1): the native varying hotspot draw
+       * (p1-hotspot x192) sets bit 6; the constant triangle does not. */
       pipeline.pipeline_word = 0x01000000;
+      {
+         const char *v40 = getenv("ASAHI_G15_VDM_VARY40");
+         if (v40 && ((!strcmp(v40, "1") && pipeline.vertex.varying_components) ||
+                     !strcmp(v40, "2")))
+            pipeline.pipeline_word |= 0x40;
+      }
       /* Background and EOT dispatch use these fragment entries directly.
        * A rasterized reload triangle would mark every tile as non-empty,
        * forcing attachment traffic even where the application draws nothing. */
@@ -7060,6 +7366,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          agx_batch_add_bo(batch, dev->apple9_entries);
          agx_dirty_reset_graphics(ctx);
          return;
+      }
+      for (unsigned stage = 0; stage < 2; ++stage) {
+         batch->g15_app_program_id[stage] = record->program_id[stage];
+         batch->g15_app_code[stage] = record->code[stage];
+         batch->g15_app_launch[stage] = record->launch[stage];
       }
 
       /* Keep current at the terminator, so both another draw and a stream
@@ -7326,6 +7637,10 @@ static void
 agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 {
    struct agx_context *ctx = agx_context(pipe);
+   if (agx_device(pipe->screen)->g15_graphics) {
+      fprintf(stderr, "G15 graphics cannot dispatch compute\n");
+      return;
+   }
    if (unlikely(!ctx->compute_blitter.active &&
                 !agx_render_condition_check(ctx)))
       return;

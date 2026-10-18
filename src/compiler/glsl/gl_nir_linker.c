@@ -1228,6 +1228,7 @@ gl_nir_add_point_size(nir_shader *nir)
                   b.cursor = nir_after_instr(instr);
                   nir_store_output(&b, nir_imm_float(&b, 1.0), nir_imm_int(&b, 0),
                                    .io_semantics.location = VARYING_SLOT_PSIZ);
+                  found = true;
                }
             }
          }
@@ -1245,6 +1246,9 @@ gl_nir_add_point_size(nir_shader *nir)
    }
 
    nir->info.outputs_written |= VARYING_BIT_PSIZ;
+
+   if (nir->info.io_lowered)
+      nir_recompute_io_bases(nir, nir_var_shader_out);
 
    /* We always modify the entrypoint */
    return nir_progress(true, impl, nir_metadata_control_flow);

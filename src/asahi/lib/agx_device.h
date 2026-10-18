@@ -103,6 +103,40 @@ struct agx_device {
    /* Environment options captured at device creation, immutable while in use. */
    bool apple9_direct_render;
    bool apple9_trace;
+   /* ASAHI_G15_COMPUTE=1: bounded experiment, not graphics/Vulkan support. */
+   bool g15_compute;
+   /* A separate, restricted ordinary-render experiment on the R8b bridge. */
+   bool g15_graphics;
+   /* ASAHI_G15_MESA_EOT=1: Mesa's own end-of-tile store instead of the
+    * bridge bundle's (needs g15_render_user_bgeot in the kernel). */
+   bool g15_mesa_eot;
+   /* R9: Mesa's reload program is always the background; every colour
+    * clear is a blitter draw (ASAHI_G15_MESA_BG=1). */
+   bool g15_mesa_bg;
+   /* BGRA8 and GPU-tiled colour targets (ASAHI_G15_FORMATS=1); they need
+    * Mesa's own tile programs (MESA_BG and MESA_EOT). */
+   bool g15_formats;
+   /* ASAHI_G15_STENCIL (default 1): bind the separate S8 buffer so stencil is
+    * stored and loaded between renders (needs the kernel's
+    * g15_render_stencil); stencil renders may then be split. */
+   bool g15_stencil;
+   /* GPU-tiled colour targets at mip levels above 0 (ASAHI_G15_MIPS, default 1). */
+   bool g15_mips;
+   /* Depth-only passes get a scratch colour target (ASAHI_G15_DEPTHONLY, default 1). */
+   bool g15_depthonly;
+   /* Z16 depth targets (ASAHI_G15_Z16, default 1). */
+   bool g15_z16;
+   /* Mesa's reload/store are the G15 partial-render background/end-of-tile
+    * programs. ASAHI_G15_MESA_PARTIAL=0 selects the captured fallback. */
+   bool g15_mesa_partial;
+   /* ASAHI_G15_BATCH_PRIMS: primitives per render, 0 = no limit (default). */
+   unsigned g15_batch_prims;
+   /* ASAHI_G15_BATCH_DRAWS: draws per render, 0 = no limit (default). */
+   unsigned g15_batch_draws;
+   /* G2: renders over this many primitives may give a tile list past byte
+    * 0x40 and are marked DRM_ASAHI_RENDER_G15_LONG_LISTS for the kernel's
+    * relinker (ASAHI_G15_LONG_LIST_PRIMS). */
+   unsigned g15_long_list_prims;
 
    /* Precompiled libagx binary table */
    const uint32_t **libagx_programs;
