@@ -3738,12 +3738,14 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                if (!(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(c)))
                   continue;
                /* As for loads, an address x << 2 (+ constant) indexes with
-                * x; stores have no offset field, so a constant is one add
-                * on the index. */
+                * x, and a constant goes to the store's 13-bit word offset
+                * (probe sstore). Off with ASAHI_G15_STORE_OFFSET=0. */
                unsigned words;
+               const char *stoff = getenv("ASAHI_G15_STORE_OFFSET");
                uint32_t address = apple9_shared_index(lower,
                   nir_get_scalar(intr->src[1].ssa, 0),
-                  nir_intrinsic_base(intr) + 4 * c, 0, &words);
+                  nir_intrinsic_base(intr) + 4 * c,
+                  stoff && !strcmp(stoff, "0") ? 0 : 8191, &words);
                if (address == AGX_APPLE9_VREG_INVALID)
                   return false;
                uint32_t sources[] = {
@@ -3754,6 +3756,8 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                       AGX_APPLE9_VIR_SHARED_STORE, AGX_APPLE9_ENC_SHARED_STORE,
                       sources, 2, lower->argument_base + lower->shared_argument))
                   return false;
+               lower->program.instructions[lower->program.instruction_count - 1]
+                  ->memory_offset = words;
             }
             continue;
          }
@@ -5549,32 +5553,37 @@ unsupported:
    return false;
 }
 
-/* x with 4x == s (mod 2^32), built from s's terms (constants, x << k,
- * x * C and sums of those, each a multiple of 4), or NULL. */
-static nir_def *
-apple9_div4(nir_builder *b, nir_scalar s, unsigned depth)
+/* Splits s, a sum of terms that are each a multiple of 4 (constants,
+ * x << k, x * C), into s = 4 * (*var + *c) (mod 2^32): *var the sum of the
+ * variable terms divided by 4 (NULL if none), *c the constant ones. */
+static bool
+apple9_div4_split(nir_builder *b, nir_scalar s, unsigned depth, nir_def **var,
+                  uint32_t *c)
 {
+   *var = NULL;
    if (depth > 8 || s.def->bit_size != 32)
-      return NULL;
+      return false;
    if (nir_scalar_is_const(s)) {
-      uint32_t c = nir_scalar_as_uint(s);
-      return (c & 3) ? NULL : nir_imm_int(b, c / 4);
+      uint32_t v = nir_scalar_as_uint(s);
+      *c += v / 4;
+      return !(v & 3);
    }
    if (!nir_scalar_is_alu(s))
-      return NULL;
+      return false;
    nir_op op = nir_scalar_alu_op(s);
    if (op == nir_op_mov)
-      return apple9_div4(b, nir_scalar_chase_alu_src(s, 0), depth + 1);
+      return apple9_div4_split(b, nir_scalar_chase_alu_src(s, 0), depth + 1, var, c);
    if (op == nir_op_ishl) {
       nir_scalar x = nir_scalar_chase_alu_src(s, 0);
       nir_scalar k = nir_scalar_chase_alu_src(s, 1);
       if (!nir_scalar_is_const(k))
-         return NULL;
+         return false;
       unsigned shift = nir_scalar_as_uint(k) & 31;
       if (shift < 2)
-         return NULL;
+         return false;
       nir_def *v = nir_channel(b, x.def, x.comp);
-      return shift == 2 ? v : nir_ishl_imm(b, v, shift - 2);
+      *var = shift == 2 ? v : nir_ishl_imm(b, v, shift - 2);
+      return true;
    }
    if (op == nir_op_imul || op == nir_op_amul) {
       for (unsigned i = 0; i < 2; ++i) {
@@ -5582,19 +5591,36 @@ apple9_div4(nir_builder *b, nir_scalar s, unsigned depth)
          nir_scalar x = nir_scalar_chase_alu_src(s, 1 - i);
          if (!nir_scalar_is_const(k) || (nir_scalar_as_uint(k) & 3))
             continue;
-         uint32_t c = nir_scalar_as_uint(k) / 4;
+         uint32_t m = nir_scalar_as_uint(k) / 4;
          nir_def *v = nir_channel(b, x.def, x.comp);
-         return c == 1 ? v : nir_imul_imm(b, v, c);
+         *var = m == 1 ? v : nir_imul_imm(b, v, m);
+         return true;
       }
-      return NULL;
+      return false;
    }
    if (op == nir_op_iadd) {
-      nir_def *x = apple9_div4(b, nir_scalar_chase_alu_src(s, 0), depth + 1);
-      nir_def *y = x ? apple9_div4(b, nir_scalar_chase_alu_src(s, 1), depth + 1)
-                     : NULL;
-      return y ? nir_iadd(b, x, y) : NULL;
+      nir_def *x, *y;
+      if (!apple9_div4_split(b, nir_scalar_chase_alu_src(s, 0), depth + 1, &x, c) ||
+          !apple9_div4_split(b, nir_scalar_chase_alu_src(s, 1), depth + 1, &y, c))
+         return false;
+      *var = x && y ? nir_iadd(b, x, y) : x ? x : y;
+      return true;
    }
-   return NULL;
+   return false;
+}
+
+/* x with 4x == s (mod 2^32), its constant terms gathered in one outer add
+ * (where the shared offset fields find them), or NULL. */
+static nir_def *
+apple9_div4(nir_builder *b, nir_scalar s, unsigned depth)
+{
+   nir_def *var;
+   uint32_t c = 0;
+   if (!apple9_div4_split(b, s, depth, &var, &c))
+      return NULL;
+   if (!var)
+      return nir_imm_int(b, c);
+   return c ? nir_iadd_imm(b, var, c) : var;
 }
 
 /* A 32-bit shared access at a sum of multiples of 4, such as

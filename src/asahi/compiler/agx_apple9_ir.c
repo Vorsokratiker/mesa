@@ -6106,8 +6106,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
                 : instruction->dest != AGX_APPLE9_VREG_INVALID) ||
           (load && (instruction->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
                     instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)) ||
-          instruction->memory_offset < 0 || instruction->memory_offset > 1023 ||
-          (!load && instruction->memory_offset))
+          instruction->memory_offset < 0 ||
+          instruction->memory_offset > (load ? 1023 : 8191))
          return false;
       unsigned data = phys[load ? instruction->dest : instruction->src[0]];
       unsigned index = phys[instruction->src[load ? 0 : 1]];
@@ -6131,14 +6131,22 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          load ? 0xc0 : 0x30,
          load ? 0x08 : 0x02, 0};
       packed_init(packed, bytes, sizeof(bytes));
-      if (load && instruction->memory_offset) {
+      if (instruction->memory_offset) {
          /* Constant word offset, measured in macOS binaries (loads at +1, +5,
           * +64 and +700 words): bit 0 in byte 9 bit 7, bits 1-8 in byte 10,
           * bit 9 in byte 11 bit 0. It adds to the index in words. */
          const unsigned off = instruction->memory_offset;
-         packed->bytes[9] |= (off & 1) << 7;
-         packed->bytes[10] = (off >> 1) & 0xff;
-         packed->bytes[11] |= (off >> 9) & 1;
+         if (load) {
+            packed->bytes[9] |= (off & 1) << 7;
+            packed->bytes[10] = (off >> 1) & 0xff;
+            packed->bytes[11] |= (off >> 9) & 1;
+         } else {
+            /* Stores read the same bits in units of four words (probe
+             * sstore: a value K there moves the store 4K words), so the
+             * word offset starts two bits lower, at bit 77, and spans 13
+             * bits (0-8191 words, all of 32 KiB; measured to 7936). */
+            set_bits(packed->bytes, 77, 13, off);
+         }
       }
       if (load && instruction->dest_components > 1) {
          if (data + instruction->dest_components > AGX_APPLE9_GPR_COUNT)
