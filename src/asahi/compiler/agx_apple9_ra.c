@@ -266,6 +266,30 @@ apple9_shared_block(struct apple9_shared_ra *ra, struct agx_apple9_block *block)
    return block ? ra->blocks[block->index] : NULL;
 }
 
+/* Scalar float/integer arithmetic selected as one machine instruction reads
+ * all sources before it writes its destination, so the destination may take
+ * a killed source's register. Without this, a loop-carried value (v = v*m+c)
+ * gets a new register each iteration and the latch needs a copy per value.
+ * Off with AGX_APPLE9_NO_EARLY_KILL=1. */
+static bool
+apple9_early_kill_ok(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_APPLE9 && I->op != AGX_OPCODE_APPLE9_PURE)
+      return false;
+   const struct agx_apple9_vir_instr *ins = I->apple9;
+   if (!ins || ins->dest_components != 1 || ins->publication_handoff)
+      return false;
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_FMA:
+   case AGX_APPLE9_VIR_FADD:
+   case AGX_APPLE9_VIR_FMUL:
+   case AGX_APPLE9_VIR_IADD:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool
 apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
                        const char **reason)
@@ -284,6 +308,8 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       .spill_copy_register = 2,
       .spill_swap_registers = {4, 6},
       .late_kill_sources = true,
+      .early_kill_ok = getenv("AGX_APPLE9_NO_EARLY_KILL") ? NULL
+                                                          : apple9_early_kill_ok,
       .preserve_source_kills = true,
       .defer_spill_lowering = true,
       .disable_occupancy_rematerialization = true,

@@ -881,6 +881,21 @@ place_constrained_value(struct ra_ctx *rctx, agx_index value,
          BITSET_SET_COUNT(rctx->pinned, reg, count);
          return reg;
       }
+   } else if (rctx->shader->ra_target.early_kill_ok) {
+      /* A new value in a phi web (a loop-carried value) takes the web's
+       * register when it is free and legal, as unconstrained values do in
+       * pick_regs: the phi at the loop latch then needs no copy. */
+      unsigned web = phi_web_find(rctx->phi_web, ssa);
+      if (rctx->phi_web[web].assigned) {
+         unsigned reg = rctx->phi_web[web].reg;
+         if (reg >= first && reg <= last && !(reg % align) &&
+             !BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], reg, count) &&
+             !BITSET_TEST_COUNT(rctx->pinned, reg, count)) {
+            BITSET_SET_COUNT(rctx->pinned, reg, count);
+            assign_regs(rctx, value, reg);
+            return reg;
+         }
+      }
    }
 
    /* Unlike unconstrained splitting, the legal bank may be completely full.
@@ -1317,13 +1332,53 @@ try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
         BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end)))
       return;
 
+   /* Targets which encode last-use bits from the kill flags must not lose
+    * them here: remember an early kill in .discard (unused by such targets
+    * before lowering), restored into .kill when SSA is lowered away. */
+   const struct agx_ra_target *target = &rctx->shader->ra_target;
+   bool remember = target->preserve_source_kills && target->early_kill_ok &&
+                   target->early_kill_ok(I);
+
    for (unsigned s = first_source; s <= last_source; ++s) {
       if (I->src[s].kill && !I->src[s].memory) {
          kill_source(rctx, I, s);
          rctx->early_killed = true;
          I->src[s].kill = false;
+         if (remember)
+            I->src[s].discard = true;
       }
    }
+}
+
+static bool
+reg_meets(unsigned reg, unsigned count, struct agx_reg_constraint c)
+{
+   return reg >= c.min && reg <= c.max && !(reg % MAX2(count, c.align));
+}
+
+/* Early kill with operand constraints, for targets which opt in per
+ * instruction: only when no operand has to move (every source already sits
+ * where its constraint allows, none is clobbered) and each killed source's
+ * register is also legal for the destination, so the constrained placement
+ * changes nothing but may reuse a killed register. */
+static bool
+early_kill_constraints_ok(struct ra_ctx *rctx, const agx_instr *I)
+{
+   const struct agx_ra_target *target = &rctx->shader->ra_target;
+   if (!target->early_kill_ok || !target->early_kill_ok(I))
+      return false;
+   struct agx_reg_constraint d = I->reg_constraints[0];
+   unsigned dest_count = rctx->ncomps[I->dest[0].value];
+   agx_foreach_ssa_src(I, s) {
+      struct agx_reg_constraint c = I->reg_constraints[I->nr_dests + s];
+      unsigned reg = rctx->ssa_to_reg[I->src[s].value];
+      unsigned count = rctx->ncomps[I->src[s].value];
+      if (I->src[s].memory || c.clobber || !reg_meets(reg, count, c))
+         return false;
+      if (I->src[s].kill && !reg_meets(reg, dest_count, d))
+         return false;
+   }
+   return true;
 }
 
 /** Assign registers to SSA values in a block. */
@@ -1413,9 +1468,12 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       /* Search for regions of contiguous killed sources to early-kill. */
       rctx->early_killed = false;
 
-      if (I->nr_dests == 1 && !I->reg_constraints &&
+      if (I->nr_dests == 1 &&
+          (!I->reg_constraints || early_kill_constraints_ok(rctx, I)) &&
           (!rctx->shader->ra_target.late_kill_sources ||
-           I->op == AGX_OPCODE_MOV || I->op == AGX_OPCODE_COLLECT)) {
+           I->op == AGX_OPCODE_MOV || I->op == AGX_OPCODE_COLLECT ||
+           (rctx->shader->ra_target.early_kill_ok &&
+            rctx->shader->ra_target.early_kill_ok(I)))) {
          unsigned first_src = 0;
          unsigned end = 0;
          unsigned start = 0;
@@ -1916,7 +1974,7 @@ agx_ra(agx_context *ctx)
       if (ctx->ra_target.preserve_source_kills) {
          agx_foreach_ssa_src(ins, s) {
             agx_foreach_ssa_src(ins, t) {
-               if (ins->src[t].kill &&
+               if ((ins->src[t].kill || ins->src[t].discard) &&
                    ins->src[s].value == ins->src[t].value &&
                    ins->src[s].memory == ins->src[t].memory)
                   source_kills |= BITFIELD_BIT(s);
@@ -1925,8 +1983,10 @@ agx_ra(agx_context *ctx)
       }
       agx_foreach_ssa_src(ins, s) {
          agx_replace_src(ins, s, agx_as_register(ins->src[s]));
-         if (ctx->ra_target.preserve_source_kills)
+         if (ctx->ra_target.preserve_source_kills) {
             ins->src[s].kill = (source_kills & BITFIELD_BIT(s)) != 0;
+            ins->src[s].discard = false;
+         }
       }
 
       /* Lower away RA pseudo-instructions */

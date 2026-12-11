@@ -5204,6 +5204,13 @@ agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
    agx_nir_lower_apple9_math(nir);
    nir_lower_alu_to_scalar(nir, NULL, NULL);
    nir_lower_all_phis_to_scalar(nir);
+   /* Hoist loop-invariant ALU and reorderable loads (uniforms, constants)
+    * out of loops: without it a uniform used in a loop body is reloaded and
+    * waited for on every iteration. Off with AGX_APPLE9_NO_LICM=1. */
+   if (getenv("AGX_APPLE9_NO_LICM") == NULL && nir_opt_licm(nir, NULL)) {
+      nir_opt_copy_prop(nir);
+      nir_opt_dce(nir);
+   }
 
    if (getenv("AGX_APPLE9_TRACE_NIR") != NULL)
       nir_print_shader(nir, stderr);

@@ -506,6 +506,10 @@ struct agx_ra_target {
    unsigned spill_copy_register;
    unsigned spill_swap_registers[2];
    bool late_kill_sources;
+   /* With late_kill_sources: instructions which read every source before
+    * writing their destination (one machine instruction), so a killed source
+    * may be released early and its register reused for the destination. */
+   bool (*early_kill_ok)(const agx_instr *I);
    bool preserve_source_kills;
    bool defer_spill_lowering;
    /* An occupancy table from another target is not a rematerialization cost
