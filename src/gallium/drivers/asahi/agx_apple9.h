@@ -61,6 +61,9 @@ struct agx_apple9_render_stage {
    bool early_fragment_tests;
    bool reads_tile;
    bool disable_tri_merging;
+   /* Mesa's transform-feedback capture variant of a vertex shader: its
+    * only buffer stores are the XFB targets bound at AGX_APPLE9_XFB_PARAMS. */
+   bool xfb_capture;
 
    /* Scalar interface counts used by the bounded Apple9 stage linker. */
    uint8_t position_components;
@@ -210,6 +213,16 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
        (!allow || agx_g15_feature_allowed(allow, "vertex_texture"))) {
       t.texture_mask = 0;
       t.sampler_mask = 0;
+   }
+
+   /* Transform feedback: the capture variant of a vertex shader stores its
+    * outputs to the XFB target buffers. Only that variant may store (piglit:
+    * 7 transform-feedback tests fixed, none worse, no GPU fault). On by
+    * default; ASAHI_G15_XFB=0 turns it off. */
+   const char *xfb = getenv("ASAHI_G15_XFB");
+   if (!fragment && t.xfb_capture && !(xfb && !strcmp(xfb, "0"))) {
+      t.resource_ssbo_mask = 0;
+      t.resource_write_mask = 0;
    }
 
    /* G2 diagnostic only: one writable fragment SSBO at API binding zero.

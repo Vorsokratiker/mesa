@@ -2257,6 +2257,7 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
             .apple9_linear_mask = apple9_stage.info.apple9_linear_mask,
             .apple9_reads_z = apple9_stage.info.apple9_reads_z,
             .apple9_flat_mask = apple9_stage.info.apple9_flat_mask,
+            .xfb_capture = key_->vs.apple9_inputs.capture_xfb,
          };
       }
    }
@@ -2322,7 +2323,8 @@ agx_get_shader_variant(struct agx_screen *screen, struct pipe_context *pctx,
          fprintf(stderr,
                  "G15 graphics stage %s outside the bounded profile: resources=%u "
                  "binding0=%u varyings=%u linear=%d flat=%d preamble=%u scratch=%u "
-                 "ubo=%x tex=%x discard=%d psiz=%d layer=%d clip=%u pos=%u rts=%u\n",
+                 "ubo=%x tex=%x discard=%d psiz=%d layer=%d clip=%u pos=%u rts=%u "
+                 "ssbo=%x write=%x xfb=%d\n",
                  mesa_shader_stage_name(so->type), rs->resource_count,
                  rs->resource_count ? rs->resource_binding[0] : 0,
                  rs->varying_components,
@@ -2331,7 +2333,9 @@ agx_get_shader_variant(struct agx_screen *screen, struct pipe_context *pctx,
                  rs->preamble_size, rs->scratch_size, rs->ubo_mask,
                  rs->texture_mask, rs->uses_discard, rs->writes_point_size,
                  rs->writes_layer_viewport, rs->clip_distance_count,
-                 rs->position_components, rs->render_targets);
+                 rs->position_components, rs->render_targets,
+                 rs->resource_ssbo_mask, rs->resource_write_mask,
+                 rs->xfb_capture);
          agx_delete_compiled_shader(&screen->dev, compiled);
          return NULL;
       }
