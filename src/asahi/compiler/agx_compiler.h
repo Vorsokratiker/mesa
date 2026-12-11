@@ -530,6 +530,9 @@ typedef struct {
                               uint32_t *reads, uint32_t *writes);
    /* Relative dependency separation in issue positions, not hardware cycles. */
    unsigned (*schedule_delay)(const agx_instr *instruction);
+   /* With schedule_delay, a latency schedule may raise the block's register
+    * pressure up to this value (0: never above the original). */
+   unsigned schedule_pressure_limit;
    nir_shader *nir;
    mesa_shader_stage stage;
    bool is_preamble;

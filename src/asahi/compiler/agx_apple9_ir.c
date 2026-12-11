@@ -1604,7 +1604,8 @@ apple9_vir_is_control_side_effect(enum agx_apple9_vir_opcode op)
           op == AGX_APPLE9_VIR_BREAK_MASK_UNWIND ||
           op == AGX_APPLE9_VIR_WORKGROUP_BARRIER ||
           op == AGX_APPLE9_VIR_DEVICE_FENCE ||
-          op == AGX_APPLE9_VIR_HALT;
+          op == AGX_APPLE9_VIR_HALT ||
+          op == AGX_APPLE9_VIR_WAIT;
 }
 
 /* The publication selector changes the destination namespace, not its
@@ -2088,6 +2089,12 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          case AGX_APPLE9_VIR_HALT:
             valid &= instruction->encoding == AGX_APPLE9_ENC_HALT &&
                      instruction->nr_srcs == 0 && instruction->immediate == 0;
+            break;
+         case AGX_APPLE9_VIR_WAIT:
+            valid &= instruction->encoding == AGX_APPLE9_ENC_WAIT &&
+                     instruction->nr_srcs == 0 &&
+                     instruction->immediate != 0 &&
+                     (instruction->immediate & ~0x7eu) == 0;
             break;
          case AGX_APPLE9_VIR_LOOP_MASK_POP:
             valid &= instruction->encoding == AGX_APPLE9_ENC_LOOP_MASK_POP &&
@@ -6029,6 +6036,18 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       /* A device memory fence has no execution rendezvous. It is safe in
        * divergent control flow, unlike a workgroup barrier. */
       const uint8_t bytes[] = {0x07, 0x04, 0x54, 0x84, 0x0a, 0};
+      packed_init(packed, bytes, sizeof(bytes));
+      return true;
+   }
+   case AGX_APPLE9_VIR_WAIT: {
+      if (instruction->encoding != AGX_APPLE9_ENC_WAIT ||
+          instruction->nr_srcs || !instruction->immediate ||
+          (instruction->immediate & ~0x7eu) ||
+          instruction->dest != AGX_APPLE9_VREG_INVALID)
+         return false;
+      /* Hardware slot s = 0..5 (our slot s + 1) is mask bit s + 2. */
+      const uint8_t bytes[] = {0x06, (instruction->immediate << 1) & 0xfc,
+                               0x06, 0, 0x06, 0, 0x06, 0};
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }

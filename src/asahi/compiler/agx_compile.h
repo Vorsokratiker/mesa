@@ -18,6 +18,8 @@ bool agx_apple9_shared_load_any_slot(void);
 unsigned agx_apple9_shared_vec_max(void);
 bool agx_apple9_shared_load_offset(void);
 unsigned agx_apple9_unroll_shared_budget(void);
+unsigned agx_apple9_wait_op_mode(void);
+unsigned agx_apple9_sched_pressure_limit(void);
 
 struct agx_cf_binding {
    /* Base coefficient register */

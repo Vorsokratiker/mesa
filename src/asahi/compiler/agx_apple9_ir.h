@@ -156,6 +156,9 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_PRIVATE_STORE,
    AGX_APPLE9_VIR_SPILL_STORE,
    AGX_APPLE9_VIR_SPILL_LOAD,
+   /* Wait for the completion slots in immediate (bit s = slot s, 1..6)
+    * without touching a register. */
+   AGX_APPLE9_VIR_WAIT,
 };
 
 enum agx_apple9_unpack_norm_mode {

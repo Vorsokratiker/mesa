@@ -302,8 +302,11 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s)
       agx_liveness_ins_update(&s->live, node->instr);
    }
 
-   /* Bail if it looks like it's worse */
-   if (max_pressure > orig_max_pressure ||
+   /* Bail if it looks like it's worse. A latency schedule may spend
+    * registers up to the target's limit to hide load latency. */
+   bool latency_ok = ctx->schedule_delay && ctx->schedule_pressure_limit &&
+                     max_pressure <= (signed)ctx->schedule_pressure_limit;
+   if ((max_pressure > orig_max_pressure && !latency_ok) ||
        (max_pressure == orig_max_pressure && !ctx->schedule_delay)) {
       free(schedule);
       return;

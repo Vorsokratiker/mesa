@@ -125,9 +125,13 @@ apple9_dependency_delay(const struct agx_apple9_vir_instr *I)
     * the largest separation; transcendental pipelines come next. Candidate
     * selection also accounts for the completed allocation's copies/spills. */
    switch (I->op) {
+   case AGX_APPLE9_VIR_SHARED_LOAD:
+      /* Measured on G15 (tiled matmul): 24 hides more of the shared-load
+       * latency than 16; 32 and more lose again. Off with the latency
+       * pressure limit, the old value. */
+      return agx_apple9_sched_pressure_limit() ? 24 : 16;
    case AGX_APPLE9_VIR_DEVICE_LOAD:
    case AGX_APPLE9_VIR_PRIVATE_LOAD:
-   case AGX_APPLE9_VIR_SHARED_LOAD:
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
    case AGX_APPLE9_VIR_SPILL_LOAD:
@@ -747,6 +751,24 @@ apple9_pending_result(const struct apple9_pending *p, unsigned reg)
           reg - p->producer.dest < p->producer.dest_components;
 }
 
+/* Wait for a completion slot with Apple's wait instruction, without a
+ * register copy. Mode 2 merges it into a wait emitted just before. */
+static bool
+apple9_physical_wait(struct agx_apple9_vir_program *out, unsigned slot)
+{
+   struct agx_apple9_vir_instr *last = out->instruction_count
+      ? out->instructions[out->instruction_count - 1] : NULL;
+   if (agx_apple9_wait_op_mode() >= 2 && last &&
+       last->op == AGX_APPLE9_VIR_WAIT) {
+      last->immediate |= 1u << slot;
+      return true;
+   }
+   struct agx_apple9_vir_instr ins = apple9_physical_instruction(
+      AGX_APPLE9_VIR_WAIT, AGX_APPLE9_ENC_WAIT, AGX_APPLE9_VREG_INVALID);
+   ins.immediate = 1u << slot;
+   return apple9_emit_physical(out, &ins);
+}
+
 static bool
 apple9_retire(struct agx_apple9_vir_program *out,
               struct apple9_pending *pending, unsigned slot)
@@ -762,6 +784,12 @@ apple9_retire(struct agx_apple9_vir_program *out,
       reg = WAIT_REG;
       if (!apple9_physical_immediate(out, reg, 0))
          return false;
+   }
+   if (agx_apple9_wait_op_mode() && producer->op == AGX_APPLE9_VIR_SHARED_LOAD) {
+      if (!apple9_physical_wait(out, slot))
+         return false;
+      pending[slot].active = false;
+      return true;
    }
    if (!apple9_physical_copy(out, reg, reg, slot))
       return false;
@@ -992,6 +1020,15 @@ apple9_schedule_physical(struct agx_apple9_vir_program *program,
             }
             ins.scoreboard_slot = fold;
             pending[fold].active = false;
+            /* An identity copy that only consumes a shared load's slot
+             * becomes a wait instruction. */
+            if (agx_apple9_wait_op_mode() && apple9_identity(&ins) &&
+                ins.dest == ins.src[0] && !apple9_async(&ins) &&
+                pending[fold].producer.op == AGX_APPLE9_VIR_SHARED_LOAD) {
+               if (!apple9_physical_wait(&out, fold))
+                  goto cleanup;
+               continue;
+            }
          }
 
          if (apple9_async(&ins)) {
@@ -1055,6 +1092,15 @@ cleanup:
    return success;
 }
 
+/* Compute shaders trade registers for hidden load latency (tested on G15
+ * compute only; graphics keeps the old candidate choice). */
+static bool
+apple9_latency_first(const nir_shader *nir)
+{
+   return nir && nir->info.stage == MESA_SHADER_COMPUTE &&
+          agx_apple9_sched_pressure_limit();
+}
+
 static bool
 apple9_allocate_candidate(struct agx_apple9_vir_program *program,
                           nir_shader *nir, bool cost_constraints, bool latency,
@@ -1072,6 +1118,8 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
    if (latency) {
       ra.ctx->schedule_resources = apple9_schedule_resources;
       ra.ctx->schedule_delay = apple9_schedule_delay;
+      ra.ctx->schedule_pressure_limit = apple9_latency_first(nir)
+         ? agx_apple9_sched_pressure_limit() : 0;
    }
    agx_dce(ra.ctx, true);
    agx_pressure_schedule(ra.ctx);
@@ -1223,9 +1271,20 @@ apple9_allocation_cost(const struct agx_apple9_vir_program *p)
 
 static bool
 apple9_allocation_cheaper(struct apple9_allocation_cost a,
-                          struct apple9_allocation_cost b)
+                          struct apple9_allocation_cost b, bool latency_first)
 {
    if (a.spills != b.spills) return a.spills < b.spills;
+   /* With a latency pressure limit, compare modelled cycles: issued
+    * instructions plus dependency stalls, and 4 per register, since more
+    * registers mean fewer resident SIMD-groups. Measured on G15: loads
+    * moved early pay off when they remove most stalls (tiled matmul
+    * +16%), not when 32 loads queue behind six completion slots. */
+   if (latency_first) {
+      uint64_t ca = a.instructions + a.dependency_gaps + 4ull * a.registers;
+      uint64_t cb = b.instructions + b.dependency_gaps + 4ull * b.registers;
+      if (ca != cb)
+         return ca < cb;
+   }
    if (a.instructions != b.instructions) return a.instructions < b.instructions;
    if (a.bytes != b.bytes) return a.bytes < b.bytes;
    if (a.registers != b.registers) return a.registers < b.registers;
@@ -1252,7 +1311,8 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
       const char *unused_reason = NULL;
       if (apple9_allocate_candidate(program, nir, true, false, &alternative,
                                      &unused_reason) &&
-          apple9_allocation_cheaper(apple9_allocation_cost(&alternative), cost))
+          apple9_allocation_cheaper(apple9_allocation_cost(&alternative), cost,
+                                     apple9_latency_first(nir)))
          SWAP(best, alternative);
    }
    agx_apple9_vir_finish(&alternative);
@@ -1266,7 +1326,8 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
          const char *unused_reason = NULL;
          if (apple9_allocate_candidate(program, nir, banks, true, &alternative,
                                         &unused_reason) &&
-             apple9_allocation_cheaper(apple9_allocation_cost(&alternative), cost)) {
+             apple9_allocation_cheaper(apple9_allocation_cost(&alternative), cost,
+                                     apple9_latency_first(nir))) {
             SWAP(best, alternative);
             cost = apple9_allocation_cost(&best);
          }

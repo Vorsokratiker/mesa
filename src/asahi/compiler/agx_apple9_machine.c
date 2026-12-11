@@ -104,6 +104,12 @@ const struct agx_apple9_machine agx_apple9_machine = {
  * cache, liveness, or source-file state.
  */
 static const struct agx_apple9_encoding_info encodings[] = {
+   /* 06 MM 06 00 06 00 06 00: MM = slot mask << 2, as in macOS binaries
+    * after shared loads (run Q). */
+   [AGX_APPLE9_ENC_WAIT] = {
+      .name = "wait", .length = 8,
+      .allocator_safe = true, .evidence = AGX_APPLE9_EVIDENCE_BYTE_DIFF,
+   },
    [AGX_APPLE9_ENC_HALT] = {
       .name = "halt", .length = 4,
       .allocator_safe = true, .evidence = AGX_APPLE9_EVIDENCE_HARDWARE,

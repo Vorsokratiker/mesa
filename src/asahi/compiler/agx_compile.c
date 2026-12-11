@@ -113,6 +113,28 @@ agx_apple9_shared_load_offset(void)
  * loads' addresses become constant offsets. 0 disables it. */
 DEBUG_GET_ONCE_NUM_OPTION(agx_apple9_unroll_shared, "ASAHI_G15_UNROLL_SHARED", 2048)
 
+/* Shared-load completions are waited for with Apple's wait instruction
+ * instead of an identity copy: 0 copy, 1 one wait per slot, 2 adjacent
+ * waits merged into one mask. */
+DEBUG_GET_ONCE_NUM_OPTION(agx_apple9_wait_op, "ASAHI_G15_WAIT_OP", 0)
+
+/* A latency schedule (loads moved early) may raise register pressure up to
+ * this many 16-bit register halves; 0 keeps the old rule (never above the
+ * pressure-only order). */
+DEBUG_GET_ONCE_NUM_OPTION(agx_apple9_sched_pressure, "ASAHI_G15_SCHED_PRESSURE", 96)
+
+unsigned
+agx_apple9_sched_pressure_limit(void)
+{
+   return debug_get_option_agx_apple9_sched_pressure();
+}
+
+unsigned
+agx_apple9_wait_op_mode(void)
+{
+   return debug_get_option_agx_apple9_wait_op();
+}
+
 unsigned
 agx_apple9_unroll_shared_budget(void)
 {
