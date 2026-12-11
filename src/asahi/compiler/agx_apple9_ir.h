@@ -548,6 +548,8 @@ uint32_t agx_apple9_vir_emit_unpack_norm(struct agx_apple9_vir_program *program,
                                         uint32_t src, unsigned mode);
 uint32_t agx_apple9_vir_emit_mul_wide(struct agx_apple9_vir_program *program,
                                      const uint32_t src[2], bool is_signed);
+bool agx_apple9_vir_widen_last_dest(struct agx_apple9_vir_program *program,
+                                    unsigned components);
 
 uint32_t agx_apple9_vir_emit_device_load_vector(
    struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,

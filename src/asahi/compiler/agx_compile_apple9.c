@@ -1775,6 +1775,35 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             lower->program.instructions[lower->program.instruction_count - 1]
                ->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
          }
+      } else if (intr && intr->intrinsic == nir_intrinsic_load_shared &&
+                 intr->def.num_components > 1 &&
+                 agx_apple9_shared_vec_max() >= intr->def.num_components) {
+         const unsigned components = intr->def.num_components;
+         if (scalar.def->bit_size != 32 || (components != 2 && components != 4) ||
+             nir_intrinsic_align(intr) < 4 * components ||
+             lower->shared_argument == UINT_MAX)
+            return AGX_APPLE9_VREG_INVALID;
+         uint32_t address = apple9_lower_dag_scalar(lower,
+            nir_get_scalar(intr->src[0].ssa, 0));
+         unsigned offset = nir_intrinsic_base(intr);
+         if (offset) {
+            uint32_t add[] = {address, apple9_dag_imm(lower, offset)};
+            address = apple9_dag_emit(lower, AGX_APPLE9_VIR_IADD,
+               AGX_APPLE9_ENC_INT_ADD_EXTENDED, add, 2, 0);
+         }
+         /* The index counts 32-bit words for every width. */
+         address = apple9_dag_shift_imm(lower, nir_op_ushr, address, 2);
+         uint32_t base = apple9_dag_emit(lower, AGX_APPLE9_VIR_SHARED_LOAD,
+            AGX_APPLE9_ENC_SHARED_LOAD, &address, 1,
+            lower->argument_base + lower->shared_argument);
+         if (base == AGX_APPLE9_VREG_INVALID ||
+             !agx_apple9_vir_widen_last_dest(&lower->program, components))
+            return AGX_APPLE9_VREG_INVALID;
+         lower->program.instructions[lower->program.instruction_count - 1]
+            ->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+         for (unsigned c = 0; c < components; ++c)
+            lower->ssa_to_vreg[scalar.def->index * 4 + c] = base + c;
+         return lower->ssa_to_vreg[key];
       } else if (intr && intr->intrinsic == nir_intrinsic_load_shared) {
          if (scalar.def->bit_size != 32 ||
              nir_intrinsic_align_mul(intr) < 4 ||
@@ -4263,6 +4292,19 @@ apple9_legalize_buffer_accesses(nir_shader *nir)
    nir->options = saved_options;
 }
 
+static bool
+apple9_shared_vectorize_cb(unsigned align_mul, unsigned align_offset,
+                           unsigned bit_size, unsigned num_components,
+                           int64_t hole_size, nir_intrinsic_instr *low,
+                           nir_intrinsic_instr *high, void *data)
+{
+   if (hole_size > 0 || bit_size != 32 || low->intrinsic != nir_intrinsic_load_shared ||
+       (num_components != 2 && num_components != 4) ||
+       num_components > agx_apple9_shared_vec_max())
+      return false;
+   return nir_combined_align(align_mul, align_offset) >= 4 * num_components;
+}
+
 static void
 apple9_prepare_dag(nir_shader *nir)
 {
@@ -4277,6 +4319,13 @@ apple9_prepare_dag(nir_shader *nir)
       .callback = agx_mem_vectorize_cb,
    };
    nir_opt_load_store_vectorize(nir, &vector_options);
+   if (agx_apple9_shared_vec_max() >= 2) {
+      const nir_load_store_vectorize_options shared_options = {
+         .modes = nir_var_mem_shared,
+         .callback = apple9_shared_vectorize_cb,
+      };
+      nir_opt_load_store_vectorize(nir, &shared_options);
+   }
 
    apple9_legalize_buffer_accesses(nir);
    bool progress;

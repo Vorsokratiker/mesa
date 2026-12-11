@@ -581,6 +581,17 @@ agx_apple9_vir_emit_mul_wide(struct agx_apple9_vir_program *program,
    return value;
 }
 
+bool
+agx_apple9_vir_widen_last_dest(struct agx_apple9_vir_program *program,
+                               unsigned components)
+{
+   if (!program || !program->instruction_count || components < 2 || components > 4 ||
+       !apple9_vir_append_values(program, components - 1))
+      return false;
+   program->instructions[program->instruction_count - 1]->dest_components = components;
+   return true;
+}
+
 uint32_t
 agx_apple9_vir_emit_device_load_vector(
    struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
@@ -6068,7 +6079,10 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       if (instruction->encoding != (load ? AGX_APPLE9_ENC_SHARED_LOAD
                                           : AGX_APPLE9_ENC_SHARED_STORE) ||
           instruction->nr_srcs != (load ? 1 : 2) || instruction->immediate >= 64 ||
-          instruction->dest_components != (load ? 1 : 0) ||
+          (load ? (instruction->dest_components != 1 &&
+                   instruction->dest_components != 2 &&
+                   instruction->dest_components != 4)
+                : instruction->dest_components != 0) ||
           (load ? instruction->dest == AGX_APPLE9_VREG_INVALID
                 : instruction->dest != AGX_APPLE9_VREG_INVALID) ||
           (load && (instruction->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
@@ -6094,6 +6108,16 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          load ? 0xc0 : 0x30,
          load ? 0x08 : 0x02, 0};
       packed_init(packed, bytes, sizeof(bytes));
+      if (load && instruction->dest_components > 1) {
+         if (data + instruction->dest_components > 64)
+            return false;
+         /* The device-load width bits (vec2 0x08, vec4 0x06 with format
+          * 0x11), shifted left by two like the other shared-load fields:
+          * vec2 0x64, vec4 0x5c in byte 8. The result occupies consecutive
+          * registers from data; the index still counts words. */
+         static const uint8_t width[] = {0, 0x08, 0x0c, 0x06};
+         packed->bytes[8] = ((0x11 | width[instruction->dest_components - 1]) << 2) & 0xff;
+      }
       return true;
    }
    case AGX_APPLE9_VIR_SUBGROUP_SCAN_IADD: {

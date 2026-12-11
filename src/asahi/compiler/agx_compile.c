@@ -86,6 +86,17 @@ agx_apple9_shared_load_any_slot(void)
    return debug_get_option_agx_apple9_shared_slots();
 }
 
+/* Adjacent, naturally aligned 32-bit shared loads are merged into one
+ * vec2/vec4 load. ASAHI_G15_SHARED_VEC is the largest width (default 4);
+ * 1 keeps scalar shared loads. */
+DEBUG_GET_ONCE_NUM_OPTION(agx_apple9_shared_vec, "ASAHI_G15_SHARED_VEC", 4)
+
+unsigned
+agx_apple9_shared_vec_max(void)
+{
+   return debug_get_option_agx_apple9_shared_vec();
+}
+
 int agx_compiler_debug = 0;
 
 /*
