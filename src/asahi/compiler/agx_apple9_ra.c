@@ -998,7 +998,8 @@ apple9_schedule_physical(struct agx_apple9_vir_program *program,
             unsigned slot = 0;
             if (apple9_async_sr(&ins)) {
                slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
-            } else if (ins.op == AGX_APPLE9_VIR_SHARED_LOAD ||
+            } else if ((ins.op == AGX_APPLE9_VIR_SHARED_LOAD &&
+                        !agx_apple9_shared_load_any_slot()) ||
                        ins.op == AGX_APPLE9_VIR_PRIVATE_LOAD) {
                slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
             } else {

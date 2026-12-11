@@ -6071,19 +6071,27 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           instruction->dest_components != (load ? 1 : 0) ||
           (load ? instruction->dest == AGX_APPLE9_VREG_INVALID
                 : instruction->dest != AGX_APPLE9_VREG_INVALID) ||
-          (load && instruction->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_6))
+          (load && (instruction->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
+                    instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)))
          return false;
       unsigned data = phys[load ? instruction->dest : instruction->src[0]];
       unsigned index = phys[instruction->src[load ? 0 : 1]];
       if (data >= 64 || index >= 64)
          return false;
+      /* Shared loads use the device-load field layout shifted left by two
+       * bits (index, format 0x11 -> 0x44). The device result slot s = 0..5
+       * sits in bits 70-71 (s & 3) and 72 (s >> 2); shifted, bits 72-73 and
+       * 74, i.e. byte 9 = 0x08 | (s & 3) | (s >> 2) << 2. Slot 6 gives the
+       * hardware-tested 0x0d. */
+      const unsigned s = load ? instruction->producer_scoreboard_slot - 1 : 0;
       /* Shared roots use halfword indices; word offsets occupy the low
        * half of the selected GPR. Load completion uses the shared pipeline's
        * slot-6 form. Keep it separate from the device-load token encoding. */
       const uint8_t bytes[] = {load ? 0x67 : 0xe7, 0x02, 0x54, data << 1,
          instruction->immediate << 2, index << 2,
          (instruction->live_after_mask & (load ? 1 : 2)) ? 0 : 0x80, 0,
-         0x44, load ? 0x0d : 0x02, 0, load ? 0xc0 : 0x30,
+         0x44, load ? 0x08 | (s & 3) | ((s >> 2) << 2) : 0x02, 0,
+         load ? 0xc0 : 0x30,
          load ? 0x08 : 0x02, 0};
       packed_init(packed, bytes, sizeof(bytes));
       return true;

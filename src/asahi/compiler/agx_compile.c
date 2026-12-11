@@ -75,6 +75,17 @@ agx_apple9_load_index_read_at_issue(void)
    return debug_get_option_agx_apple9_load_war();
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(agx_apple9_shared_slots, "ASAHI_G15_SHARED_SLOTS", true)
+
+/* Shared loads take any free completion slot, so up to six are in flight.
+ * ASAHI_G15_SHARED_SLOTS=0 restores the fixed slot 6, where each further
+ * shared load retires the previous one. */
+bool
+agx_apple9_shared_load_any_slot(void)
+{
+   return debug_get_option_agx_apple9_shared_slots();
+}
+
 int agx_compiler_debug = 0;
 
 /*

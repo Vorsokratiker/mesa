@@ -14,6 +14,7 @@
 /* Shared by the standalone compiler and the driver's device initialization. */
 bool agx_apple9_trace_enabled(void);
 bool agx_apple9_load_index_read_at_issue(void);
+bool agx_apple9_shared_load_any_slot(void);
 
 struct agx_cf_binding {
    /* Base coefficient register */
