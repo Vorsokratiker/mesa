@@ -2100,7 +2100,38 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
     * never bound: stencil tests are refused and stencil clears dropped. */
    /* Z16 too (ASAHI_G15_Z16, default 1), one 128x64 page per 16 KiB (at least
     * 128x64; the kernel reads the ZLS depth format). */
-   if (fb->zsbuf.texture) {
+   /* Stencil-only: a framebuffer whose depth/stencil attachment is a bare
+    * S8 buffer (Chrome's canvas clips and Skia's stencil paths). The ZLS
+    * control word has separate stencil load and store bits, the kernel bounds
+    * the S8 buffer by itself (g15_check_stencil) and checks depth only when
+    * one is bound. Qualified on a J613: S8 from 1x1 to 1131x510 across two
+    * renders, piglit's stencil tests (19 fixed, none worse) and Chrome's GPU
+    * canvas. On by default; ASAHI_G15_STENCIL_ONLY=0 turns it off. */
+   static int stencil_only = -1;
+   if (stencil_only < 0) {
+      const char *env = getenv("ASAHI_G15_STENCIL_ONLY");
+      stencil_only = !(env && !strcmp(env, "0"));
+   }
+   if (fb->zsbuf.texture &&
+       !util_format_has_depth(util_format_description(fb->zsbuf.format)) &&
+       stencil_only) {
+      const struct agx_resource *s = agx_resource(fb->zsbuf.texture);
+      if (s->layout.format != PIPE_FORMAT_S8_UINT ||
+          s->layout.tiling != AIL_TILING_GPU || s->layout.compressed ||
+          s->layout.levels != 1 || MAX2(s->base.nr_samples, 1) != 1 ||
+          fb->zsbuf.level != 0 || fb->zsbuf.first_layer != 0 ||
+          fb->zsbuf.last_layer != 0 || s->base.width0 != fb->width ||
+          s->base.height0 != fb->height) {
+         if (getenv("AGX_G15_TRACE_TARGET"))
+            fprintf(stderr, "G15 stencil-only target refused: %s layout %s tiling %d "
+                    "comp %d levels %u %ux%u fb %ux%u\n",
+                    util_format_short_name(fb->zsbuf.format),
+                    util_format_short_name(s->layout.format), s->layout.tiling,
+                    s->layout.compressed, s->layout.levels, s->base.width0,
+                    s->base.height0, fb->width, fb->height);
+         return false;
+      }
+   } else if (fb->zsbuf.texture) {
       const struct agx_resource *z = agx_resource(fb->zsbuf.texture);
       bool z16 = z->layout.format == PIPE_FORMAT_Z16_UNORM &&
                  agx_device(fb->zsbuf.texture->screen)->g15_z16;
