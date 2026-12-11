@@ -121,6 +121,10 @@ struct ra_ctx {
    const struct agx_reg_constraint *preferred;
    const unsigned *scarcity;
    unsigned demand;
+
+   /* Intersection of the constraints of each value's uses (only with
+    * ra_target.evict_in_use_range), for relocating evicted scalars. */
+   const struct agx_reg_constraint *use_range;
 };
 
 /*
@@ -847,10 +851,71 @@ assign_regs(struct ra_ctx *rctx, agx_index v, unsigned reg)
    }
 }
 
+/* Relocate a scalar inside the register range its uses accept: to a free
+ * register there, or by moving out an occupant whose uses accept any
+ * register. Otherwise a use would copy it back (once per loop iteration
+ * when the eviction repeats inside an unrolled loop body). */
+static bool
+relocate_in_use_range(struct ra_ctx *rctx, unsigned ssa)
+{
+   /* One 32-bit register: two aligned halves. */
+   const unsigned n = rctx->ncomps[ssa];
+   if (!rctx->use_range || n > 2 || rctx->classes[ssa] != RA_GPR)
+      return false;
+   const unsigned bound = rctx->bound[RA_GPR];
+   struct agx_reg_constraint r = rctx->use_range[ssa];
+   if (r.min > r.max || (r.min == 0 && r.max + n >= bound))
+      return false;
+
+   unsigned first = ALIGN_POT(MAX2(r.min, reserved_size(rctx->shader)), n);
+   unsigned last = MIN2(r.max, bound - n);
+#define RANGE_REG_FREE(h) (!BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], h, n) && \
+                     !(rctx->pinned && BITSET_TEST_COUNT(rctx->pinned, h, n)))
+   for (unsigned h = first; h <= last; h += n) {
+      if (RANGE_REG_FREE(h)) {
+         BITSET_SET_COUNT(rctx->used_regs[RA_GPR], h, n);
+         set_ssa_to_reg(rctx, ssa, h);
+         return true;
+      }
+   }
+
+   unsigned free_reg = ~0u;
+   for (unsigned h = ALIGN_POT(reserved_size(rctx->shader), n); h + n <= bound;
+        h += n) {
+      if ((h < first || h > last) && RANGE_REG_FREE(h)) {
+         free_reg = h;
+         break;
+      }
+   }
+   if (free_reg == ~0u)
+      return false;
+
+   for (unsigned h = first; h <= last; h += n) {
+      if (!BITSET_TEST(rctx->used_regs[RA_GPR], h) ||
+          (rctx->pinned && BITSET_TEST_COUNT(rctx->pinned, h, n)))
+         continue;
+      unsigned owner = rctx->reg_to_ssa[h];
+      if (rctx->ssa_to_reg[owner] != h || rctx->ncomps[owner] != n ||
+          rctx->classes[owner] != RA_GPR || rctx->sizes[owner] != rctx->sizes[ssa])
+         continue;
+      struct agx_reg_constraint o = rctx->use_range[owner];
+      if (o.min > o.max || o.min > free_reg || o.max < free_reg)
+         continue;
+      BITSET_SET_COUNT(rctx->used_regs[RA_GPR], free_reg, n);
+      set_ssa_to_reg(rctx, owner, free_reg);
+      set_ssa_to_reg(rctx, ssa, h);
+      return true;
+   }
+#undef RANGE_REG_FREE
+   return false;
+}
+
 static void
 relocate_unconstrained(struct ra_ctx *rctx, unsigned ssa)
 {
    unsigned reg, count = rctx->ncomps[ssa];
+   if (relocate_in_use_range(rctx, ssa))
+      return;
    if (find_regs_simple(rctx, RA_GPR, count, count, ssa, &reg)) {
       BITSET_SET_COUNT(rctx->used_regs[RA_GPR], reg, count);
       set_ssa_to_reg(rctx, ssa, reg);
@@ -1705,6 +1770,27 @@ constraint_preferences(agx_context *ctx, struct agx_reg_constraint *preferred,
    }
 }
 
+static void
+use_ranges(agx_context *ctx, struct agx_reg_constraint *range,
+           unsigned max_regs)
+{
+   for (unsigned v = 0; v < ctx->alloc; ++v)
+      range[v] = (struct agx_reg_constraint){0, max_regs - 1, 1};
+
+   agx_foreach_instr_global(ctx, I) {
+      if (!I->reg_constraints)
+         continue;
+      agx_foreach_ssa_src(I, s) {
+         struct agx_reg_constraint c = I->reg_constraints[I->nr_dests + s];
+         if (I->src[s].memory || c.min == c.max)
+            continue;
+         struct agx_reg_constraint *r = &range[I->src[s].value];
+         r->min = MAX2(r->min, c.min);
+         r->max = MIN2(r->max, c.max);
+      }
+   }
+}
+
 void
 agx_ra(agx_context *ctx)
 {
@@ -1918,6 +2004,13 @@ agx_ra(agx_context *ctx)
          constraint_preferences(ctx, preferred, scarcity, max_regs);
    }
 
+   struct agx_reg_constraint *use_range = NULL;
+   if (ctx->ra_target.evict_in_use_range) {
+      use_range = calloc(ctx->alloc, sizeof(*use_range));
+      if (use_range)
+         use_ranges(ctx, use_range, max_regs);
+   }
+
    unsigned reg_count = 0, mem_slot_count = 0;
 
    /* Assign registers in dominance-order. This coincides with source-order due
@@ -1939,6 +2032,7 @@ agx_ra(agx_context *ctx)
          .count[RA_GPR] = &reg_count,
          .count[RA_MEM] = &mem_slot_count,
          .preferred = preferred,
+         .use_range = use_range,
          .scarcity = scarcity,
          .demand = demand,
       });
@@ -2105,4 +2199,5 @@ agx_ra(agx_context *ctx)
    free(classes);
    free(visited);
    free(preferred);
+   free(use_range);
 }

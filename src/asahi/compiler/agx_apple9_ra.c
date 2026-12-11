@@ -1115,6 +1115,8 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
    if (!ra.ctx || !apple9_shared_dataflow(&ra, nir, reason))
       goto cleanup;
    ra.ctx->ra_target.cost_register_constraints = cost_constraints;
+   const char *evict_env = getenv("ASAHI_G15_EVICT_RANGE");
+   ra.ctx->ra_target.evict_in_use_range = !evict_env || strcmp(evict_env, "0");
    if (latency) {
       ra.ctx->schedule_resources = apple9_schedule_resources;
       ra.ctx->schedule_delay = apple9_schedule_delay;

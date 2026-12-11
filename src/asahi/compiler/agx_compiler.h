@@ -517,6 +517,9 @@ struct agx_ra_target {
     * while declining this optional code-size/occupancy tradeoff. */
    bool disable_occupancy_rematerialization;
    bool cost_register_constraints;
+   /* Values moved aside to make room stay inside the register range all
+    * their constrained uses accept, so no use copies them back. */
+   bool evict_in_use_range;
 };
 
 typedef struct {

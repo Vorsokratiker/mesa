@@ -843,6 +843,9 @@ struct apple9_dag_lower {
    struct agx_apple9_vir_program program;
    nir_shader *nir;
    uint32_t *ssa_to_vreg;
+   /* Block of each constant's cached register (see apple9_block_const). */
+   struct agx_apple9_block **const_block;
+   struct agx_apple9_block *zero_block;
    struct agx_apple9_block **nir_blocks;
    unsigned ssa_map_count;
    uint32_t system_vreg[256];
@@ -930,11 +933,29 @@ apple9_dag_imm(struct apple9_dag_lower *lower, uint32_t value)
                                       value);
 }
 
+/* Constants are cached per block: one register reused across blocks would
+ * stay live through every loop between its uses, and the allocator then
+ * evicts and restores it at each back edge. A move per block is cheaper.
+ * ASAHI_G15_BLOCK_CONST=0 caches for the whole shader as before. */
+static bool
+apple9_block_const(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("ASAHI_G15_BLOCK_CONST");
+      on = !env || strcmp(env, "0");
+   }
+   return on;
+}
+
 static uint32_t
 apple9_dag_zero(struct apple9_dag_lower *lower)
 {
-   if (lower->zero_vreg == AGX_APPLE9_VREG_INVALID)
+   if (lower->zero_vreg == AGX_APPLE9_VREG_INVALID ||
+       (apple9_block_const() && lower->zero_block != lower->program.current_block)) {
       lower->zero_vreg = apple9_dag_imm(lower, 0);
+      lower->zero_block = lower->program.current_block;
+   }
    return lower->zero_vreg;
 }
 
@@ -1837,7 +1858,9 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       lower->reason = "Apple9 DAG compiler encountered an invalid SSA index";
       return AGX_APPLE9_VREG_INVALID;
    }
-   if (lower->ssa_to_vreg[key] != AGX_APPLE9_VREG_INVALID)
+   if (lower->ssa_to_vreg[key] != AGX_APPLE9_VREG_INVALID &&
+       !(apple9_block_const() && nir_scalar_is_const(scalar) &&
+         lower->const_block[key] != lower->program.current_block))
       return lower->ssa_to_vreg[key];
 
    uint32_t value = AGX_APPLE9_VREG_INVALID;
@@ -1847,6 +1870,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       if (scalar.def->bit_size < 32)
          constant &= BITFIELD_MASK(scalar.def->bit_size);
       value = apple9_dag_imm(lower, constant);
+      lower->const_block[key] = lower->program.current_block;
    } else if (nir_def_instr_type(scalar.def) == nir_instr_type_tex) {
       nir_tex_instr *tex = nir_instr_as_tex(nir_def_instr(scalar.def));
       if (!apple9_texture_supported(tex)) {
@@ -4784,6 +4808,11 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    }
    for (unsigned i = 0; i < lower.ssa_map_count; ++i)
       lower.ssa_to_vreg[i] = AGX_APPLE9_VREG_INVALID;
+   lower.const_block = calloc(lower.ssa_map_count, sizeof(*lower.const_block));
+   if (lower.const_block == NULL) {
+      *reason = "out of memory indexing Apple9 NIR";
+      goto fail;
+   }
 
    /* Both demotion and explicit depth export consume raster coverage.
     * Do not let depth-only shaders use uninitialized coverage SSA indices. */
@@ -5159,6 +5188,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
 
    free(lower.nir_blocks);
    free(lower.ssa_to_vreg);
+   free(lower.const_block);
    agx_apple9_vir_finish(&lower.program);
    util_dynarray_fini(&loads);
    util_dynarray_fini(&stores);
@@ -5168,6 +5198,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
 fail:
    free(lower.nir_blocks);
    free(lower.ssa_to_vreg);
+   free(lower.const_block);
    agx_apple9_vir_finish(&lower.program);
    util_dynarray_fini(&loads);
    util_dynarray_fini(&stores);
