@@ -2687,7 +2687,7 @@ apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
          apple9_compare_buffer_resource);
    if (nir->info.shared_size) {
       if (nir->info.stage != MESA_SHADER_COMPUTE ||
-          nir->info.shared_size > 1024 ||
+          nir->info.shared_size > 32768 || /* the launch gate decides */
           map->count == AGX_APPLE9_COMPUTE_MAX_RESOURCES) {
          *reason = "Apple9 shared memory exceeds the supported compute allocation";
          return false;

@@ -80,8 +80,9 @@ apple9_compute_profile_valid(const struct agx_apple9_compute_profile *profile,
        profile->resource_binding_count > abi->resource_count ||
        (profile->abi == AGX_APPLE9_COMPUTE_ABI_DIRECT_BUFFERS &&
         profile->resource_binding_count > AGX_APPLE9_COMPUTE_DIRECT_MAX_RESOURCES) ||
+       /* the largest (G15) sizes; the launch builder checks the device's */
        !agx_apple9_launch_threadgroup_memory_supported(
-          profile->required_threadgroup_memory_bytes) ||
+          profile->required_threadgroup_memory_bytes, true) ||
        (profile->atomic_frame_size != 0 && profile->atomic_frame_size != 4) ||
        profile->preamble_size > AGX_APPLE9_MAX_PREAMBLE_BYTES ||
        profile->scratch_size > AGX_APPLE9_MAX_SCRATCH_BYTES ||

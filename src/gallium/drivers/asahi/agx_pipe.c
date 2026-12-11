@@ -2828,13 +2828,6 @@ agx_init_compute_caps(struct pipe_screen *pscreen)
       os_get_gpu_heap_size(screen->heap_memory_percent, NULL);
 
    caps->max_local_size = 32768;
-   /* G15 launches encode threadgroup memory of 128 to 1024 bytes only (the
-    * M4 launch record); larger sizes are refused by the compiler. Advertise
-    * what runs, so applications get a link error instead of a failed
-    * dispatch. Below GLES 3.1's 16 KiB minimum: larger sizes are open. */
-   if (dev->g15_graphics || dev->g15_compute)
-      caps->max_local_size = 1024;
-
    caps->max_clock_frequency = dev->params.max_frequency_khz / 1000;
 
    caps->max_compute_units = agx_get_num_cores(dev);

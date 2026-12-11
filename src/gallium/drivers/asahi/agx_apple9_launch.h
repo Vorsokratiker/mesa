@@ -51,7 +51,7 @@ struct agx_apple9_launch_parameters {
 
 /* Current T8132 execution evidence covers these allocation sizes. This does
  * not imply that the compiler implements shared load/store/barrier lowering. */
-bool agx_apple9_launch_threadgroup_memory_supported(uint32_t bytes);
+bool agx_apple9_launch_threadgroup_memory_supported(uint32_t bytes, bool g15);
 
 /* Offset of the encoded entry field, for diagnostics and frame inspection. */
 size_t agx_apple9_launch_call_offset(enum agx_apple9_launch_stage stage,

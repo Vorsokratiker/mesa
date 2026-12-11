@@ -16,10 +16,14 @@ write16(uint8_t *p, uint16_t value)
 }
 
 bool
-agx_apple9_launch_threadgroup_memory_supported(uint32_t bytes)
+agx_apple9_launch_threadgroup_memory_supported(uint32_t bytes, bool g15)
 {
+   /* G15: 128 B to 32 KiB executed (128 B, 1, 8 and 32 KiB shown exact by
+    * encoding a smaller size than the shader uses). Others: the M4 sizes
+    * with execution evidence, 128 to 1024 bytes. */
+   uint32_t max = g15 ? 32768 : 1024;
    return bytes == 0 ||
-          (bytes >= 128 && bytes <= 1024 && !(bytes & (bytes - 1)));
+          (bytes >= 128 && bytes <= max && !(bytes & (bytes - 1)));
 }
 
 size_t
@@ -44,7 +48,11 @@ encode_allocation(uint8_t out[8], enum agx_apple9_launch_stage stage,
    out[2] = 0x2a;
    out[3] = 0x41;
    if (stage == AGX_APPLE9_LAUNCH_COMPUTE && params->threadgroup_memory_bytes) {
-      write16(out + 4, (params->threadgroup_memory_bytes << 2) | 0x80);
+      /* (bytes << 2) | 0x80, 24 bits: the size continues into byte 6
+       * (32 KiB = 0x20080 executes as 32 KiB on G15). */
+      uint32_t v = (params->threadgroup_memory_bytes << 2) | 0x80;
+      write16(out + 4, v);
+      out[6] = v >> 16;
    } else if (stage == AGX_APPLE9_LAUNCH_FRAGMENT) {
       unsigned units = (params->tile_bytes + 7) / 8;
       if (params->samples == 4) {
@@ -140,7 +148,9 @@ agx_apple9_launch_build(uint8_t *out, size_t capacity,
        params->publication_count > 1022 ||
        (params->threadgroup_memory_bytes &&
         (!compute || !agx_apple9_launch_threadgroup_memory_supported(
-                        params->threadgroup_memory_bytes))) ||
+                        params->threadgroup_memory_bytes,
+                        params->target_format ==
+                           AGX_APPLE9_LAUNCH_TARGET_G15_ABSOLUTE))) ||
        (compute && !agx_apple9_launch_call_offset(stage, params->resource_count)) ||
        (stage == AGX_APPLE9_LAUNCH_FRAGMENT &&
         (params->tile_bytes > (params->samples == 1 ? 128 : 64) ||
