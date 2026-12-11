@@ -97,6 +97,17 @@ agx_apple9_shared_vec_max(void)
    return debug_get_option_agx_apple9_shared_vec();
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(agx_apple9_shared_offset, "ASAHI_G15_SHARED_OFFSET", true)
+
+/* Shared loads carry a 10-bit word offset (measured in macOS binaries), so
+ * a constant part of the address needs no add. ASAHI_G15_SHARED_OFFSET=0
+ * computes every address in registers as before. */
+bool
+agx_apple9_shared_load_offset(void)
+{
+   return debug_get_option_agx_apple9_shared_offset();
+}
+
 int agx_compiler_debug = 0;
 
 /*

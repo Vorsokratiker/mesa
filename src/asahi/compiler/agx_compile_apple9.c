@@ -1582,6 +1582,132 @@ apple9_lower_interpolated_input(struct apple9_dag_lower *lower,
 }
 
 static uint32_t
+apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar);
+
+/* Peel constant addends (multiples of align) off s while *total stays at
+ * most limit. */
+static nir_scalar
+apple9_peel_constant(nir_scalar s, uint32_t *total, uint32_t limit,
+                     uint32_t align)
+{
+   while (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(b)) {
+         nir_scalar t = a;
+         a = b;
+         b = t;
+      }
+      if (!nir_scalar_is_const(b))
+         break;
+      uint64_t c = nir_scalar_as_uint(b);
+      if (c % align || c > limit - *total)
+         break;
+      *total += c;
+      s = a;
+   }
+   return s;
+}
+
+/* Whether s is x << 2 or x * 4; then x is the word index of byte address s. */
+static bool
+apple9_scalar_times4(nir_scalar s, nir_scalar *x)
+{
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_ishl) {
+      nir_scalar k = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(k) || nir_scalar_as_uint(k) != 2)
+         return false;
+      *x = nir_scalar_chase_alu_src(s, 0);
+      return true;
+   }
+   if (op == nir_op_imul || op == nir_op_amul) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar k = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(k) && nir_scalar_as_uint(k) == 4) {
+            *x = nir_scalar_chase_alu_src(s, 1 - i);
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Word index register for a 32-bit shared load at byte address src[0] +
+ * base_bytes. Constant addends of the address go to the load's 10-bit word
+ * offset (*words) instead of an add, as Apple's compiler does. An address
+ * x << 2 uses x as the index without a shift: the hardware reads the low 16
+ * bits of the index register, which are the same for both (measured: bases
+ * that are negative before the offset is added still read the right word). */
+static uint32_t
+apple9_shared_load_index(struct apple9_dag_lower *lower,
+                         nir_intrinsic_instr *intr, unsigned base_bytes,
+                         unsigned *words)
+{
+   /* Constants past the field keep their multiple of 1024 words in one add
+    * on the index, which loads with the same base share. */
+   const uint32_t max_words = 1023, limit = 1u << 20;
+   nir_scalar addr = nir_get_scalar(intr->src[0].ssa, 0);
+   *words = 0;
+   if (agx_apple9_shared_load_offset() && !(base_bytes & 3) &&
+       base_bytes <= 4 * limit) {
+      uint32_t bytes = base_bytes;
+      /* Shared addresses arrive as u2u16 of a 32-bit byte address; the
+       * index register's low 16 bits are all the hardware reads. */
+      while (nir_scalar_is_alu(addr) &&
+             (nir_scalar_alu_op(addr) == nir_op_u2u16 ||
+              nir_scalar_alu_op(addr) == nir_op_u2u32) &&
+             nir_scalar_chase_alu_src(addr, 0).def->bit_size >= 16)
+         addr = nir_scalar_chase_alu_src(addr, 0);
+      addr = apple9_peel_constant(addr, &bytes, 4 * limit, 4);
+      uint32_t w = bytes / 4;
+      nir_scalar x;
+      uint32_t index;
+      if (apple9_scalar_times4(addr, &x)) {
+         x = apple9_peel_constant(x, &w, limit, 1);
+         if (nir_scalar_is_const(x) && nir_scalar_as_uint(x) <= limit - w) {
+            w += nir_scalar_as_uint(x);
+            index = AGX_APPLE9_VREG_INVALID;
+         } else {
+            index = apple9_lower_dag_scalar(lower, x);
+            if (index == AGX_APPLE9_VREG_INVALID)
+               return index;
+         }
+      } else if (nir_scalar_is_const(addr) && !(nir_scalar_as_uint(addr) & 3) &&
+                 nir_scalar_as_uint(addr) / 4 <= limit - w) {
+         w += nir_scalar_as_uint(addr) / 4;
+         index = AGX_APPLE9_VREG_INVALID;
+      } else {
+         index = apple9_lower_dag_scalar(lower, addr);
+         if (index == AGX_APPLE9_VREG_INVALID)
+            return index;
+         index = apple9_dag_shift_imm(lower, nir_op_ushr, index, 2);
+      }
+      *words = w & max_words;
+      uint32_t high = w & ~max_words;
+      if (index == AGX_APPLE9_VREG_INVALID)
+         return apple9_dag_imm(lower, high);
+      if (high) {
+         uint32_t add[] = {index, apple9_dag_imm(lower, high)};
+         index = apple9_dag_emit(lower, AGX_APPLE9_VIR_IADD,
+            AGX_APPLE9_ENC_INT_ADD_EXTENDED, add, 2, 0);
+      }
+      return index;
+   }
+   uint32_t address = apple9_lower_dag_scalar(lower, addr);
+   if (address == AGX_APPLE9_VREG_INVALID)
+      return address;
+   if (base_bytes) {
+      uint32_t add[] = {address, apple9_dag_imm(lower, base_bytes)};
+      address = apple9_dag_emit(lower, AGX_APPLE9_VIR_IADD,
+         AGX_APPLE9_ENC_INT_ADD_EXTENDED, add, 2, 0);
+   }
+   return apple9_dag_shift_imm(lower, nir_op_ushr, address, 2);
+}
+
+static uint32_t
 apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
 {
    scalar = apple9_chase_trivial(scalar);
@@ -1783,16 +1909,12 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
              nir_intrinsic_align(intr) < 4 * components ||
              lower->shared_argument == UINT_MAX)
             return AGX_APPLE9_VREG_INVALID;
-         uint32_t address = apple9_lower_dag_scalar(lower,
-            nir_get_scalar(intr->src[0].ssa, 0));
-         unsigned offset = nir_intrinsic_base(intr);
-         if (offset) {
-            uint32_t add[] = {address, apple9_dag_imm(lower, offset)};
-            address = apple9_dag_emit(lower, AGX_APPLE9_VIR_IADD,
-               AGX_APPLE9_ENC_INT_ADD_EXTENDED, add, 2, 0);
-         }
+         unsigned words;
+         uint32_t address = apple9_shared_load_index(lower, intr,
+            nir_intrinsic_base(intr), &words);
+         if (address == AGX_APPLE9_VREG_INVALID)
+            return AGX_APPLE9_VREG_INVALID;
          /* The index counts 32-bit words for every width. */
-         address = apple9_dag_shift_imm(lower, nir_op_ushr, address, 2);
          uint32_t base = apple9_dag_emit(lower, AGX_APPLE9_VIR_SHARED_LOAD,
             AGX_APPLE9_ENC_SHARED_LOAD, &address, 1,
             lower->argument_base + lower->shared_argument);
@@ -1801,6 +1923,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             return AGX_APPLE9_VREG_INVALID;
          lower->program.instructions[lower->program.instruction_count - 1]
             ->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+         lower->program.instructions[lower->program.instruction_count - 1]
+            ->memory_offset = words;
          for (unsigned c = 0; c < components; ++c)
             lower->ssa_to_vreg[scalar.def->index * 4 + c] = base + c;
          return lower->ssa_to_vreg[key];
@@ -1810,21 +1934,20 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
              (nir_intrinsic_align_offset(intr) & 3) ||
              lower->shared_argument == UINT_MAX)
             return AGX_APPLE9_VREG_INVALID;
-         uint32_t address = apple9_lower_dag_scalar(lower,
-            nir_get_scalar(intr->src[0].ssa, 0));
-         unsigned offset = nir_intrinsic_base(intr) + 4 * scalar.comp;
-         if (offset) {
-            uint32_t add[] = {address, apple9_dag_imm(lower, offset)};
-            address = apple9_dag_emit(lower, AGX_APPLE9_VIR_IADD,
-               AGX_APPLE9_ENC_INT_ADD_EXTENDED, add, 2, 0);
-         }
-         address = apple9_dag_shift_imm(lower, nir_op_ushr, address, 2);
+         unsigned words;
+         uint32_t address = apple9_shared_load_index(lower, intr,
+            nir_intrinsic_base(intr) + 4 * scalar.comp, &words);
+         if (address == AGX_APPLE9_VREG_INVALID)
+            return AGX_APPLE9_VREG_INVALID;
          value = apple9_dag_emit(lower, AGX_APPLE9_VIR_SHARED_LOAD,
             AGX_APPLE9_ENC_SHARED_LOAD, &address, 1,
             lower->argument_base + lower->shared_argument);
-         if (value != AGX_APPLE9_VREG_INVALID)
-            lower->program.instructions[lower->program.instruction_count - 1]
-               ->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+         if (value != AGX_APPLE9_VREG_INVALID) {
+            struct agx_apple9_vir_instr *load =
+               lower->program.instructions[lower->program.instruction_count - 1];
+            load->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+            load->memory_offset = words;
+         }
       } else if (intr && (intr->intrinsic == nir_intrinsic_inclusive_scan ||
                    intr->intrinsic == nir_intrinsic_exclusive_scan)) {
          if (scalar.def->bit_size != 32 ||
