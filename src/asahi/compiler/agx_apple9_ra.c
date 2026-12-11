@@ -1117,6 +1117,10 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
    ra.ctx->ra_target.cost_register_constraints = cost_constraints;
    const char *evict_env = getenv("ASAHI_G15_EVICT_RANGE");
    ra.ctx->ra_target.evict_in_use_range = !evict_env || strcmp(evict_env, "0");
+   const char *web_env = getenv("ASAHI_G15_PHI_WEB");
+   ra.ctx->ra_target.phi_web_unique_sources = !web_env || strcmp(web_env, "0");
+   const char *chain_env = getenv("ASAHI_G15_ACC_CHAIN");
+   ra.ctx->ra_target.dest_takes_killed_source = !chain_env || strcmp(chain_env, "0");
    if (latency) {
       ra.ctx->schedule_resources = apple9_schedule_resources;
       ra.ctx->schedule_delay = apple9_schedule_delay;

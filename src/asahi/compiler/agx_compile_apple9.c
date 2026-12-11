@@ -1757,7 +1757,7 @@ apple9_scalar_times4(nir_scalar s, nir_scalar *x)
 }
 
 /* Word index register for a 32-bit shared load at byte address src[0] +
- * base_bytes. Constant addends of the address go to the load's 10-bit word
+ * base_bytes. Constant addends of the address go to the load's 13-bit word
  * offset (*words) instead of an add, as Apple's compiler does. An address
  * x << 2 uses x as the index without a shift: the hardware reads the low 16
  * bits of the index register, which are the same for both (measured: bases
@@ -1831,8 +1831,13 @@ apple9_shared_load_index(struct apple9_dag_lower *lower,
                          nir_intrinsic_instr *intr, unsigned base_bytes,
                          unsigned *words)
 {
+   /* Off with ASAHI_G15_LOAD_OFFSET_MAX=1023 (the field's first measured
+    * 10 bits). */
+   const char *mx = getenv("ASAHI_G15_LOAD_OFFSET_MAX");
    return apple9_shared_index(lower, nir_get_scalar(intr->src[0].ssa, 0),
-                              base_bytes, 1023, words);
+                              base_bytes,
+                              mx ? MIN2((uint32_t)strtoul(mx, NULL, 0), 8191) : 8191,
+                              words);
 }
 
 static uint32_t

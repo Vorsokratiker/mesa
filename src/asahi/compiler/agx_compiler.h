@@ -520,6 +520,12 @@ struct agx_ra_target {
    /* Values moved aside to make room stay inside the register range all
     * their constrained uses accept, so no use copies them back. */
    bool evict_in_use_range;
+   /* Phi sources shared by several phis stay outside the phi webs. */
+   bool phi_web_unique_sources;
+   /* A new constrained value outside an assigned phi web takes the register
+    * of a source killed early by its instruction (keeps accumulator chains
+    * in their loop registers). */
+   bool dest_takes_killed_source;
 };
 
 typedef struct {

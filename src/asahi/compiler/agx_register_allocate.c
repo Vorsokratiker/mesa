@@ -961,6 +961,25 @@ place_constrained_value(struct ra_ctx *rctx, agx_index value,
             return reg;
          }
       }
+      /* Otherwise continue a chain (an accumulator): take the register
+       * of a source this instruction killed early, the last one first. */
+      if (rctx->shader->ra_target.dest_takes_killed_source && rctx->instr) {
+         const agx_instr *I = rctx->instr;
+         for (int src = I->nr_srcs - 1; src >= 0; --src) {
+            if (I->src[src].type != AGX_INDEX_NORMAL || I->src[src].memory ||
+                rctx->classes[I->src[src].value] != RA_GPR ||
+                rctx->ncomps[I->src[src].value] != count)
+               continue;
+            unsigned reg = rctx->ssa_to_reg[I->src[src].value];
+            if (reg >= first && reg <= last && !(reg % align) &&
+                !BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], reg, count) &&
+                !BITSET_TEST_COUNT(rctx->pinned, reg, count)) {
+               BITSET_SET_COUNT(rctx->pinned, reg, count);
+               assign_regs(rctx, value, reg);
+               return reg;
+            }
+         }
+      }
    }
 
    /* Unlike unconstrained splitting, the legal bank may be completely full.
@@ -1925,13 +1944,33 @@ agx_ra(agx_context *ctx)
       phi_web[i].parent = i;
    }
 
+   /* A source feeding several phis (one zero for every accumulator of a
+    * loop) would merge all their webs, leaving one register hint for all of
+    * them. Optionally such shared sources stay outside the webs; they are
+    * copied into each phi's register once, before the loop. */
+   uint8_t *phi_uses = NULL;
+   if (ctx->ra_target.phi_web_unique_sources) {
+      phi_uses = calloc(ctx->alloc, sizeof(*phi_uses));
+      agx_foreach_block(ctx, block) {
+         agx_foreach_phi_in_block(block, phi) {
+            agx_foreach_ssa_src(phi, s) {
+               if (phi_uses && phi_uses[phi->src[s].value] < 2)
+                  phi_uses[phi->src[s].value]++;
+            }
+         }
+      }
+   }
+
    agx_foreach_block(ctx, block) {
       agx_foreach_phi_in_block(block, phi) {
          agx_foreach_ssa_src(phi, s) {
+            if (phi_uses && phi_uses[phi->src[s].value] > 1)
+               continue;
             phi_web_union(phi_web, phi->dest[0].value, phi->src[s].value);
          }
       }
    }
+   free(phi_uses);
 
    uint8_t *ncomps = calloc(ctx->alloc, sizeof(uint8_t));
    uint8_t *ncomps_unrounded = calloc(ctx->alloc, sizeof(uint8_t));
