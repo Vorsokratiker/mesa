@@ -1914,7 +1914,24 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
            compiled->b.info.apple9_sampler_mask ||
            compiled->b.info.apple9_image_mask)) {
          fprintf(stderr, "Experimental G15 compute requires one SSBO0, "
-                         "local[1,1,1], and no setup/scratch/texture helpers\n");
+                         "local[1,1,1] (ASAHI_G15_COMPUTE_ALLOW=local: up to "
+                         "1024), and no setup/scratch/texture helpers\n");
+         const struct agx_apple9_compute_profile *cp = &compiled->apple9_compute_profile;
+         fprintf(stderr, "  profile: abi=%d resources=%u kinds=", cp->abi,
+                 cp->resource_binding_count);
+         for (unsigned r = 0; r < cp->resource_binding_count; ++r)
+            fprintf(stderr, "%s%u@%u", r ? "," : "", cp->resource_kind[r],
+                    cp->resource_binding[r]);
+         fprintf(stderr, " read=%x write=%x global=%d local=%ux%ux%u%s tgmem=%u "
+                 "scratch=%u preamble=%u atomics=%u tex=%x samp=%x img=%x\n",
+                 cp->resource_read_mask, cp->resource_write_mask, cp->writes_global,
+                 cp->local_size[0], cp->local_size[1], cp->local_size[2],
+                 cp->variable_local_size ? "(var)" : "",
+                 cp->required_threadgroup_memory_bytes, cp->scratch_size,
+                 cp->preamble_size, cp->atomic_frame_size,
+                 compiled->b.info.apple9_texture_mask,
+                 compiled->b.info.apple9_sampler_mask,
+                 compiled->b.info.apple9_image_mask);
          free(compiled->b.binary);
          ralloc_free(early);
          FREE(compiled);

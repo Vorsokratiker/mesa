@@ -433,9 +433,13 @@ agx_apple9_prepare_compute_dispatch(
        (!agx_g15_compute_shader_supported(profile) || !resources[0] ||
         textures || samplers ||
         geometry->mode != AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT ||
-        geometry->threads[0] != 1 || geometry->threads[1] != 1 ||
-        geometry->threads[2] != 1 || geometry->local[0] != 1 ||
-        geometry->local[1] != 1 || geometry->local[2] != 1))
+        (!agx_g15_compute_allowed("grid") &&
+         (geometry->threads[0] != geometry->local[0] ||
+          geometry->threads[1] != geometry->local[1] ||
+          geometry->threads[2] != geometry->local[2])) ||
+        (!agx_g15_compute_allowed("local") &&
+         (geometry->local[0] != 1 || geometry->local[1] != 1 ||
+          geometry->local[2] != 1))))
       return false;
 
    uint32_t entry = apple9_shader_entry(dev, body, true);
