@@ -7737,6 +7737,10 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    struct agx_uncompiled_shader *uncompiled =
       ctx->stage[MESA_SHADER_COMPUTE].shader;
+   if (unlikely(!uncompiled)) {
+      fprintf(stderr, "no compute shader bound; dispatch skipped\n");
+      return;
+   }
 
    /* There is exactly one variant. Obtain its launch requirements before
     * touching batch statistics or checking command-stream capacity. */
@@ -7747,6 +7751,13 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       return;
    }
    struct agx_compiled_shader *cs = variant->data;
+
+   /* A shader the compiler or the G15 gate refused leaves a NULL variant;
+    * skip the dispatch instead of dereferencing it. */
+   if (unlikely(!cs)) {
+      fprintf(stderr, "compute shader was refused; dispatch skipped\n");
+      return;
+   }
 
    if (cs->apple9_tiny && is_indirect &&
        !agx_apple9_compute_indirect_dispatch_supported(

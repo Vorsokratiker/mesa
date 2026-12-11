@@ -60,8 +60,9 @@ agx_g15_compute_select(const struct drm_asahi_params_global *params,
  *             (128 to 1024 bytes, powers of two)
  *   atomics   atomics whose returned value is used (a 4-byte per-thread
  *             atomic frame in the launch record)
- *   scratch   register spills and private arrays (per-thread frame sizes in
- *             the launch record, like the atomic frame) */
+ *   scratch   register spills and private arrays, up to the compiler's
+ *             32 KiB per thread (per-thread frame sizes in the launch
+ *             record, like the atomic frame) */
 static inline bool
 agx_g15_compute_allowed(const char *feature)
 {
@@ -79,18 +80,6 @@ agx_g15_compute_allowed(const char *feature)
       t = end + 1;
    }
    return false;
-}
-
-/* Spills: not part of the defaults (nor of "all") yet. They passed on the
- * GPU, but those runs predate the kernel fix for the compute event-control
- * reuse hang (patch 0009), so they are still to be repeated on it; until
- * then only an explicit "scratch" entry in ASAHI_G15_COMPUTE_ALLOW enables
- * them. */
-static inline bool
-agx_g15_compute_scratch_allowed(void)
-{
-   const char *env = getenv("ASAHI_G15_COMPUTE_ALLOW");
-   return env && strcmp(env, "all") && agx_g15_compute_allowed("scratch");
 }
 
 static inline bool
@@ -116,7 +105,7 @@ agx_g15_compute_shader_supported(const struct agx_apple9_compute_profile *p)
            (agx_g15_compute_allowed("local") &&
             p->local_size[0] * p->local_size[1] * p->local_size[2] <= 1024)) &&
           (!p->required_threadgroup_memory_bytes || agx_g15_compute_allowed("shared")) &&
-          (!p->scratch_size || agx_g15_compute_scratch_allowed()) &&
+          (!p->scratch_size || agx_g15_compute_allowed("scratch")) &&
           (!p->preamble_size || agx_g15_compute_allowed("preamble")) &&
           (!p->atomic_frame_size || agx_g15_compute_allowed("atomics"));
 }
