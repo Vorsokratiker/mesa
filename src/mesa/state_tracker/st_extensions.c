@@ -1074,6 +1074,7 @@ void st_init_extensions(struct pipe_screen *screen,
    EXT_CAP(ARB_shader_draw_parameters,       draw_parameters);
    EXT_CAP(ARB_shader_group_vote,            shader_group_vote);
    EXT_CAP(EXT_shader_image_load_formatted,  image_load_formatted);
+   EXT_CAP(MESA_simdgroup_matrix,            simdgroup_matrix);
    EXT_CAP(EXT_shader_image_load_store,      image_atomic_inc_wrap);
    EXT_CAP(ARB_shader_stencil_export,        shader_stencil_export);
    EXT_CAP(ARB_shader_texture_image_samples, texture_query_samples);

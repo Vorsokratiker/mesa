@@ -557,6 +557,11 @@ intrinsic("shader_clock", dest_comp=2, bit_sizes=[32], flags=[CAN_ELIMINATE],
 # GLSL functions from ARB_shader_ballot.
 intrinsic("ballot", src_comp=[1], dest_comp=0, flags=SUBGROUP_FLAGS)
 intrinsic("read_invocation", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
+
+# GL_MESA_simdgroup_matrix: d = a * b + c for 8x8 float matrices held by the
+# 32 invocations of a subgroup, two elements each (Apple GPU layout).
+intrinsic("simdgroup_matrix_fma_mesa", src_comp=[2, 2, 2], dest_comp=2,
+          bit_sizes=[32], flags=SUBGROUP_FLAGS)
 intrinsic("read_first_invocation", src_comp=[0], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 
 # Same as ballot, but inactive invocations contribute undefined bits.

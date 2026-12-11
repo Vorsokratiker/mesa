@@ -1102,6 +1102,7 @@ enum ir_intrinsic_id {
 
    ir_intrinsic_memory_barrier,
    ir_intrinsic_shader_clock,
+   ir_intrinsic_simdgroup_matrix_fma,
    ir_intrinsic_shader_clock_realtime,
    ir_intrinsic_group_memory_barrier,
    ir_intrinsic_memory_barrier_atomic_counter,

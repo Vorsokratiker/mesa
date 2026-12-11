@@ -802,6 +802,7 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
              op == nir_intrinsic_inclusive_scan ||
              op == nir_intrinsic_exclusive_scan ||
              op == nir_intrinsic_read_invocation ||
+             op == nir_intrinsic_simdgroup_matrix_fma_mesa ||
              op == nir_intrinsic_ballot ||
              op == nir_intrinsic_load_scratch ||
              op == nir_intrinsic_store_scratch ||
@@ -2100,6 +2101,23 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             value = apple9_dag_emit(lower, AGX_APPLE9_VIR_IADD,
                AGX_APPLE9_ENC_INT_ADD_EXTENDED, add, 2, 0);
          }
+      } else if (intr && intr->intrinsic == nir_intrinsic_simdgroup_matrix_fma_mesa) {
+         /* One instruction defines both components of the pair. */
+         uint32_t sources[6];
+         for (unsigned i = 0; i < 6; ++i) {
+            sources[i] = apple9_lower_dag_scalar(lower,
+               nir_get_scalar(intr->src[i / 2].ssa, i % 2));
+            if (sources[i] == AGX_APPLE9_VREG_INVALID)
+               return AGX_APPLE9_VREG_INVALID;
+         }
+         uint32_t base = apple9_dag_emit(lower, AGX_APPLE9_VIR_MATRIX_FMA,
+            AGX_APPLE9_ENC_MATRIX_FMA, sources, 6, 0);
+         if (base == AGX_APPLE9_VREG_INVALID ||
+             !agx_apple9_vir_widen_last_dest(&lower->program, 2))
+            return AGX_APPLE9_VREG_INVALID;
+         for (unsigned c = 0; c < 2; ++c)
+            lower->ssa_to_vreg[scalar.def->index * 4 + c] = base + c;
+         return lower->ssa_to_vreg[key];
       } else if (intr && intr->intrinsic == nir_intrinsic_read_invocation) {
          if (scalar.def->bit_size != 32)
             return AGX_APPLE9_VREG_INVALID;

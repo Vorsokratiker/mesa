@@ -753,6 +753,13 @@ shader_storage_buffer_object(const _mesa_glsl_parse_state *state)
 }
 
 static bool
+simdgroup_matrix(const _mesa_glsl_parse_state *state)
+{
+   return state->MESA_simdgroup_matrix_enable &&
+          state->stage == MESA_SHADER_COMPUTE;
+}
+
+static bool
 shader_trinary_minmax(const _mesa_glsl_parse_state *state)
 {
    return state->AMD_shader_trinary_minmax_enable;
@@ -1545,6 +1552,8 @@ private:
    ir_function_signature *_shader_clock_realtime(builtin_available_predicate avail,
                                                  const glsl_type *type);
 
+   ir_function_signature *_simdgroup_matrix_fma_intrinsic();
+   ir_function_signature *_simdgroup_matrix_fma();
    ir_function_signature *_vote_intrinsic(const glsl_type *type,
                                           builtin_available_predicate avail,
                                           enum ir_intrinsic_id id);
@@ -1957,6 +1966,9 @@ builtin_builder::create_intrinsics()
                 _invocation_interlock_intrinsic(
                    supports_arb_fragment_shader_interlock,
                    ir_intrinsic_end_invocation_interlock), NULL);
+
+   add_function("__intrinsic_simdgroup_matrix_fma",
+                _simdgroup_matrix_fma_intrinsic(), NULL);
 
    add_function("__intrinsic_shader_clock",
                 _shader_clock_intrinsic(shader_clock,
@@ -5649,6 +5661,8 @@ builtin_builder::create_builtins()
                 FIU(_read_first_invocation, ballot_arb),
                 NULL);
 
+   add_function("simdgroupMatrixFmaMESA", _simdgroup_matrix_fma(), NULL);
+
    add_function("clock2x32ARB",
                 _shader_clock(shader_clock,
                               &glsl_type_builtin_uvec2),
@@ -9243,6 +9257,31 @@ builtin_builder::_shader_clock_realtime(builtin_available_predicate avail,
       body.emit(ret(retval));
    }
 
+   return sig;
+}
+
+ir_function_signature *
+builtin_builder::_simdgroup_matrix_fma_intrinsic()
+{
+   ir_variable *a = in_var(&glsl_type_builtin_vec2, "a");
+   ir_variable *b = in_var(&glsl_type_builtin_vec2, "b");
+   ir_variable *c = in_var(&glsl_type_builtin_vec2, "c");
+   MAKE_INTRINSIC(&glsl_type_builtin_vec2, ir_intrinsic_simdgroup_matrix_fma,
+                  simdgroup_matrix, 3, a, b, c);
+   return sig;
+}
+
+ir_function_signature *
+builtin_builder::_simdgroup_matrix_fma()
+{
+   ir_variable *a = in_var(&glsl_type_builtin_vec2, "a");
+   ir_variable *b = in_var(&glsl_type_builtin_vec2, "b");
+   ir_variable *c = in_var(&glsl_type_builtin_vec2, "c");
+   MAKE_SIG(&glsl_type_builtin_vec2, simdgroup_matrix, 3, a, b, c);
+   ir_variable *retval = body.make_temp(&glsl_type_builtin_vec2, "retval");
+   body.emit(call(symbols->get_function("__intrinsic_simdgroup_matrix_fma"),
+                  retval, sig->parameters));
+   body.emit(ret(retval));
    return sig;
 }
 

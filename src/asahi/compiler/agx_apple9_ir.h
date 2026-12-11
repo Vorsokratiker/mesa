@@ -159,6 +159,10 @@ enum agx_apple9_vir_opcode {
    /* Wait for the completion slots in immediate (bit s = slot s, 1..6)
     * without touching a register. */
    AGX_APPLE9_VIR_WAIT,
+   /* d = a * b + c over 8x8 f32 matrices spread across the subgroup, two
+    * elements per lane. src[0..5] are the a, b and c register pairs; dest
+    * is a pair. The c pair is destroyed unless it is the destination. */
+   AGX_APPLE9_VIR_MATRIX_FMA,
 };
 
 enum agx_apple9_unpack_norm_mode {

@@ -115,6 +115,9 @@ struct ra_ctx {
 
    /* Operand placements committed for the current constrained instruction. */
    BITSET_WORD *pinned;
+   /* Pinned registers of sources released early by this instruction: only
+    * its destination may take them (place_constrained_value). */
+   BITSET_WORD *early_kill_pins;
 
    /* Soft placement hints. Instruction constraints remain the only hard
     * restrictions, since different uses can need incompatible banks. */
@@ -971,9 +974,15 @@ place_constrained_value(struct ra_ctx *rctx, agx_index value,
                 rctx->ncomps[I->src[src].value] != count)
                continue;
             unsigned reg = rctx->ssa_to_reg[I->src[src].value];
+            bool free = true;
+            for (unsigned h = reg; h < reg + count; ++h) {
+               free &= !BITSET_TEST(rctx->pinned, h) ||
+                       (rctx->early_kill_pins &&
+                        BITSET_TEST(rctx->early_kill_pins, h));
+            }
             if (reg >= first && reg <= last && !(reg % align) &&
                 !BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], reg, count) &&
-                !BITSET_TEST_COUNT(rctx->pinned, reg, count)) {
+                free) {
                BITSET_SET_COUNT(rctx->pinned, reg, count);
                assign_regs(rctx, value, reg);
                return reg;
@@ -1065,7 +1074,9 @@ static void
 assign_constrained_operands(struct ra_ctx *rctx, agx_instr *I)
 {
    BITSET_DECLARE(pinned, AGX_NUM_REGS) = {0};
+   BITSET_DECLARE(early_kill_pins, AGX_NUM_REGS) = {0};
    rctx->pinned = pinned;
+   rctx->early_kill_pins = early_kill_pins;
    unsigned old_owner[AGX_NUM_REGS];
    for (unsigned reg = 0; reg < ARRAY_SIZE(old_owner); ++reg)
       old_owner[reg] = ~0;
@@ -1100,6 +1111,17 @@ assign_constrained_operands(struct ra_ctx *rctx, agx_instr *I)
       }
       if (seen)
          continue;
+      /* A source released early already sits where its constraint allows
+       * (early_kill_constraints_ok). Keep its register from evictions but
+       * leave it to the destination. */
+      if (rctx->early_killed && !I->src[s].kill &&
+          !BITSET_TEST(rctx->used_regs[RA_GPR], rctx->ssa_to_reg[I->src[s].value])) {
+         unsigned reg = rctx->ssa_to_reg[I->src[s].value];
+         unsigned n = rctx->ncomps[I->src[s].value];
+         BITSET_SET_COUNT(pinned, reg, n);
+         BITSET_SET_COUNT(early_kill_pins, reg, n);
+         continue;
+      }
       /* Unrestricted sources may move while placing other operands. */
       if (c.min <= reserved_size(rctx->shader) &&
           c.max >= rctx->bound[RA_GPR] - rctx->ncomps[I->src[s].value] &&
@@ -1144,6 +1166,7 @@ assign_constrained_operands(struct ra_ctx *rctx, agx_instr *I)
                             util_dynarray_num_elements(&copies, struct agx_copy));
    util_dynarray_fini(&copies);
    rctx->pinned = NULL;
+   rctx->early_kill_pins = NULL;
 }
 
 static void
@@ -1424,7 +1447,8 @@ try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
                    target->early_kill_ok(I);
 
    for (unsigned s = first_source; s <= last_source; ++s) {
-      if (I->src[s].kill && !I->src[s].memory) {
+      if (I->src[s].kill && !I->src[s].memory &&
+          (!target->early_kill_source_ok || target->early_kill_source_ok(I, s))) {
          kill_source(rctx, I, s);
          rctx->early_killed = true;
          I->src[s].kill = false;
@@ -1457,9 +1481,13 @@ early_kill_constraints_ok(struct ra_ctx *rctx, const agx_instr *I)
       struct agx_reg_constraint c = I->reg_constraints[I->nr_dests + s];
       unsigned reg = rctx->ssa_to_reg[I->src[s].value];
       unsigned count = rctx->ncomps[I->src[s].value];
-      if (I->src[s].memory || c.clobber || !reg_meets(reg, count, c))
+      bool early = I->src[s].kill &&
+                   (!target->early_kill_source_ok ||
+                    target->early_kill_source_ok(I, s));
+      if (I->src[s].memory || !reg_meets(reg, count, c) ||
+          (c.clobber && !(early && target->early_kill_source_ok)))
          return false;
-      if (I->src[s].kill && !reg_meets(reg, dest_count, d))
+      if (early && !reg_meets(reg, dest_count, d))
          return false;
    }
    return true;
@@ -1563,7 +1591,9 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          unsigned start = 0;
 
          agx_foreach_ssa_src(I, s) {
-            if (I->src[s].kill && !I->src[s].memory) {
+            if (I->src[s].kill && !I->src[s].memory &&
+                (!rctx->shader->ra_target.early_kill_source_ok ||
+                 rctx->shader->ra_target.early_kill_source_ok(I, s))) {
                unsigned reg = rctx->ssa_to_reg[I->src[s].value];
 
                if (start == end || end != reg) {
@@ -1814,7 +1844,11 @@ void
 agx_ra(agx_context *ctx)
 {
    /* Destructive input operands get a private SSA lifetime. Ordinary move
-    * coalescing removes the copy when the original value dies here. */
+    * coalescing removes the copy when the original value dies here. A
+    * source the target lets the destination overwrite in place
+    * (early_kill_source_ok) needs no copy when it dies here anyway. */
+   if (ctx->ra_target.early_kill_source_ok)
+      agx_compute_liveness(ctx);
    agx_foreach_instr_global_safe(ctx, I) {
       if (!I->reg_constraints)
          continue;
@@ -1822,6 +1856,15 @@ agx_ra(agx_context *ctx)
       agx_foreach_ssa_src(I, s) {
          if (!I->reg_constraints[I->nr_dests + s].clobber)
             continue;
+         if (I->src[s].kill && ctx->ra_target.early_kill_source_ok &&
+             ctx->ra_target.early_kill_ok && ctx->ra_target.early_kill_ok(I) &&
+             ctx->ra_target.early_kill_source_ok(I, s)) {
+            bool repeated = false;
+            agx_foreach_ssa_src(I, t)
+               repeated |= t != s && agx_is_equiv(I->src[s], I->src[t]);
+            if (!repeated)
+               continue;
+         }
          agx_index copy = agx_vec_temp(ctx, I->src[s].size, agx_channels(I->src[s]));
          agx_mov_to(&b, copy, I->src[s]);
          I->src[s] = copy;

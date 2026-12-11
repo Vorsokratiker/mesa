@@ -169,6 +169,8 @@ apple9_identity(const struct agx_apple9_vir_instr *ins)
 static unsigned
 apple9_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
 {
+   if (ins->op == AGX_APPLE9_VIR_MATRIX_FMA)
+      return 2;
    if ((ins->op == AGX_APPLE9_VIR_DEVICE_STORE ||
         ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) && source == 0)
       return MAX2(ins->memory_components, 1);
@@ -184,6 +186,12 @@ apple9_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
 static const struct agx_apple9_operand_constraint *
 apple9_source_constraint(const struct agx_apple9_vir_instr *ins, unsigned source)
 {
+   if (ins->op == AGX_APPLE9_VIR_MATRIX_FMA) {
+      static const enum agx_apple9_operand_role roles[] = {
+         AGX_APPLE9_OPERAND_SRC0, AGX_APPLE9_OPERAND_SRC1,
+         AGX_APPLE9_OPERAND_SRC2};
+      return agx_apple9_find_operand(ins->encoding, roles[source / 2]);
+   }
    if (ins->op == AGX_APPLE9_VIR_DEVICE_STORE ||
        ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) {
       if ((ins->encoding == AGX_APPLE9_ENC_DEVICE_STORE_INDIRECT ||
@@ -294,6 +302,33 @@ apple9_early_kill_ok(const agx_instr *I)
    }
 }
 
+/* The matrix multiply-add accumulates in place when its c pair is the
+ * destination (probed); whether d may overlap a or b is unknown, so only c
+ * is released early. Off with ASAHI_G15_MATRIX_INPLACE=0. */
+static bool
+apple9_early_kill_source_ok(const agx_instr *I, unsigned s)
+{
+   const struct agx_apple9_vir_instr *ins = I->apple9;
+   if (ins && (I->op == AGX_OPCODE_APPLE9 || I->op == AGX_OPCODE_APPLE9_PURE) &&
+       ins->op == AGX_APPLE9_VIR_MATRIX_FMA)
+      return s == 2;
+   return true;
+}
+
+static bool
+apple9_early_kill_or_matrix_ok(const agx_instr *I)
+{
+   if (apple9_early_kill_ok(I))
+      return true;
+   static int inplace = -1;
+   if (inplace < 0) {
+      const char *env = getenv("ASAHI_G15_MATRIX_INPLACE");
+      inplace = !env || strcmp(env, "0");
+   }
+   return inplace && (I->op == AGX_OPCODE_APPLE9 || I->op == AGX_OPCODE_APPLE9_PURE) &&
+          I->apple9 && I->apple9->op == AGX_APPLE9_VIR_MATRIX_FMA;
+}
+
 static bool
 apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
                        const char **reason)
@@ -313,7 +348,8 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       .spill_swap_registers = {4, 6},
       .late_kill_sources = true,
       .early_kill_ok = getenv("AGX_APPLE9_NO_EARLY_KILL") ? NULL
-                                                          : apple9_early_kill_ok,
+                                                          : apple9_early_kill_or_matrix_ok,
+      .early_kill_source_ok = apple9_early_kill_source_ok,
       .preserve_source_kills = true,
       .defer_spill_lowering = true,
       .disable_occupancy_rematerialization = true,

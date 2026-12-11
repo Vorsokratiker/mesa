@@ -1195,6 +1195,9 @@ nir_visitor::visit(ir_call *ir)
       case ir_intrinsic_shader_clock_realtime:
          op = nir_intrinsic_shader_clock;
          break;
+      case ir_intrinsic_simdgroup_matrix_fma:
+         op = nir_intrinsic_simdgroup_matrix_fma_mesa;
+         break;
       case ir_intrinsic_begin_invocation_interlock:
          op = nir_intrinsic_begin_invocation_interlock;
          break;
@@ -1744,6 +1747,7 @@ nir_visitor::visit(ir_call *ir)
       case nir_intrinsic_vote_all:
       case nir_intrinsic_ballot:
       case nir_intrinsic_read_invocation:
+      case nir_intrinsic_simdgroup_matrix_fma_mesa:
       case nir_intrinsic_read_first_invocation:
       case nir_intrinsic_is_helper_invocation:
       case nir_intrinsic_is_sparse_texels_resident:

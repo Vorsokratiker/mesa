@@ -2432,6 +2432,28 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
          continue;
       }
 
+      if (instruction->op == AGX_APPLE9_VIR_MATRIX_FMA) {
+         /* Three register pairs; the second register of each pair is one
+          * above the first. */
+         static const enum agx_apple9_operand_role roles[] = {
+            AGX_APPLE9_OPERAND_SRC0, AGX_APPLE9_OPERAND_SRC1,
+            AGX_APPLE9_OPERAND_SRC2};
+         if (instruction->nr_srcs != 6)
+            goto invalid;
+         for (unsigned s = 0; s < 6; ++s) {
+            const struct agx_apple9_operand_constraint *c =
+               agx_apple9_find_operand(instruction->encoding, roles[s / 2]);
+            const uint32_t value = instruction->src[s];
+            if (c == NULL || value >= program->value_count)
+               goto invalid;
+            const uint8_t maximum = c->max_index + (s & 1);
+            if (program->max_phys[value] == AGX_APPLE9_PHYS_INVALID ||
+                maximum < program->max_phys[value])
+               program->max_phys[value] = maximum;
+         }
+         continue;
+      }
+
       const struct agx_apple9_encoding_info *info =
          agx_apple9_encoding_info(instruction->encoding);
       unsigned source = 0;
@@ -6186,6 +6208,27 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          phys[instruction->dest] << 1, 0x03,
          phys[instruction->src[0]] << 2, phys[instruction->src[1]] << 2,
          0x2c, 0x1c, 0};
+      packed_init(packed, bytes, sizeof(bytes));
+      return true;
+   }
+   case AGX_APPLE9_VIR_MATRIX_FMA: {
+      if (instruction->encoding != AGX_APPLE9_ENC_MATRIX_FMA ||
+          instruction->nr_srcs != 6 || instruction->dest_components != 2 ||
+          instruction->dest == AGX_APPLE9_VREG_INVALID)
+         return false;
+      unsigned d = phys[instruction->dest], a = phys[instruction->src[0]],
+               b = phys[instruction->src[2]], c = phys[instruction->src[4]];
+      /* Tuples are adjacent registers. */
+      for (unsigned i = 0; i < 6; i += 2) {
+         if (phys[instruction->src[i + 1]] != phys[instruction->src[i]] + 1)
+            return false;
+      }
+      if (d > 62 || a > 62 || b > 94 || c > 62)
+         return false;
+      /* The c field swaps each adjacent pair of register-number bits. */
+      unsigned cfield = ((c & 0x15) << 1) | ((c >> 1) & 0x15);
+      const uint8_t bytes[] = {0xcf, 0x02, 0x54, d, 0x00, a << 1, b << 1,
+                               cfield, 0x54, 0x42, 0x24, 0x01};
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }

@@ -510,6 +510,10 @@ struct agx_ra_target {
     * writing their destination (one machine instruction), so a killed source
     * may be released early and its register reused for the destination. */
    bool (*early_kill_ok)(const agx_instr *I);
+   /* Optional with early_kill_ok: only these sources may be released early
+    * (NULL: every killed source). A clobbered source passing this test may
+    * be released early too: the destination then overwrites it in place. */
+   bool (*early_kill_source_ok)(const agx_instr *I, unsigned s);
    bool preserve_source_kills;
    bool defer_spill_lowering;
    /* An occupancy table from another target is not a rematerialization cost

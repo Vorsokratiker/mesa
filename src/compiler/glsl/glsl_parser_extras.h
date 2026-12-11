@@ -945,6 +945,8 @@ struct _mesa_glsl_parse_state {
    bool INTEL_shader_integer_functions2_warn;
    bool MESA_shader_integer_functions_enable;
    bool MESA_shader_integer_functions_warn;
+   bool MESA_simdgroup_matrix_enable;
+   bool MESA_simdgroup_matrix_warn;
    bool NV_compute_shader_derivatives_enable;
    bool NV_compute_shader_derivatives_warn;
    bool NV_fragment_shader_interlock_enable;

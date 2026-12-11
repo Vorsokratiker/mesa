@@ -1002,6 +1002,8 @@ struct pipe_caps {
    bool compute_grid_info_last_block;
    bool compute_shader_derivatives;
    bool image_load_formatted;
+   /** GL_MESA_simdgroup_matrix: 8x8 float subgroup matrix multiply-add. */
+   bool simdgroup_matrix;
    bool image_store_formatted;
    bool throttle;
    bool cl_gl_sharing;
