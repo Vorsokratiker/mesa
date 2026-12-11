@@ -351,9 +351,10 @@ agx_cmd_header(bool compute, uint16_t barrier_vdm, uint16_t barrier_cdm)
 }
 
 /* G15: may this device run compute? The separate compute mode always may;
- * graphics mode (compute in GL contexts, plan row 8) only with
- * ASAHI_G15_GL_COMPUTE=1 while it is being qualified. Each dispatch is its
- * own compute-only submission, never mixed with a render. */
+ * graphics mode (compute in GL contexts, plan row 8) too, unless
+ * ASAHI_G15_GL_COMPUTE=0. The driver's own texture and buffer copies are
+ * compute shaders; without compute they fall back to the CPU. Each dispatch
+ * is its own compute-only submission, never mixed with a render. */
 static inline bool
 agx_g15_runs_compute(const struct agx_device *dev)
 {
@@ -362,5 +363,5 @@ agx_g15_runs_compute(const struct agx_device *dev)
    if (!dev->g15_graphics)
       return false;
    const char *e = getenv("ASAHI_G15_GL_COMPUTE");
-   return e && !strcmp(e, "1");
+   return !e || strcmp(e, "0");
 }
