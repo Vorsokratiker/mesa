@@ -269,6 +269,20 @@ agx_resource_from_handle(struct pipe_screen *pscreen,
       return NULL;
    }
 
+   /* G15: the padding agx_resource_create gives a narrow GPU-tiled texture
+    * (see there). An import recomputes the unpadded layout size; take the
+    * padded size back when the buffer provides it, as Mesa's own exports
+    * do, so rendering into the import passes the kernel's size check. */
+   if (dev->g15_graphics && prsc->target != PIPE_BUFFER &&
+       rsc->layout.tiling != AIL_TILING_LINEAR) {
+      uint64_t need = rsc->layout.level_offsets_B[0] +
+                      agx_g15_graphics_target_stride(prsc->width0) *
+                         (uint64_t)prsc->height0;
+      need = ALIGN_POT(need, AIL_CACHELINE);
+      if (rsc->layout.size_B < need && rsc->bo->size >= need)
+         rsc->layout.size_B = need;
+   }
+
    if (prsc->target == PIPE_BUFFER) {
       assert(rsc->layout.tiling == AIL_TILING_LINEAR);
       util_range_init(&rsc->valid_buffer_range);
@@ -627,6 +641,25 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    if (!agx_resource_layout_valid(dev, nresource)) {
       FREE(nresource);
       return NULL;
+   }
+
+   /* G15: the kernel checks a render target's size as if it were linear,
+    * against its 128-byte-aligned row times its height. A narrow GPU-tiled
+    * texture uses the small power-of-two layout and is smaller than that
+    * (3x766 RGBA8: 16 KiB against 96 KiB), so rendering to it failed with
+    * EINVAL. Pad such textures to the size the kernel expects; the layout
+    * itself is unchanged. Mip levels are smaller, so level 0 covers them.
+    * Shared and scanout textures too: Chrome renders into 2x2 SharedImages
+    * (128 bytes tiled); a larger buffer with the same layout is harmless to
+    * importers and to the display controller. agx_resource_from_handle
+    * restores the padded size on import. */
+   if (dev->g15_graphics && templ->target != PIPE_BUFFER &&
+       nresource->layout.tiling != AIL_TILING_LINEAR) {
+      uint64_t need = nresource->layout.level_offsets_B[0] +
+                      agx_g15_graphics_target_stride(templ->width0) *
+                         (uint64_t)templ->height0;
+      if (nresource->layout.size_B < need)
+         nresource->layout.size_B = ALIGN_POT(need, AIL_CACHELINE);
    }
 
    /* Fail Piglit's obnoxious allocations */
