@@ -1996,7 +1996,7 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
                   struct drm_asahi_cmd_compute *cmdbuf)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
-   if (dev->g15_compute && (batch->cs_scratch || batch->timestamps.size ||
+   if (agx_g15_runs_compute(dev) && (batch->cs_scratch || batch->timestamps.size ||
                             batch->sampler_heap.bo || batch->sampler_heap.count)) {
       fprintf(stderr, "Experimental G15 compute cannot submit spill, timestamp "
                       "or sampler helpers\n");
@@ -2644,8 +2644,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    struct agx_device *dev = agx_device(screen);
    size_t timestamps_size = sizeof(struct agx_timestamps) * AGX_MAX_BATCHES;
 
-   /* The kernel requires that timestamp buffers are SHARED */
-   if (!dev->g15_graphics) {
+   /* The kernel requires that timestamp buffers are SHARED. G15 has no
+    * timestamp support yet (ts.* is ENODEV), in either mode. */
+   if (!dev->g15_graphics && !dev->g15_compute) {
       ctx->timestamps =
       agx_bo_create(dev, timestamps_size, 0, AGX_BO_WRITEBACK | AGX_BO_SHARED,
                     "Timestamp buffer");
@@ -2912,7 +2913,8 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->texture_multisample = true;
    caps->image_load_formatted = true;
    caps->image_store_formatted = true;
-   caps->compute = !screen->dev.g15_graphics;
+   caps->compute = !screen->dev.g15_graphics ||
+                   agx_g15_runs_compute(&screen->dev);
    caps->int64 = true;
    caps->sample_shading = true;
    caps->start_instance = true;
@@ -3079,7 +3081,8 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
       /* ES 3.0 shader support is independent of the desktop GLSL level.
        * The G2 progress diagnostic needs ESSL 3.10 for its fragment SSBO;
        * the context version still comes only from a harness override. */
-      caps->essl_feature_level = agx_g15_fs_progress() ? 310 : 300;
+      caps->essl_feature_level =
+         (agx_g15_fs_progress() || agx_g15_runs_compute(&screen->dev)) ? 310 : 300;
       /* Point size is carried by the vertex output interface. */
       caps->point_size_fixed = PIPE_POINT_SIZE_LOWER_ALWAYS;
       caps->robust_buffer_access_behavior = false;

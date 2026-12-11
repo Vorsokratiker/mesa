@@ -221,8 +221,9 @@ apple9_build_compute_launch(uint8_t *out, struct agx_device *dev,
       .publication_count = profile->publication_count,
       .preamble_address = preamble_address,
       .launch_address = launch_address,
-      .target_format = dev->g15_compute ? AGX_APPLE9_LAUNCH_TARGET_G15_ABSOLUTE
-                                       : AGX_APPLE9_LAUNCH_TARGET_COMPACT,
+      .target_format = (dev->g15_compute || dev->g15_graphics)
+                          ? AGX_APPLE9_LAUNCH_TARGET_G15_ABSOLUTE
+                          : AGX_APPLE9_LAUNCH_TARGET_COMPACT,
    };
    params.shader_base = dev->shader_base;
    params.resource_table = resource_address;
@@ -428,7 +429,7 @@ agx_apple9_prepare_compute_dispatch(
        resource_count != profile->resource_binding_count ||
        !!preamble_address != !!profile->preamble_size)
       return false;
-   if (dev->g15_compute &&
+   if (agx_g15_runs_compute(dev) &&
        (!agx_g15_compute_shader_supported(profile) || !resources[0] ||
         textures || samplers ||
         geometry->mode != AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT ||
@@ -481,7 +482,7 @@ agx_apple9_compute_enabled(const struct agx_device *dev)
 {
    /* These generated launch and resource encodings have been exercised on
     * T8132. Shared Apple9 ISA support alone does not validate G17P launch ABI. */
-   return dev->chip == AGX_CHIP_G16G || dev->g15_compute;
+   return dev->chip == AGX_CHIP_G16G || agx_g15_runs_compute(dev);
 }
 
 bool

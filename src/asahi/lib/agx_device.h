@@ -4,6 +4,8 @@
  */
 
 #pragma once
+#include <stdlib.h>
+#include <string.h>
 
 #include <stdint.h>
 #include <xf86drm.h>
@@ -346,4 +348,19 @@ agx_cmd_header(bool compute, uint16_t barrier_vdm, uint16_t barrier_cdm)
       .vdm_barrier = barrier_vdm,
       .cdm_barrier = barrier_cdm,
    };
+}
+
+/* G15: may this device run compute? The separate compute mode always may;
+ * graphics mode (compute in GL contexts, plan row 8) only with
+ * ASAHI_G15_GL_COMPUTE=1 while it is being qualified. Each dispatch is its
+ * own compute-only submission, never mixed with a render. */
+static inline bool
+agx_g15_runs_compute(const struct agx_device *dev)
+{
+   if (dev->g15_compute)
+      return true;
+   if (!dev->g15_graphics)
+      return false;
+   const char *e = getenv("ASAHI_G15_GL_COMPUTE");
+   return e && !strcmp(e, "1");
 }

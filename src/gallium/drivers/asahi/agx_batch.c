@@ -740,7 +740,11 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_screen *screen = agx_screen(ctx->base.screen);
 
-   if (dev->g15_graphics && (!render || compute || batch->cdm.bo)) {
+   /* Graphics mode submits render-only batches, and compute-only batches
+    * when GL compute is enabled; never both in one submission. */
+   if (dev->g15_graphics &&
+       (compute ? (render || !agx_g15_runs_compute(dev))
+                : (!render || batch->cdm.bo))) {
       fprintf(stderr, "G15 graphics cannot submit compute or mixed commands\n");
       abort();
    }

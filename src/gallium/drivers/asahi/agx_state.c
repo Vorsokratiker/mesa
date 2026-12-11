@@ -1907,7 +1907,7 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
          FREE(compiled);
          return NULL;
       }
-      if (dev->g15_compute &&
+      if (agx_g15_runs_compute(dev) &&
           (!agx_g15_compute_shader_supported(&compiled->apple9_compute_profile) ||
            early->info.cs.has_variable_shared_mem ||
            compiled->b.info.apple9_texture_mask ||
@@ -2296,7 +2296,9 @@ agx_get_shader_variant(struct agx_screen *screen, struct pipe_context *pctx,
 {
    if ((screen->dev.g15_compute && so->type != MESA_SHADER_COMPUTE) ||
        (screen->dev.g15_graphics && so->type != MESA_SHADER_VERTEX &&
-        so->type != MESA_SHADER_FRAGMENT)) {
+        so->type != MESA_SHADER_FRAGMENT &&
+        !(so->type == MESA_SHADER_COMPUTE &&
+          agx_g15_runs_compute(&screen->dev)))) {
       fprintf(stderr, "Experimental G15 mode rejects shader stage %s\n",
               mesa_shader_stage_name(so->type));
       return NULL;
@@ -2316,7 +2318,7 @@ agx_get_shader_variant(struct agx_screen *screen, struct pipe_context *pctx,
       if (!compiled)
          return NULL;
 
-      if (screen->dev.g15_graphics &&
+      if (screen->dev.g15_graphics && so->type != MESA_SHADER_COMPUTE &&
           !agx_g15_graphics_stage_allowed(&compiled->apple9_render_stage,
                                           so->type == MESA_SHADER_FRAGMENT)) {
          const struct agx_apple9_render_stage *rs = &compiled->apple9_render_stage;
@@ -7679,7 +7681,8 @@ static void
 agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 {
    struct agx_context *ctx = agx_context(pipe);
-   if (agx_device(pipe->screen)->g15_graphics) {
+   if (agx_device(pipe->screen)->g15_graphics &&
+       !agx_g15_runs_compute(agx_device(pipe->screen))) {
       fprintf(stderr, "G15 graphics cannot dispatch compute\n");
       return;
    }
