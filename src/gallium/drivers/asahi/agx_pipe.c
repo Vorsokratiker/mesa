@@ -540,11 +540,22 @@ agx_select_best_modifier(const struct agx_resource *pres)
 
 static struct pipe_resource *
 agx_resource_create_with_modifiers(struct pipe_screen *screen,
-                                   const struct pipe_resource *templ,
+                                   const struct pipe_resource *templ_in,
                                    const uint64_t *modifiers, int count)
 {
    struct agx_device *dev = agx_device(screen);
    struct agx_resource *nresource;
+
+   /* ASAHI_G15_FAKE_MSAA: multisampled resources are single-sampled; the
+    * frontend's resolve then becomes a plain copy (no anti-aliasing). */
+   struct pipe_resource fake_ss;
+   const struct pipe_resource *templ = templ_in;
+   if (dev->g15_graphics && templ_in->nr_samples > 1 &&
+       getenv("ASAHI_G15_FAKE_MSAA")) {
+      fake_ss = *templ_in;
+      fake_ss.nr_samples = fake_ss.nr_storage_samples = 1;
+      templ = &fake_ss;
+   }
 
    nresource = CALLOC_STRUCT(agx_resource);
    if (!nresource)
@@ -597,6 +608,18 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
           "u_transfer_helper should have lowered");
 
    agx_resource_setup(nresource);
+
+   /* G15 colour-format promotion (see agx_g15_promoted_storage). Shared,
+    * scanout and linear-only resources keep their real format. */
+   if (dev->g15_graphics && templ->target != PIPE_BUFFER &&
+       templ->nr_samples <= 1 &&
+       !(templ->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
+                        PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR)) &&
+       getenv("ASAHI_G15_PROMOTE")) {
+      enum pipe_format storage = agx_g15_promoted_storage(templ->format);
+      if (storage != PIPE_FORMAT_NONE)
+         nresource->layout.format = storage;
+   }
 
    pipe_reference_init(&nresource->base.reference, 1);
 
@@ -745,6 +768,125 @@ agx_batch_track_image(struct agx_batch *batch, struct pipe_image_view *image,
 /*
  * transfer
  */
+
+/*
+ * CPU transfers of G15-promoted textures (agx_g15_promoted_storage): map the
+ * RGBA8 storage through the normal path and hand the caller a staging copy in
+ * the API format, translated in both directions.
+ */
+struct agx_g15_promo_transfer {
+   struct pipe_transfer base;
+   struct pipe_transfer *inner;
+   uint8_t *inner_map;
+   uint8_t *staging;
+};
+
+static void *
+agx_g15_texture_map(struct pipe_context *pctx, struct pipe_resource *resource,
+                    unsigned level, unsigned usage, const struct pipe_box *box,
+                    struct pipe_transfer **out_transfer)
+{
+   struct agx_resource *rsrc = agx_resource(resource);
+
+   if (!agx_g15_is_promoted(rsrc))
+      return u_transfer_helper_transfer_map(pctx, resource, level, usage, box,
+                                            out_transfer);
+
+   if (usage & (PIPE_MAP_DIRECTLY | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT))
+      return NULL;
+
+   /* Bytes in the box the caller doesn't write must survive the write-back,
+    * so read the old contents unless the range is discarded. */
+   unsigned inner_usage = usage;
+   if ((usage & PIPE_MAP_WRITE) &&
+       !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)))
+      inner_usage |= PIPE_MAP_READ;
+
+   struct agx_g15_promo_transfer *t = CALLOC_STRUCT(agx_g15_promo_transfer);
+   if (!t)
+      return NULL;
+
+   t->inner_map = u_transfer_helper_transfer_map(pctx, resource, level,
+                                                 inner_usage, box, &t->inner);
+   if (!t->inner_map) {
+      FREE(t);
+      return NULL;
+   }
+
+   enum pipe_format api = resource->format;
+   enum pipe_format storage = rsrc->layout.format;
+
+   t->base.level = level;
+   t->base.usage = usage;
+   t->base.box = *box;
+   pipe_resource_reference(&t->base.resource, resource);
+   t->base.stride = util_format_get_stride(api, box->width);
+   t->base.layer_stride =
+      util_format_get_2d_size(api, t->base.stride, box->height);
+   t->staging = calloc(t->base.layer_stride, MAX2(box->depth, 1));
+   if (!t->staging) {
+      u_transfer_helper_transfer_unmap(pctx, t->inner);
+      pipe_resource_reference(&t->base.resource, NULL);
+      FREE(t);
+      return NULL;
+   }
+
+   if (inner_usage & PIPE_MAP_READ) {
+      for (int z = 0; z < box->depth; ++z) {
+         util_format_translate(api, t->staging + z * t->base.layer_stride,
+                               t->base.stride, 0, 0, storage,
+                               t->inner_map + z * t->inner->layer_stride,
+                               t->inner->stride, 0, 0, box->width,
+                               box->height);
+      }
+   }
+
+   *out_transfer = &t->base;
+   return t->staging;
+}
+
+static void
+agx_g15_texture_unmap(struct pipe_context *pctx,
+                      struct pipe_transfer *transfer)
+{
+   if (!agx_g15_is_promoted(agx_resource(transfer->resource))) {
+      u_transfer_helper_transfer_unmap(pctx, transfer);
+      return;
+   }
+
+   struct agx_g15_promo_transfer *t =
+      (struct agx_g15_promo_transfer *)transfer;
+   const struct pipe_box *box = &transfer->box;
+
+   if (transfer->usage & PIPE_MAP_WRITE) {
+      for (int z = 0; z < box->depth; ++z) {
+         util_format_translate(agx_resource(transfer->resource)->layout.format,
+                               t->inner_map + z * t->inner->layer_stride,
+                               t->inner->stride, 0, 0,
+                               transfer->resource->format,
+                               t->staging + z * transfer->layer_stride,
+                               transfer->stride, 0, 0, box->width,
+                               box->height);
+      }
+   }
+
+   u_transfer_helper_transfer_unmap(pctx, t->inner);
+   free(t->staging);
+   pipe_resource_reference(&t->base.resource, NULL);
+   FREE(t);
+}
+
+static void
+agx_g15_transfer_flush_region(struct pipe_context *pctx,
+                              struct pipe_transfer *transfer,
+                              const struct pipe_box *box)
+{
+   /* Promoted textures are written back in agx_g15_texture_unmap. */
+   if (transfer->resource->target != PIPE_BUFFER &&
+       agx_g15_is_promoted(agx_resource(transfer->resource)))
+      return;
+   u_transfer_helper_transfer_flush_region(pctx, transfer, box);
+}
 
 static void
 agx_transfer_flush_region(struct pipe_context *pipe,
@@ -1924,9 +2066,9 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
    bool tiled = res->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED &&
                 res->layout.tiling == AIL_TILING_GPU && !res->layout.compressed;
    bool rgba = surf->format == PIPE_FORMAT_R8G8B8A8_UNORM &&
-               res->base.format == PIPE_FORMAT_R8G8B8A8_UNORM;
+               res->layout.format == PIPE_FORMAT_R8G8B8A8_UNORM;
    /* Scanout (GBM/KMS) buffers are the X variants of the same layouts. */
-   bool bgra = formats && surf->format == res->base.format &&
+   bool bgra = formats && surf->format == res->layout.format &&
                (surf->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
                 surf->format == PIPE_FORMAT_B8G8R8X8_UNORM ||
                 surf->format == PIPE_FORMAT_R8G8B8X8_UNORM);
@@ -2368,9 +2510,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    pctx->buffer_map = u_transfer_helper_transfer_map;
    pctx->buffer_unmap = u_transfer_helper_transfer_unmap;
-   pctx->texture_map = u_transfer_helper_transfer_map;
-   pctx->texture_unmap = u_transfer_helper_transfer_unmap;
-   pctx->transfer_flush_region = u_transfer_helper_transfer_flush_region;
+   pctx->texture_map = agx_g15_texture_map;
+   pctx->texture_unmap = agx_g15_texture_unmap;
+   pctx->transfer_flush_region = agx_g15_transfer_flush_region;
 
    pctx->buffer_subdata = u_default_buffer_subdata;
    pctx->clear_buffer = asahi_clear_buffer;
@@ -2839,6 +2981,13 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
       caps->robust_buffer_access_behavior = false;
       /* EGL robustness context creation requires a contract we cannot provide. */
       caps->device_reset_status_query = false;
+      /* Opt-in for applications that refuse non-robust contexts (Chrome):
+       * advertise robustness without the bounds-checking guarantee. Out of
+       * bounds accesses are as undefined as in a non-robust context. */
+      if (getenv("ASAHI_G15_FAKE_ROBUSTNESS")) {
+         caps->device_reset_status_query = true;
+         caps->robust_buffer_access_behavior = true;
+      }
       /* External samplers: the state tracker splits YUV planes first and
        * the Apple9 compiler samples each remaining one as normalized 2D. */
       caps->texture_external = true;
@@ -2896,8 +3045,11 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    if (sample_count > 1 && sample_count != 4 && sample_count != 2)
       return false;
 
-   /* The G15 bridge renders single-sample targets only. */
-   if (sample_count > 1 && agx_device(pscreen)->g15_graphics)
+   /* The G15 bridge renders single-sample targets only. With the opt-in
+    * ASAHI_G15_FAKE_MSAA, 2x/4x are reported (ANGLE requires 4 samples for
+    * ES 3.0) and such resources are created single-sampled. */
+   if (sample_count > 1 && agx_device(pscreen)->g15_graphics &&
+       !getenv("ASAHI_G15_FAKE_MSAA"))
       return false;
 
    if (sample_count > 1 && agx_device(pscreen)->debug & AGX_DBG_NOMSAA)
@@ -2905,6 +3057,9 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
 
    if (MAX2(sample_count, 1) != MAX2(storage_sample_count, 1))
       return false;
+
+   if (sample_count > 1 && agx_device(pscreen)->g15_graphics)
+      sample_count = storage_sample_count = 1;
 
    if (usage & PIPE_BIND_VERTEX_BUFFER) {
       bool supported = agx_apple9_direct_render_enabled(agx_device(pscreen))
@@ -3079,6 +3234,10 @@ agx_resource_get_stencil(struct pipe_resource *prsrc)
 static enum pipe_format
 agx_resource_get_internal_format(struct pipe_resource *prsrc)
 {
+   /* G15-promoted colour textures are translated by agx_g15_texture_map, not
+    * by u_transfer_helper (which only knows the depth/stencil lowerings). */
+   if (agx_g15_is_promoted(agx_resource(prsrc)))
+      return prsrc->format;
    return agx_resource(prsrc)->layout.format;
 }
 

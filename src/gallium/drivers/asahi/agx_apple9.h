@@ -87,10 +87,21 @@ agx_g15_graphics_stage_supported(const struct agx_apple9_render_stage *s,
     * buffer. Keep buffer stores and SSBOs outside the G15 graphics profile.
     * The graphics compiler's image mask describes fragment block exports. */
    bool resources = s->resource_count <= AGX_APPLE9_MAX_GRAPHICS_BUFFERS;
-   for (unsigned i = 0; resources && i < s->resource_count; ++i)
-      resources = s->resource_binding[i] <= AGX_APPLE9_GRAPHICS_SYSVAL_BINDING &&
-                  (!fragment || s->resource_binding[i] < 32 ||
-                   s->resource_binding[i] == AGX_APPLE9_GRAPHICS_SYSVAL_BINDING);
+   /* The driver's sysval UBO tables at bindings 240+ (draw parameters for
+    * instance/base vertex, ...). The submission path already binds them;
+    * only this gate excluded them. On by default (piglit: no regression,
+    * Firefox and Chrome need them); ASAHI_G15_ALLOW_SYSVAL_TABLES=0 turns
+    * them off. */
+   const char *sysval_env = getenv("ASAHI_G15_ALLOW_SYSVAL_TABLES");
+   const bool sysval_tables = !(sysval_env && !strcmp(sysval_env, "0"));
+   for (unsigned i = 0; resources && i < s->resource_count; ++i) {
+      unsigned b = s->resource_binding[i];
+      if (sysval_tables && b >= 240 && b < 240 + 16)
+         continue;
+      resources = b <= AGX_APPLE9_GRAPHICS_SYSVAL_BINDING &&
+                  (!fragment || b < 32 ||
+                   b == AGX_APPLE9_GRAPHICS_SYSVAL_BINDING);
+   }
    return s->binary && s->binary_size && s->publication_count_valid &&
           s->preamble_size <= AGX_APPLE9_MAX_PREAMBLE_BYTES &&
           !s->scratch_size && resources &&
@@ -159,6 +170,13 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
    if ((t.apple9_linear_mask.lo || t.apple9_linear_mask.hi) &&
        (!allow || agx_g15_feature_allowed(allow, "linear")))
       t.apple9_linear_mask = (struct agx_apple9_interp_mask){0};
+
+   /* Flat-shaded varyings, on by default like the other gated features
+    * (piglit: 17 flat-shading tests fixed, none regressed). ASAHI_G15_ALLOW=none
+    * or a list without "flat" turns them off. */
+   if ((t.apple9_flat_mask.lo || t.apple9_flat_mask.hi) &&
+       (!allow || agx_g15_feature_allowed(allow, "flat")))
+      t.apple9_flat_mask = (struct agx_apple9_interp_mask){0};
 
    /* Texture and sampler tables are stage-generic in the Apple9 launch ABI.
     * Keep vertex sampling opt-in until the exact-image hardware qualification

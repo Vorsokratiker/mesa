@@ -801,6 +801,12 @@ agx_create_sampler_view(struct pipe_context *pctx,
       }
    }
 
+   /* G15 colour-format promotion: sample the RGBA8 storage, mapping the API
+    * format's channels onto it (A8 lives in .w, the others in .xy). */
+   bool promoted = agx_g15_is_promoted(rsrc) && format == rsrc->base.format;
+   if (promoted)
+      format = rsrc->layout.format;
+
    agx_legalize_compression(agx_context(pctx), rsrc, format);
 
    /* Save off the resource that we actually use, with the stencil fixed up */
@@ -808,6 +814,29 @@ agx_create_sampler_view(struct pipe_context *pctx,
    so->format = format;
 
    so->base = *state;
+   if (promoted) {
+      const struct util_format_description *api =
+         util_format_description(state->format);
+      const unsigned char store[4] = {
+         state->format == PIPE_FORMAT_A8_UNORM ? PIPE_SWIZZLE_W : PIPE_SWIZZLE_X,
+         PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W};
+      const unsigned char view[4] = {state->swizzle_r, state->swizzle_g,
+                                     state->swizzle_b, state->swizzle_a};
+      unsigned char out[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         unsigned char s = view[i];
+         if (s <= PIPE_SWIZZLE_W) {
+            unsigned char f = api->swizzle[s];
+            s = f <= PIPE_SWIZZLE_W ? store[f] : f;
+         }
+         out[i] = s;
+      }
+      so->base.format = format;
+      so->base.swizzle_r = out[0];
+      so->base.swizzle_g = out[1];
+      so->base.swizzle_b = out[2];
+      so->base.swizzle_a = out[3];
+   }
    so->base.texture = NULL;
    pipe_resource_reference(&so->base.texture, orig_texture);
    pipe_reference_init(&so->base.reference, 1);
@@ -1069,6 +1098,15 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
       return;
 
    util_copy_framebuffer_state(&ctx->framebuffer, state);
+
+   /* G15 colour-format promotion: render into the RGBA8 storage. The shader
+    * writes the logical RGBA value, which is how the storage is defined. */
+   for (unsigned i = 0; i < ctx->framebuffer.nr_cbufs; ++i) {
+      struct pipe_surface *cb = &ctx->framebuffer.cbufs[i];
+      if (cb->texture && agx_g15_is_promoted(agx_resource(cb->texture)) &&
+          cb->format == cb->texture->format)
+         cb->format = agx_resource(cb->texture)->layout.format;
+   }
 
    /* G15 (ASAHI_G15_DEPTHONLY=1): a depth-only pass gets a scratch RGBA8
     * colour target of its size, so it runs on the colour-plus-depth path

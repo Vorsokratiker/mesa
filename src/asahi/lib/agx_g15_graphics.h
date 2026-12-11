@@ -73,7 +73,18 @@ agx_g15_graphics_target_supported(unsigned width, unsigned height,
       max_dim = v >= AGX_G15_GRAPHICS_MAX_DIM && v <= 16384 ? v
                                                           : AGX_G15_GRAPHICS_MAX_DIM;
    }
-   return width >= 1 && width <= max_dim && height >= 1 &&
+   /* Opt-in: the kernel rejected a 3x766 render (EINVAL, tile 32x32) that
+    * passes every check here, and the application then aborted. Skipping
+    * targets below ASAHI_G15_MIN_DIM (e.g. 32) avoids the rejected submit. */
+   static int min_dim = -1;
+   if (min_dim < 0) {
+      const char *env = getenv("ASAHI_G15_MIN_DIM");
+      min_dim = env ? (int)strtoul(env, NULL, 0) : 1;
+      if (min_dim < 1)
+         min_dim = 1;
+   }
+   return width >= (unsigned)min_dim && width <= max_dim &&
+          height >= (unsigned)min_dim &&
           height <= max_dim && layers == 1 && samples == 1 &&
           (level == 0 || !linear) && first_layer == 0 && last_layer == 0 &&
           size <= AGX_G15_GRAPHICS_MAX_TARGET_BYTES &&

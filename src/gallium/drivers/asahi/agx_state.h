@@ -1043,6 +1043,35 @@ agx_resource(struct pipe_resource *pctx)
    return (struct agx_resource *)pctx;
 }
 
+/*
+ * G15 colour-format promotion: the G15 draw path only renders to RGBA8/BGRA8,
+ * but browsers render masks and glyph caches into 1- and 2-channel 8-bit
+ * textures. Such (non-shared) textures are stored as RGBA8 holding the same
+ * logical RGBA value: R8 -> (r,0,0,1), RG8 -> (r,g,0,1), A8 -> (0,0,0,a).
+ * Views, render targets and CPU transfers translate at their entry points.
+ * Opt-in: ASAHI_G15_PROMOTE=1 (not qualified for the desktop compositor).
+ */
+static inline enum pipe_format
+agx_g15_promoted_storage(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_A8_UNORM:
+      return PIPE_FORMAT_R8G8B8A8_UNORM;
+   default:
+      return PIPE_FORMAT_NONE;
+   }
+}
+
+static inline bool
+agx_g15_is_promoted(const struct agx_resource *rsrc)
+{
+   enum pipe_format storage = agx_g15_promoted_storage(rsrc->base.format);
+   return rsrc->base.target != PIPE_BUFFER && storage != PIPE_FORMAT_NONE &&
+          rsrc->layout.format == storage;
+}
+
 static inline bool
 agx_resource_valid(struct agx_resource *rsrc, int level)
 {
