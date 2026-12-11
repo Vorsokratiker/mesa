@@ -3163,27 +3163,47 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    return true;
 }
 
+/* G15 renders only into linear targets and, with g15_formats, uncompressed
+ * GPU-tiled ones (agx_g15_render_target_supported), and never allocates
+ * compressed buffers (agx_compression_allowed). Offer only those layouts, so
+ * a compositor does not pick a buffer the G15 path then refuses to draw to. */
+static bool
+agx_modifier_offered(const struct agx_device *dev, uint64_t modifier)
+{
+   if (!dev->g15_graphics)
+      return true;
+   if (modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED)
+      return false;
+   if (modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED)
+      return dev->g15_formats;
+   return true;
+}
+
 static void
 agx_query_dmabuf_modifiers(struct pipe_screen *screen, enum pipe_format format,
                            int max, uint64_t *modifiers,
                            unsigned int *external_only, int *out_count)
 {
-   int i;
+   const struct agx_device *dev = agx_device(screen);
+   int n = 0;
 
-   if (max == 0) {
-      *out_count = ARRAY_SIZE(agx_best_modifiers);
-      return;
-   }
-
-   for (i = 0; i < ARRAY_SIZE(agx_best_modifiers) && i < max; i++) {
+   for (unsigned i = 0; i < ARRAY_SIZE(agx_best_modifiers); i++) {
+      if (!agx_modifier_offered(dev, agx_best_modifiers[i]))
+         continue;
+      if (max == 0) {
+         n++;
+         continue;
+      }
+      if (n >= max)
+         break;
       if (external_only)
-         external_only[i] = 0;
+         external_only[n] = 0;
 
-      modifiers[i] = agx_best_modifiers[i];
+      modifiers[n++] = agx_best_modifiers[i];
    }
 
-   /* Return the number of modifiers copied */
-   *out_count = i;
+   /* Return the number of modifiers copied (or available, for max == 0) */
+   *out_count = n;
 }
 
 static bool
@@ -3195,7 +3215,7 @@ agx_is_dmabuf_modifier_supported(struct pipe_screen *screen, uint64_t modifier,
 
    for (unsigned i = 0; i < ARRAY_SIZE(agx_best_modifiers); ++i) {
       if (agx_best_modifiers[i] == modifier)
-         return true;
+         return agx_modifier_offered(agx_device(screen), modifier);
    }
 
    return false;
