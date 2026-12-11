@@ -62,6 +62,19 @@ agx_apple9_trace_enabled(void)
    return debug_get_option_agx_apple9_trace() != NULL;
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(agx_apple9_load_war, "ASAHI_G15_LOAD_WAR", true)
+
+/* A shared load reads its index register when it issues, so a later
+ * instruction may overwrite that register while the load is still pending
+ * (measured on G15: matmul, reductions and 32 KiB threadgroup tests stay
+ * exact). ASAHI_G15_LOAD_WAR=0 restores the old rule, which retired the
+ * load first and serialized back-to-back shared loads. */
+bool
+agx_apple9_load_index_read_at_issue(void)
+{
+   return debug_get_option_agx_apple9_load_war();
+}
+
 int agx_compiler_debug = 0;
 
 /*

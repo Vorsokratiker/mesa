@@ -867,6 +867,9 @@ apple9_pending_hazard(const struct agx_apple9_vir_instr *ins,
          return true;
       /* Includes texture parameter publications, which remain borrowed
        * until the result handoff, and scratch SAVE's destructive input. */
+      if (producer->op == AGX_APPLE9_VIR_SHARED_LOAD &&
+          agx_apple9_load_index_read_at_issue())
+         continue;
       for (unsigned s = 0; s < producer->nr_srcs; ++s) {
          if (producer->src[s] == reg)
             return true;
