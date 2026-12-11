@@ -2105,6 +2105,12 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
                (surf->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
                 surf->format == PIPE_FORMAT_B8G8R8X8_UNORM ||
                 surf->format == PIPE_FORMAT_R8G8B8X8_UNORM);
+   /* More colour formats (agx_g15_extra_rt_format): GPU-tiled, or linear
+    * when they have RGBA8's 4 bytes per pixel (RGB10A2), since the linear
+    * stride check assumes 4. KWin's 10-bit scanout buffers are linear. */
+   bool extra = formats && surf->format == res->layout.format &&
+                (tiled || (linear && util_format_get_blocksize(surf->format) == 4)) &&
+                agx_g15_extra_rt_format(surf->format);
    /* Levels above 0 of a GPU-tiled texture (ASAHI_G15_MIPS, default 1): the end-of-
     * tile store addresses the level through its descriptor's level field and
     * the background loads it with lod = level, both over the whole tree. */
@@ -2118,7 +2124,7 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
                 surf->first_layer, surf->last_layer,
                 linear ? ail_get_linear_stride_B(&res->layout, 0) : 0,
                 res->layout.size_B - res->layout.level_offsets_B[0],
-                rgba || bgra, linear);
+                rgba || bgra || extra, linear);
    if (!ok && getenv("AGX_G15_TRACE_TARGET"))
       fprintf(stderr, "G15 colour target refused: %s/%s tiling %d comp %d "
               "linear %d fb %ux%u layers %u samples %u level %u\n",

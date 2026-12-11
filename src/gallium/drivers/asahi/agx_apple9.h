@@ -142,6 +142,30 @@ agx_g15_feature_allowed(const char *allow, const char *feature)
    return false;
 }
 
+/* Colour formats beyond RGBA8/BGRA8 on G15 render targets. The tile buffer
+ * stores each as one 32-bit word, as RGBA8, so the tile geometry and the
+ * kernel's built-in profile are unchanged. Qualified with render-and-readback
+ * tests against llvmpipe and piglit's fbo-*-formats (RGB10/RGB10_A2 fixed,
+ * no format worse). On by default; ASAHI_G15_RT_FORMATS=none turns them off,
+ * a list (r8, rg8, a8, rgb10a2) admits only those. */
+static inline bool
+agx_g15_extra_rt_format(enum pipe_format format)
+{
+   const char *list = getenv("ASAHI_G15_RT_FORMATS");
+   const char *name = NULL;
+   switch (format) {
+   case PIPE_FORMAT_R8_UNORM: name = "r8"; break;
+   case PIPE_FORMAT_R8G8_UNORM: name = "rg8"; break;
+   case PIPE_FORMAT_A8_UNORM: name = "a8"; break;
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_B10G10R10A2_UNORM: name = "rgb10a2"; break;
+   default: break;
+   }
+   if (!name)
+      return false;
+   return !list || agx_g15_feature_allowed(list, name);
+}
+
 /* The G15 gate actually applied: fragment shaders that read the tile
  * (blending, logic ops) are admitted unless ASAHI_G15_ALLOW names a list
  * without blend (or none). Qualified discard and non-perspective
