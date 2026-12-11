@@ -5,6 +5,7 @@
  */
 
 #include <xf86drm.h>
+#include "util/libsync.h"
 #include "util/os_time.h"
 #include "asahi/lib/agx_device_virtio.h"
 #include "asahi/lib/decode.h"
@@ -208,7 +209,7 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
       abort();
    }
 
-   if (likely(!(dev->debug & AGX_DBG_STATS)))
+   if (likely(!(dev->debug & AGX_DBG_STATS)) || !batch->ctx->timestamps)
       return;
 
    struct agx_timestamps *ts = agx_batch_timestamps(batch);
@@ -230,6 +231,36 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
    }
 }
 
+/*
+ * When the batch's fence signalled, in CLOCK_MONOTONIC nanoseconds (the
+ * kernel stamps a dma_fence with ktime_get() as it signals), or 0 if that
+ * is unknown. For timer queries on G15 (agx_cpu_timestamps).
+ */
+static uint64_t
+agx_batch_signal_ns(struct agx_device *dev, struct agx_batch *batch)
+{
+   int fd = -1;
+   if (drmSyncobjExportSyncFile(dev->fd, batch->syncobj, &fd) || fd < 0)
+      return 0;
+
+   uint64_t ns = 0;
+   struct sync_file_info *info = sync_file_info(fd);
+   if (info) {
+      struct sync_fence_info *fences =
+         (struct sync_fence_info *)(uintptr_t)info->sync_fence_info;
+
+      for (unsigned i = 0; i < info->num_fences; i++) {
+         if (fences[i].status > 0)
+            ns = MAX2(ns, fences[i].timestamp_ns);
+      }
+
+      free(info);
+   }
+
+   close(fd);
+   return ns;
+}
+
 static void
 agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
 {
@@ -242,7 +273,15 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    assert(ctx->batch != batch);
 
    uint64_t begin_ts = ~0, end_ts = 0;
-   if (batch->timestamps.size) {
+   if (batch->timestamps.size && !ctx->timestamps) {
+      /* G15: the batch ran between its submission and its fence. Should the
+       * fence time be unavailable, the batch has at least finished now.
+       */
+      uint64_t signal_ns = reset ? 0 : agx_batch_signal_ns(dev, batch);
+
+      end_ts = signal_ns ? signal_ns : os_time_get_nano();
+      begin_ts = batch->submit_ns ? MIN2(batch->submit_ns, end_ts) : end_ts;
+   } else if (batch->timestamps.size) {
       struct agx_timestamps *ts = agx_batch_timestamps(batch);
 
       if (batch->cdm.bo) {
@@ -1003,6 +1042,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (g15_timing < 0)
       g15_timing = dev->g15_graphics && getenv("ASAHI_G15_TIMING") != NULL;
    uint64_t t_in = g15_timing ? os_time_get_nano() : 0;
+   batch->submit_ns = os_time_get_nano();
    int ret = dev->ops.submit(dev, &submit, &virt);
    if (g15_timing)
       fprintf(stderr, "G15M flush=%" PRIu64 " ioctl_in=%" PRIu64 " ioctl_out=%" PRIu64 "\n",

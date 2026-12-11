@@ -1872,7 +1872,8 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
       c->fragment_helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   if (batch->timestamps.size > 0) {
+   /* G15 has no timestamp buffer (agx_cpu_timestamps) and refuses ts.* */
+   if (batch->timestamps.size > 0 && batch->ctx->timestamps) {
       c->ts_vtx.start.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
       c->ts_vtx.start.offset = timestamp_offset(batch, vtx_start);
@@ -1996,9 +1997,10 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
                   struct drm_asahi_cmd_compute *cmdbuf)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
-   if (agx_g15_runs_compute(dev) && (batch->cs_scratch || batch->timestamps.size ||
+   /* Timestamps are fine: G15 takes them from the CPU (agx_cpu_timestamps). */
+   if (agx_g15_runs_compute(dev) && (batch->cs_scratch ||
                             batch->sampler_heap.bo || batch->sampler_heap.count)) {
-      fprintf(stderr, "Experimental G15 compute cannot submit spill, timestamp "
+      fprintf(stderr, "Experimental G15 compute cannot submit spill "
                       "or sampler helpers\n");
       abort();
    }
@@ -2036,7 +2038,7 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
       cmdbuf->helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   if (batch->timestamps.size > 0) {
+   if (batch->timestamps.size > 0 && ctx->timestamps) {
       cmdbuf->ts.start.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
       cmdbuf->ts.start.offset = timestamp_offset(batch, comp_start);
@@ -2220,7 +2222,8 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
            !batch->apple9_color_store_launch) ||
           (dev->g15_mesa_partial && !batch->apple9_color_reload_launch) ||
           batch->vs_scratch ||
-          batch->fs_scratch || batch->timestamps.size ||
+          /* timestamps are fine: G15 takes them from the CPU */
+          batch->fs_scratch ||
           batch->sampler_heap.bo || batch->sampler_heap.count || batch->cdm.bo) {
          fprintf(stderr, "G15 bridge render outside the bounded triangle profile\n");
          return false;
@@ -2646,7 +2649,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    /* The kernel requires that timestamp buffers are SHARED. G15 has no
     * timestamp support yet (ts.* is ENODEV), in either mode. */
-   if (!dev->g15_graphics && !dev->g15_compute) {
+   if (!agx_cpu_timestamps(dev)) {
       ctx->timestamps =
       agx_bo_create(dev, timestamps_size, 0, AGX_BO_WRITEBACK | AGX_BO_SHARED,
                     "Timestamp buffer");
@@ -3126,7 +3129,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    }
 
    if (screen->dev.g15_graphics) {
-      caps->query_timestamp = caps->query_time_elapsed = false;
+      /* Timer queries stay: they use CPU timestamps (agx_cpu_timestamps). */
       caps->query_pipeline_statistics = caps->query_pipeline_statistics_single = false;
       caps->draw_indirect = caps->multi_draw_indirect = false;
       caps->multi_draw_indirect_params = false;
@@ -3393,7 +3396,7 @@ agx_screen_get_fd(struct pipe_screen *pscreen)
 static uint64_t
 agx_get_timestamp(struct pipe_screen *pscreen)
 {
-   return agx_get_gpu_timestamp(agx_device(pscreen));
+   return agx_query_now(agx_device(pscreen));
 }
 
 static void

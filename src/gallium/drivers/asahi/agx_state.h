@@ -409,6 +409,11 @@ struct agx_batch {
    uint32_t syncobj;
    uint32_t draws;
 
+   /* CLOCK_MONOTONIC at submission, for timer queries on G15, whose jobs
+    * carry no firmware timestamps (see agx_cpu_timestamps).
+    */
+   uint64_t submit_ns;
+
    struct agx_tilebuffer_layout tilebuffer_layout;
 
    /* PIPE_CLEAR_* bitmask */
@@ -1293,6 +1298,20 @@ int agx_cleanup_batches(struct agx_context *ctx);
 void agx_batch_add_timestamp_query(struct agx_batch *batch,
                                    struct agx_query *q);
 void agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q);
+
+/* G15 jobs carry no firmware timestamps: the kernel refuses ts.* in a G15
+ * submission with ENODEV. Timer queries there take their times from
+ * CLOCK_MONOTONIC instead, the clock the kernel stamps a fence with when it
+ * signals: a batch ends when its fence signalled, the current time is
+ * os_time_get_nano(). Such a context has no timestamp buffer.
+ */
+static inline bool
+agx_cpu_timestamps(const struct agx_device *dev)
+{
+   return dev->g15_graphics || dev->g15_compute;
+}
+
+uint64_t agx_query_now(struct agx_device *dev);
 
 void agx_query_increment_cpu(struct agx_context *ctx, struct agx_query *query,
                              uint64_t increment);

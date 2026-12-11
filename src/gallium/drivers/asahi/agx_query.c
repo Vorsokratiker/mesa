@@ -8,6 +8,7 @@
 #include "pipe/p_defines.h"
 #include "util/bitset.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "util/u_dump.h"
 #include "util/u_inlines.h"
@@ -341,13 +342,22 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
       agx_add_timestamp_end_query(ctx, query);
 
       uint64_t *value = query->ptr.cpu;
-      *value = agx_get_gpu_timestamp(dev);
+      *value = agx_query_now(dev);
 
       return true;
    }
    default:
       return false;
    }
+}
+
+uint64_t
+agx_query_now(struct agx_device *dev)
+{
+   if (agx_cpu_timestamps(dev))
+      return os_time_get_nano();
+
+   return agx_get_gpu_timestamp(dev);
 }
 
 enum query_copy_type {

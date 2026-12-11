@@ -6571,7 +6571,7 @@ agx_g15_draw_unsupported(struct agx_context *ctx,
    }
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->pipeline_statistics); ++i)
       G15_REJECT(ctx->pipeline_statistics[i]);
-   G15_REJECT(ctx->time_elapsed);
+   /* time_elapsed runs: G15 timer queries use CPU timestamps. */
    G15_REJECT(ctx->in_tess);
    G15_REJECT(ctx->stage[MESA_SHADER_GEOMETRY].shader);
    G15_REJECT(ctx->stage[MESA_SHADER_TESS_CTRL].shader);
