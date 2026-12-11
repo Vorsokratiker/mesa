@@ -1240,10 +1240,27 @@ void
 agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
 {
    struct agx_context *ctx = agx_context(pctx);
+   struct agx_device *dev = agx_device(pctx->screen);
+
+   /* G15: every dispatch record of a compute stream ends in the full CDM
+    * barrier (0x600fffff), so dependent dispatches of one compute batch are
+    * already ordered and see each other's writes. Readers outside the batch
+    * (renders, the CPU) still wait for it through the writer tracking. Keep
+    * the batch open: one job instead of one per dispatch.
+    * ASAHI_G15_COMPUTE_BARRIER_FLUSH=1 restores the flush. */
+   static int g15_keep = -1;
+   if (g15_keep < 0) {
+      const char *e = getenv("ASAHI_G15_COMPUTE_BARRIER_FLUSH");
+      g15_keep = !(e && !strcmp(e, "1"));
+   }
+   bool g15 = (dev->g15_graphics || dev->g15_compute) && g15_keep;
 
    unsigned i;
    foreach_active(ctx, i) {
       struct agx_batch *batch = &ctx->batches.slots[i];
+
+      if (g15 && agx_batch_is_compute(batch))
+         continue;
 
       if (batch->incoherent_writes)
          agx_flush_batch_for_reason(ctx, batch, "Memory barrier");

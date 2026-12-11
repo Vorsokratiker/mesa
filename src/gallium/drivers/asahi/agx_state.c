@@ -7769,7 +7769,8 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
 
    struct agx_batch *batch = agx_get_compute_batch(ctx);
    if (cs->apple9_tiny &&
-       batch->cdm.current + AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE + 4 > batch->cdm.end) {
+       batch->cdm.current + AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE + 4 >
+          agx_g15_cdm_limit(dev, batch)) {
       agx_flush_batch_for_reason(ctx, batch, "Apple9 compute stream full");
       batch = agx_get_compute_batch(ctx);
    }

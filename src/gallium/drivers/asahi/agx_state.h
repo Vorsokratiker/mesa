@@ -1269,6 +1269,21 @@ agx_batch_is_compute(struct agx_batch *batch)
    return batch->key.width == AGX_COMPUTE_BATCH_WIDTH;
 }
 
+/* G15: the kernel takes a compute stream of at most 64 KiB, terminator
+ * included (G15_ORDINARY_MAX_CDM), about 1489 dispatches; the encoder is
+ * 512 KiB. A longer stream was refused with EINVAL and Mesa aborted. */
+#define AGX_G15_MAX_CDM_STREAM 0x10000
+
+static inline uint8_t *
+agx_g15_cdm_limit(const struct agx_device *dev, struct agx_batch *batch)
+{
+   if (!dev->g15_graphics && !dev->g15_compute)
+      return batch->cdm.end;
+   uint8_t *g15_end =
+      (uint8_t *)agx_bo_map(batch->cdm.bo) + AGX_G15_MAX_CDM_STREAM;
+   return MIN2(batch->cdm.end, g15_end);
+}
+
 struct agx_batch *agx_get_batch(struct agx_context *ctx);
 struct agx_batch *agx_get_compute_batch(struct agx_context *ctx);
 void agx_batch_reset(struct agx_context *ctx, struct agx_batch *batch);
