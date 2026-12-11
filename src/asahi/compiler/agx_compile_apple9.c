@@ -1581,6 +1581,87 @@ apple9_lower_interpolated_input(struct apple9_dag_lower *lower,
                           AGX_APPLE9_ENC_FLOAT2_PROJECT, src, 2, index + 1);
 }
 
+static bool
+apple9_block_list_has_shared_load(struct exec_list *list, bool *nested)
+{
+   bool found = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_shared ||
+                (intr->intrinsic == nir_intrinsic_load_deref &&
+                 nir_deref_mode_is(nir_src_as_deref(intr->src[0]),
+                                   nir_var_mem_shared)))
+               found = true;
+         }
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         found |= apple9_block_list_has_shared_load(&nif->then_list, nested);
+         found |= apple9_block_list_has_shared_load(&nif->else_list, nested);
+         break;
+      }
+      case nir_cf_node_loop:
+         *nested = true;
+         break;
+      default:
+         break;
+      }
+   }
+   return found;
+}
+
+static bool
+apple9_mark_shared_loops_cf(struct exec_list *list, unsigned budget)
+{
+   bool marked = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         marked |= apple9_mark_shared_loops_cf(&nif->then_list, budget);
+         marked |= apple9_mark_shared_loops_cf(&nif->else_list, budget);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         marked |= apple9_mark_shared_loops_cf(&loop->body, budget);
+         bool nested = false;
+         if (loop->control != nir_loop_control_none || !loop->info ||
+             !apple9_block_list_has_shared_load(&loop->body, &nested) ||
+             nested || !loop->info->exact_trip_count_known ||
+             loop->info->max_trip_count < 2 ||
+             (uint64_t)loop->info->max_trip_count * loop->info->instr_cost > budget)
+            continue;
+         loop->control = nir_loop_control_unroll;
+         marked = true;
+      }
+   }
+   return marked;
+}
+
+/* Unroll innermost compute loops that read shared memory and have a known
+ * trip count, within a cost budget (ASAHI_G15_UNROLL_SHARED). NIR's own
+ * limit does not count shared loads as loads worth pipelining, so a 32-step
+ * matmul k loop stays rolled. Unrolled, its shared addresses become
+ * constant offsets in the loads (mesa-0020), and the loop control goes. */
+static bool
+apple9_mark_shared_loops(nir_shader *nir)
+{
+   bool marked = false;
+   unsigned budget = agx_apple9_unroll_shared_budget();
+   if (!budget || nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_loop_analysis,
+                           nir->options->force_indirect_unrolling,
+                           nir->options->force_indirect_unrolling_sampler);
+      marked |= apple9_mark_shared_loops_cf(&impl->body, budget);
+   }
+   return marked;
+}
+
 static uint32_t
 apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar);
 
@@ -5371,6 +5452,18 @@ agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
       progress |= nir_opt_dead_cf(nir);
       progress |= nir_opt_dce(nir);
    } while (progress);
+   if (apple9_mark_shared_loops(nir)) {
+      do {
+         progress = nir_opt_loop_unroll(nir);
+         progress |= nir_opt_algebraic(nir);
+         progress |= nir_opt_constant_folding(nir);
+         progress |= nir_opt_copy_prop(nir);
+         progress |= nir_opt_remove_phis(nir);
+         progress |= nir_opt_dead_cf(nir);
+         progress |= nir_opt_dce(nir);
+         progress |= nir_opt_cse(nir);
+      } while (progress);
+   }
    apple9_lower_textures(nir);
    apple9_lower_idiv(nir);
    agx_nir_lower_apple9_math(nir);

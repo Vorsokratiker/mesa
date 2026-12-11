@@ -108,6 +108,17 @@ agx_apple9_shared_load_offset(void)
    return debug_get_option_agx_apple9_shared_offset();
 }
 
+/* Innermost compute loops with shared loads and a known trip count are
+ * unrolled while trip count x NIR cost stays within this budget, so the
+ * loads' addresses become constant offsets. 0 disables it. */
+DEBUG_GET_ONCE_NUM_OPTION(agx_apple9_unroll_shared, "ASAHI_G15_UNROLL_SHARED", 2048)
+
+unsigned
+agx_apple9_unroll_shared_budget(void)
+{
+   return debug_get_option_agx_apple9_unroll_shared();
+}
+
 int agx_compiler_debug = 0;
 
 /*
