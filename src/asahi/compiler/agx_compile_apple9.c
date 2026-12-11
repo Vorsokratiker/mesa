@@ -5473,6 +5473,7 @@ apple9_lower_compute_subgroups(nir_builder *b, nir_intrinsic_instr *intr,
 static void apple9_lower_textures(nir_shader *nir);
 
 static bool apple9_shared_word_addresses(nir_shader *nir);
+static bool apple9_address_strength_reduce(nir_shader *nir);
 
 bool
 agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
@@ -5541,6 +5542,22 @@ agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
     * waited for on every iteration. Off with AGX_APPLE9_NO_LICM=1. */
    if (getenv("AGX_APPLE9_NO_LICM") == NULL && nir_opt_licm(nir, NULL)) {
       nir_opt_copy_prop(nir);
+      nir_opt_dce(nir);
+   }
+
+   /* Unrolled tile fills recompute e = id + 256 t and its shifts and masks
+    * per copy; split each address into a shared base plus a constant times
+    * a value, and step that as a running sum. Off with
+    * ASAHI_G15_ADDRESS_SR=0. */
+   const char *sr_env = getenv("ASAHI_G15_ADDRESS_SR");
+   if (nir->info.stage == MESA_SHADER_COMPUTE && (!sr_env || strcmp(sr_env, "0")) &&
+       apple9_address_strength_reduce(nir)) {
+      nir_opt_constant_folding(nir);
+      nir_opt_cse(nir);
+      nir_opt_dce(nir);
+      if (getenv("AGX_APPLE9_NO_LICM") == NULL)
+         nir_opt_licm(nir, NULL);
+      nir_opt_cse(nir);
       nir_opt_dce(nir);
    }
 
@@ -5697,6 +5714,320 @@ apple9_shared_word_addresses(nir_shader *nir)
       }
       nir_progress(progress, impl, nir_metadata_control_flow);
    }
+   return progress;
+}
+
+/* An address as base + k * m (base and m SSA values or NULL for 0 and 1,
+ * k a constant), exact in 32-bit wrapping arithmetic. */
+struct apple9_linear {
+   nir_def *base, *m;
+   uint32_t k;
+};
+
+static nir_def *
+apple9_linear_add(nir_builder *b, nir_def *x, nir_def *y)
+{
+   return !x ? y : !y ? x : nir_iadd(b, x, y);
+}
+
+static nir_def *
+apple9_linear_value(nir_builder *b, struct apple9_linear l)
+{
+   nir_def *base = l.base ? l.base : nir_imm_int(b, 0);
+   if (!l.k)
+      return base;
+   return l.m ? nir_iadd(b, base, nir_imul_imm(b, l.m, l.k))
+              : nir_iadd_imm(b, base, l.k);
+}
+
+static bool
+apple9_linear_rec(nir_builder *b, struct hash_table *bounds, nir_scalar s,
+                  unsigned depth, struct apple9_linear *out, bool *changed);
+
+/* A subtree without a scaled constant term and no rewrite keeps its original
+ * value (range analysis and CSE see the shader's own instructions). */
+static bool
+apple9_linear(nir_builder *b, struct hash_table *bounds, nir_scalar s,
+              unsigned depth, struct apple9_linear *out, bool *changed)
+{
+   bool inner = false;
+   if (!apple9_linear_rec(b, bounds, s, depth, out, &inner))
+      return false;
+   if (!inner && !out->m && !out->k && out->base)
+      out->base = nir_channel(b, s.def, s.comp);
+   *changed |= inner;
+   return true;
+}
+
+static bool
+apple9_linear_rec(nir_builder *b, struct hash_table *bounds, nir_scalar s,
+                  unsigned depth, struct apple9_linear *out, bool *changed)
+{
+   uint32_t c;
+   *out = (struct apple9_linear){0};
+   if (s.def->bit_size != 32)
+      return false;
+   if (apple9_const_u32(s, &c)) {
+      out->k = c;
+      return true;
+   }
+   out->base = nir_channel(b, s.def, s.comp);
+   if (depth > 12 || !nir_scalar_is_alu(s))
+      return true;
+   nir_op op = nir_scalar_alu_op(s);
+   nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+   struct apple9_linear lx, ly;
+   switch (op) {
+   case nir_op_iadd: {
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+      if (!apple9_linear(b, bounds, x, depth + 1, &lx, changed) ||
+          !apple9_linear(b, bounds, y, depth + 1, &ly, changed))
+         return true;
+      if (lx.k && ly.k && lx.m != ly.m) {
+         /* Two different scaled terms: keep the second in the base. */
+         ly = (struct apple9_linear){.base = apple9_linear_value(b, ly)};
+      }
+      out->base = apple9_linear_add(b, lx.base, ly.base);
+      out->k = lx.k + ly.k;
+      out->m = lx.k ? lx.m : ly.m;
+      return true;
+   }
+   case nir_op_imul:
+   case nir_op_amul: {
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+      if (apple9_const_u32(x, &c) || apple9_const_u32(y, &c)) {
+         nir_scalar v = apple9_const_u32(x, &c) ? y : x;
+         apple9_const_u32(apple9_const_u32(x, &c) ? x : y, &c);
+         if (!apple9_linear(b, bounds, v, depth + 1, &lx, changed))
+            return true;
+         out->base = lx.base ? nir_imul_imm(b, lx.base, c) : NULL;
+         out->k = lx.k * c;
+         out->m = lx.m;
+         return true;
+      }
+      if (!apple9_linear(b, bounds, x, depth + 1, &lx, changed) ||
+          !apple9_linear(b, bounds, y, depth + 1, &ly, changed))
+         return true;
+      /* (bx + kx) * y = bx * y + kx * y, exact modulo 2^32. */
+      struct apple9_linear *konst = !lx.m && lx.k ? &lx : !ly.m && ly.k ? &ly : NULL;
+      if (!konst)
+         return true;
+      struct apple9_linear *other = konst == &lx ? &ly : &lx;
+      nir_def *factor = apple9_linear_value(b, *other);
+      out->base = konst->base ? nir_imul(b, konst->base, factor) : NULL;
+      out->k = konst->k;
+      out->m = factor;
+      *changed = true;
+      return true;
+   }
+   case nir_op_ishl: {
+      if (!apple9_const_u32(nir_scalar_chase_alu_src(s, 1), &c) || c >= 32 ||
+          !apple9_linear(b, bounds, x, depth + 1, &lx, changed))
+         return true;
+      out->base = lx.base ? nir_ishl_imm(b, lx.base, c) : NULL;
+      out->k = lx.k << c;
+      out->m = lx.m;
+      return true;
+   }
+   case nir_op_ushr: {
+      if (!apple9_const_u32(nir_scalar_chase_alu_src(s, 1), &c) || c == 0 ||
+          c >= 32 || !apple9_linear(b, bounds, x, depth + 1, &lx, changed) ||
+          lx.m || (lx.k & BITFIELD_MASK(c)))
+         return true;
+      /* (base + k) >> c = (base >> c) + (k >> c) when k has no bits below c
+       * and the sum cannot wrap. */
+      if (lx.base && (uint64_t)nir_unsigned_upper_bound(
+                        b->shader, bounds, nir_get_scalar(lx.base, 0)) + lx.k >
+                        UINT32_MAX)
+         return true;
+      out->base = lx.base ? nir_ushr_imm(b, lx.base, c) : NULL;
+      out->k = lx.k >> c;
+      *changed |= lx.k != 0;
+      return true;
+   }
+   case nir_op_iand: {
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar v = x;
+      if (!apple9_const_u32(y, &c)) {
+         v = y;
+         if (!apple9_const_u32(x, &c))
+            return true;
+      }
+      /* (base + k) & (2^j - 1) = base & (2^j - 1) when k is a multiple of
+       * 2^j (carries only move upwards). */
+      if (!c || (c & (c + 1)) ||
+          !apple9_linear(b, bounds, v, depth + 1, &lx, changed) || lx.m ||
+          (lx.k & c))
+         return true;
+      out->base = lx.base ? nir_iand_imm(b, lx.base, c) : NULL;
+      *changed |= lx.k != 0;
+      return true;
+   }
+   default:
+      return true;
+   }
+}
+
+/* The source of a memory access that holds its address, and whether the
+ * address is a byte offset of 32-bit elements (index * 4). */
+static int
+apple9_sr_address_src(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_shared:
+      return intr->intrinsic == nir_intrinsic_load_ssbo ? 1 : 0;
+   case nir_intrinsic_store_ssbo:
+      return 2;
+   case nir_intrinsic_store_shared:
+      return 1;
+   default:
+      return -1;
+   }
+}
+
+/* x * 4, x << 2 or amul(x, 4): the element index x. */
+static nir_def *
+apple9_sr_index(nir_def *offset, nir_op *op)
+{
+   nir_scalar s = nir_get_scalar(offset, 0);
+   uint32_t c;
+   if (offset->num_components != 1 || !nir_scalar_is_alu(s))
+      return NULL;
+   *op = nir_scalar_alu_op(s);
+   if ((*op == nir_op_imul || *op == nir_op_amul) &&
+       apple9_const_u32(nir_scalar_chase_alu_src(s, 1), &c) && c == 4)
+      return nir_scalar_chase_alu_src(s, 0).def;
+   if (*op == nir_op_ishl &&
+       apple9_const_u32(nir_scalar_chase_alu_src(s, 1), &c) && c == 2)
+      return nir_scalar_chase_alu_src(s, 0).def;
+   return NULL;
+}
+
+static nir_def *
+apple9_sr_scale(nir_builder *b, nir_def *index, nir_op op)
+{
+   return op == nir_op_ishl ? nir_ishl_imm(b, index, 2)
+        : op == nir_op_amul ? nir_amul_imm(b, index, 4)
+                            : nir_imul_imm(b, index, 4);
+}
+
+/* base + m * k with a constant k: imul, amul or a shift by a constant. */
+static bool
+apple9_sr_match(nir_def *def, nir_def **base, nir_def **m, uint32_t *k)
+{
+   nir_scalar s = nir_get_scalar(def, 0);
+   if (def->num_components != 1 || !nir_scalar_is_alu(s) ||
+       nir_scalar_alu_op(s) != nir_op_iadd)
+      return false;
+   for (unsigned t = 0; t < 2; ++t) {
+      nir_scalar term = nir_scalar_chase_alu_src(s, t);
+      uint32_t c;
+      if (!nir_scalar_is_alu(term) ||
+          !apple9_const_u32(nir_scalar_chase_alu_src(term, 1), &c))
+         continue;
+      nir_op op = nir_scalar_alu_op(term);
+      if (op == nir_op_imul || op == nir_op_amul)
+         *k = c;
+      else if (op == nir_op_ishl && c < 32)
+         *k = 1u << c;
+      else
+         continue;
+      nir_scalar mm = nir_scalar_chase_alu_src(term, 0);
+      nir_scalar bb = nir_scalar_chase_alu_src(s, 1 - t);
+      if (mm.def->num_components != 1 || bb.def->num_components != 1)
+         continue;
+      *m = mm.def;
+      *base = bb.def;
+      return true;
+   }
+   return false;
+}
+
+static bool
+apple9_address_strength_reduce(nir_shader *nir)
+{
+   bool progress = false;
+   struct hash_table *bounds = _mesa_pointer_hash_table_create(NULL);
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      /* 1: rewrite each address (or element index) as base + k * m. */
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            int src = apple9_sr_address_src(intr);
+            if (src < 0 || intr->src[src].ssa->bit_size != 32 ||
+                intr->src[src].ssa->num_components != 1)
+               continue;
+            nir_op op = nir_op_mov;
+            nir_def *index = apple9_sr_index(intr->src[src].ssa, &op);
+            nir_def *addr = index ? index : intr->src[src].ssa;
+            b.cursor = nir_before_instr(instr);
+            struct apple9_linear l;
+            bool changed = false;
+            if (!apple9_linear(&b, bounds, nir_get_scalar(addr, 0), 0, &l,
+                               &changed) || !changed)
+               continue;
+            nir_def *value = apple9_linear_value(&b, l);
+            nir_src_rewrite(&intr->src[src],
+                            index ? apple9_sr_scale(&b, value, op) : value);
+            impl_progress = true;
+         }
+      }
+      if (!impl_progress)
+         continue;
+      nir_progress(true, impl, nir_metadata_control_flow);
+      nir_opt_constant_folding(nir);
+      nir_opt_cse(nir);
+      nir_opt_dce(nir);
+
+      /* 2: device accesses in one block at base + k * m with the same base
+       * and m step from the previous one: one add each. */
+      nir_foreach_block(block, impl) {
+         struct { nir_def *base, *m, *value; uint32_t k; } last[16];
+         unsigned nr_last = 0;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ssbo &&
+                intr->intrinsic != nir_intrinsic_store_ssbo)
+               continue;
+            int src = apple9_sr_address_src(intr);
+            nir_op op = nir_op_mov;
+            nir_def *index = apple9_sr_index(intr->src[src].ssa, &op);
+            nir_def *base, *m;
+            uint32_t k;
+            if (!index || !apple9_sr_match(index, &base, &m, &k))
+               continue;
+            unsigned i = 0;
+            while (i < nr_last && (last[i].base != base || last[i].m != m))
+               ++i;
+            b.cursor = nir_before_instr(instr);
+            if (i < nr_last) {
+               nir_def *value = nir_iadd(&b, last[i].value,
+                                         nir_imul_imm(&b, m, k - last[i].k));
+               nir_src_rewrite(&intr->src[src], apple9_sr_scale(&b, value, op));
+               last[i].value = value;
+               last[i].k = k;
+               progress = true;
+            } else if (nr_last < ARRAY_SIZE(last)) {
+               last[nr_last].base = base;
+               last[nr_last].m = m;
+               last[nr_last].value = index;
+               last[nr_last].k = k;
+               ++nr_last;
+            }
+         }
+      }
+      progress = true;
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   _mesa_hash_table_destroy(bounds, NULL);
    return progress;
 }
 
