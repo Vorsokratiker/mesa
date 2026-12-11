@@ -6111,7 +6111,9 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          return false;
       unsigned data = phys[load ? instruction->dest : instruction->src[0]];
       unsigned index = phys[instruction->src[load ? 0 : 1]];
-      if (data >= 64 || index >= 64)
+      /* The load result takes byte 3 like a device load (seven bits,
+       * register << 1); the index and store data are six-bit fields. */
+      if (data >= (load ? AGX_APPLE9_GPR_COUNT : 64) || index >= 64)
          return false;
       /* Shared loads use the device-load field layout shifted left by two
        * bits (index, format 0x11 -> 0x44). The device result slot s = 0..5
@@ -6139,7 +6141,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          packed->bytes[11] |= (off >> 9) & 1;
       }
       if (load && instruction->dest_components > 1) {
-         if (data + instruction->dest_components > 64)
+         if (data + instruction->dest_components > AGX_APPLE9_GPR_COUNT)
             return false;
          /* The device-load width bits (vec2 0x08, vec4 0x06 with format
           * 0x11), shifted left by two like the other shared-load fields:

@@ -15,6 +15,9 @@ extern "C" {
 
 /* Apple9 uses two independently addressable 16-bit halves per 32-bit GPR. */
 #define AGX_APPLE9_PUBLICATION_COUNT 128
+/* r96+ is encodable (seven-bit fields), but a G15 (M3) compute thread that
+ * touches r96-r99 or above times out in firmware (measured 2026-12-11 with
+ * 100, 104 and 112 GPRs; results all wrong). */
 #define AGX_APPLE9_GPR_COUNT           96
 #define AGX_APPLE9_UNIFORM_COUNT       256
 #define AGX_APPLE9_HALF_REGISTER_COUNT (2 * AGX_APPLE9_GPR_COUNT)
