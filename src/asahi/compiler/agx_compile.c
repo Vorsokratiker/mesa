@@ -91,6 +91,17 @@ agx_apple9_shared_load_any_slot(void)
  * 1 keeps scalar shared loads. */
 DEBUG_GET_ONCE_NUM_OPTION(agx_apple9_shared_vec, "ASAHI_G15_SHARED_VEC", 4)
 
+/* Adjacent aligned 32-bit shared stores likewise become one vec2/vec4
+ * store (the width field of the loads; Apple's MPS kernel stores vec4).
+ * ASAHI_G15_SHARED_STORE_VEC is the largest width; 1 keeps scalar stores. */
+DEBUG_GET_ONCE_NUM_OPTION(agx_apple9_shared_store_vec, "ASAHI_G15_SHARED_STORE_VEC", 4)
+
+unsigned
+agx_apple9_shared_store_vec_max(void)
+{
+   return debug_get_option_agx_apple9_shared_store_vec();
+}
+
 unsigned
 agx_apple9_shared_vec_max(void)
 {

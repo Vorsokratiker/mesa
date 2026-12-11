@@ -16,6 +16,7 @@ bool agx_apple9_trace_enabled(void);
 bool agx_apple9_load_index_read_at_issue(void);
 bool agx_apple9_shared_load_any_slot(void);
 unsigned agx_apple9_shared_vec_max(void);
+unsigned agx_apple9_shared_store_vec_max(void);
 bool agx_apple9_shared_load_offset(void);
 unsigned agx_apple9_unroll_shared_budget(void);
 unsigned agx_apple9_wait_op_mode(void);

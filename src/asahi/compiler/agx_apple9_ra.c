@@ -171,6 +171,8 @@ apple9_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
 {
    if (ins->op == AGX_APPLE9_VIR_MATRIX_FMA)
       return 2;
+   if (ins->op == AGX_APPLE9_VIR_SHARED_STORE && source == 0)
+      return MAX2(ins->memory_components, 1);
    if ((ins->op == AGX_APPLE9_VIR_DEVICE_STORE ||
         ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) && source == 0)
       return MAX2(ins->memory_components, 1);
@@ -192,6 +194,9 @@ apple9_source_constraint(const struct agx_apple9_vir_instr *ins, unsigned source
          AGX_APPLE9_OPERAND_SRC2};
       return agx_apple9_find_operand(ins->encoding, roles[source / 2]);
    }
+   if (ins->op == AGX_APPLE9_VIR_SHARED_STORE)
+      return agx_apple9_find_operand(ins->encoding,
+         source ? AGX_APPLE9_OPERAND_SRC1 : AGX_APPLE9_OPERAND_SRC0);
    if (ins->op == AGX_APPLE9_VIR_DEVICE_STORE ||
        ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) {
       if ((ins->encoding == AGX_APPLE9_ENC_DEVICE_STORE_INDIRECT ||

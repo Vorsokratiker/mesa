@@ -3781,6 +3781,35 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                 (nir_intrinsic_align_offset(intr) & 3) ||
                 lower->shared_argument == UINT_MAX)
                return false;
+            const unsigned n = intr->num_components;
+            if ((n == 2 || n == 4) && n <= agx_apple9_shared_store_vec_max() &&
+                nir_intrinsic_write_mask(intr) == BITFIELD_MASK(n) &&
+                nir_combined_align(nir_intrinsic_align_mul(intr),
+                                   nir_intrinsic_align_offset(intr)) >= 4 * n) {
+               /* One store of n consecutive registers; the index counts
+                * words as for scalar stores. */
+               unsigned words;
+               const char *stoff = getenv("ASAHI_G15_STORE_OFFSET");
+               uint32_t address = apple9_shared_index(lower,
+                  nir_get_scalar(intr->src[1].ssa, 0), nir_intrinsic_base(intr),
+                  stoff && !strcmp(stoff, "0") ? 0 : 8191, &words);
+               if (address == AGX_APPLE9_VREG_INVALID)
+                  return false;
+               uint32_t sources[5];
+               for (unsigned c = 0; c < n; ++c)
+                  sources[c] = apple9_lower_dag_scalar(lower,
+                     nir_get_scalar(intr->src[0].ssa, c));
+               sources[n] = address;
+               if (!agx_apple9_vir_emit_side_effect(&lower->program,
+                      AGX_APPLE9_VIR_SHARED_STORE, AGX_APPLE9_ENC_SHARED_STORE,
+                      sources, n + 1, lower->argument_base + lower->shared_argument))
+                  return false;
+               struct agx_apple9_vir_instr *store =
+                  lower->program.instructions[lower->program.instruction_count - 1];
+               store->memory_offset = words;
+               store->memory_components = n;
+               continue;
+            }
             for (unsigned c = 0; c < intr->num_components; ++c) {
                if (!(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(c)))
                   continue;
@@ -4578,9 +4607,12 @@ apple9_shared_vectorize_cb(unsigned align_mul, unsigned align_offset,
                            int64_t hole_size, nir_intrinsic_instr *low,
                            nir_intrinsic_instr *high, void *data)
 {
-   if (hole_size > 0 || bit_size != 32 || low->intrinsic != nir_intrinsic_load_shared ||
+   bool store = low->intrinsic == nir_intrinsic_store_shared;
+   if (hole_size > 0 || bit_size != 32 ||
+       (low->intrinsic != nir_intrinsic_load_shared && !store) ||
        (num_components != 2 && num_components != 4) ||
-       num_components > agx_apple9_shared_vec_max())
+       num_components > (store ? agx_apple9_shared_store_vec_max()
+                               : agx_apple9_shared_vec_max()))
       return false;
    return nir_combined_align(align_mul, align_offset) >= 4 * num_components;
 }
@@ -4599,7 +4631,7 @@ apple9_prepare_dag(nir_shader *nir)
       .callback = agx_mem_vectorize_cb,
    };
    nir_opt_load_store_vectorize(nir, &vector_options);
-   if (agx_apple9_shared_vec_max() >= 2) {
+   if (agx_apple9_shared_vec_max() >= 2 || agx_apple9_shared_store_vec_max() >= 2) {
       const nir_load_store_vectorize_options shared_options = {
          .modes = nir_var_mem_shared,
          .callback = apple9_shared_vectorize_cb,
@@ -5694,6 +5726,72 @@ apple9_div4(nir_builder *b, nir_scalar s, unsigned depth)
    return c ? nir_iadd_imm(b, var, c) : var;
 }
 
+#define APPLE9_SUM_TERMS 8
+
+static bool
+apple9_sum_terms(nir_scalar s, unsigned depth, nir_scalar *terms,
+                 unsigned *count, uint32_t *c)
+{
+   if (nir_scalar_is_const(s)) {
+      *c += nir_scalar_as_uint(s);
+      return true;
+   }
+   if (depth < 6 && nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
+      return apple9_sum_terms(nir_scalar_chase_alu_src(s, 0), depth + 1, terms, count, c) &&
+             apple9_sum_terms(nir_scalar_chase_alu_src(s, 1), depth + 1, terms, count, c);
+   }
+   if (*count == APPLE9_SUM_TERMS)
+      return false;
+   terms[(*count)++] = s;
+   return true;
+}
+
+static int
+apple9_term_cmp(const void *a, const void *b)
+{
+   const nir_scalar *x = a, *y = b;
+   if (x->def->index != y->def->index)
+      return x->def->index < y->def->index ? -1 : 1;
+   return (int)x->comp - (int)y->comp;
+}
+
+/* x as (its variable terms, in a fixed order) + one constant. Shared
+ * accesses that differ only in constants then share one index register
+ * (CSE) and put the constant in the offset field; a constant inside the
+ * sum, as in ((row << 5) + 256) + col, costs an add per access.
+ * Off with ASAHI_G15_SHARED_CANON=0. */
+static bool
+apple9_shared_canon(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("ASAHI_G15_SHARED_CANON");
+      on = !env || strcmp(env, "0");
+   }
+   return on;
+}
+
+static nir_def *
+apple9_canonical_sum(nir_builder *b, nir_def *x)
+{
+   bool on = apple9_shared_canon();
+   nir_scalar terms[APPLE9_SUM_TERMS];
+   unsigned count = 0;
+   uint32_t c = 0;
+   if (!on || x->num_components != 1 ||
+       !apple9_sum_terms(nir_get_scalar(x, 0), 0, terms, &count, &c))
+      return x;
+   qsort(terms, count, sizeof(terms[0]), apple9_term_cmp);
+   nir_def *sum = NULL;
+   for (unsigned i = 0; i < count; ++i) {
+      nir_def *t = nir_channel(b, terms[i].def, terms[i].comp);
+      sum = sum ? nir_iadd(b, sum, t) : t;
+   }
+   if (!sum)
+      return nir_imm_int(b, c);
+   return c ? nir_iadd_imm(b, sum, c) : sum;
+}
+
 /* A 32-bit shared access at a sum of multiples of 4, such as
  * row * 512 + col * 4 + base, gets the address (row * 128 + col + base / 4)
  * << 2. The same value, but in the form the shared load and store lowering
@@ -5719,13 +5817,18 @@ apple9_shared_word_addresses(nir_shader *nir)
             else
                continue;
             nir_scalar addr = nir_get_scalar(intr->src[src].ssa, 0);
-            if (intr->src[src].ssa->bit_size != 32 || !nir_scalar_is_alu(addr) ||
-                nir_scalar_alu_op(addr) != nir_op_iadd)
+            if (intr->src[src].ssa->bit_size != 32 || !nir_scalar_is_alu(addr))
                continue;
             b.cursor = nir_before_instr(instr);
-            nir_def *x = apple9_div4(&b, addr, 0);
+            nir_def *x = NULL;
+            nir_scalar w;
+            if (nir_scalar_alu_op(addr) == nir_op_iadd)
+               x = apple9_div4(&b, addr, 0);
+            else if (apple9_shared_canon() && apple9_scalar_times4(addr, &w))
+               x = nir_channel(&b, w.def, w.comp);
             if (!x)
                continue;
+            x = apple9_canonical_sum(&b, x);
             nir_src_rewrite(&intr->src[src], nir_ishl_imm(&b, x, 2));
             progress = true;
          }

@@ -2432,6 +2432,23 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
          continue;
       }
 
+      if (instruction->op == AGX_APPLE9_VIR_SHARED_STORE &&
+          instruction->memory_components > 1) {
+         /* Data tuple, then the index. */
+         const unsigned n = instruction->memory_components;
+         if (instruction->nr_srcs != n + 1)
+            goto invalid;
+         for (unsigned s = 0; s <= n; ++s) {
+            const uint32_t value = instruction->src[s];
+            if (value >= program->value_count)
+               goto invalid;
+            const uint8_t maximum = s < n ? 63 - (n - 1) + s : 63;
+            if (program->max_phys[value] == AGX_APPLE9_PHYS_INVALID ||
+                maximum < program->max_phys[value])
+               program->max_phys[value] = maximum;
+         }
+         continue;
+      }
       if (instruction->op == AGX_APPLE9_VIR_MATRIX_FMA) {
          /* Three register pairs; the second register of each pair is one
           * above the first. */
@@ -6119,7 +6136,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       bool load = instruction->op == AGX_APPLE9_VIR_SHARED_LOAD;
       if (instruction->encoding != (load ? AGX_APPLE9_ENC_SHARED_LOAD
                                           : AGX_APPLE9_ENC_SHARED_STORE) ||
-          instruction->nr_srcs != (load ? 1 : 2) || instruction->immediate >= 64 ||
+          instruction->nr_srcs != (load ? 1 : 1 + MAX2(instruction->memory_components, 1)) ||
+          instruction->immediate >= 64 ||
           (load ? (instruction->dest_components != 1 &&
                    instruction->dest_components != 2 &&
                    instruction->dest_components != 4)
@@ -6131,8 +6149,15 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           instruction->memory_offset < 0 ||
           instruction->memory_offset > 8191)
          return false;
+      const unsigned stored = load ? 0 : MAX2(instruction->memory_components, 1);
       unsigned data = phys[load ? instruction->dest : instruction->src[0]];
-      unsigned index = phys[instruction->src[load ? 0 : 1]];
+      unsigned index = phys[instruction->src[load ? 0 : stored]];
+      for (unsigned c = 1; c < stored; ++c) {
+         if (phys[instruction->src[c]] != data + c)
+            return false;
+      }
+      if (!load && data + stored > 64)
+         return false;
       /* The load result takes byte 3 like a device load (seven bits,
        * register << 1); the index and store data are six-bit fields. */
       if (data >= (load ? AGX_APPLE9_GPR_COUNT : 64) || index >= 64)
@@ -6148,7 +6173,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
        * slot-6 form. Keep it separate from the device-load token encoding. */
       const uint8_t bytes[] = {load ? 0x67 : 0xe7, 0x02, 0x54, data << 1,
          instruction->immediate << 2, index << 2,
-         (instruction->live_after_mask & (load ? 1 : 2)) ? 0 : 0x80, 0,
+         (instruction->live_after_mask & BITFIELD_BIT(load ? 0 : stored)) ? 0 : 0x80, 0,
          0x44, load ? 0x08 | (s & 3) | ((s >> 2) << 2) : 0x02, 0,
          load ? 0xc0 : 0x30,
          load ? 0x08 : 0x02, 0};
@@ -6169,6 +6194,11 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
              * bits (0-8191 words, all of 32 KiB; measured to 7936). */
             set_bits(packed->bytes, 77, 13, off);
          }
+      }
+      if (!load && stored > 1) {
+         /* The loads' width field (MPS stores vec4 with byte 8 0x5c). */
+         static const uint8_t width[] = {0, 0x08, 0x0c, 0x06};
+         packed->bytes[8] = ((0x11 | width[stored - 1]) << 2) & 0xff;
       }
       if (load && instruction->dest_components > 1) {
          if (data + instruction->dest_components > AGX_APPLE9_GPR_COUNT)
