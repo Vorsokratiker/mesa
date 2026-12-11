@@ -662,6 +662,22 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
          nresource->layout.size_B = ALIGN_POT(need, AIL_CACHELINE);
    }
 
+   /* G15 (row 5): the kernel bounds a depth or stencil buffer by the large
+    * page layout (Z32F 64x64, Z16 128x64, S8 128x128 pixels per 16 KiB).
+    * A buffer under one page per side uses Mesa's smaller power-of-two
+    * layout; pad it so it holds either layout. */
+   if (dev->g15_graphics && templ->target != PIPE_BUFFER &&
+       util_format_is_depth_or_stencil(nresource->layout.format)) {
+      enum pipe_format f = nresource->layout.format;
+      unsigned pw = f == PIPE_FORMAT_Z32_FLOAT ? 64 : 128;
+      unsigned ph = f == PIPE_FORMAT_S8_UINT ? 128 : 64;
+      uint64_t need = nresource->layout.level_offsets_B[0] +
+                      (uint64_t)DIV_ROUND_UP(templ->width0, pw) *
+                         DIV_ROUND_UP(templ->height0, ph) * 0x4000;
+      if (nresource->layout.size_B < need)
+         nresource->layout.size_B = ALIGN_POT(need, AIL_CACHELINE);
+   }
+
    /* Fail Piglit's obnoxious allocations */
    if (nresource->layout.size_B >= (1ull << 32)) {
       free(nresource);
@@ -2028,6 +2044,23 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
    }
 }
 
+/* Depth and stencil targets under one 16 KiB page per side (resource
+ * creation pads their buffers to whole pages). Needs a kernel without the page
+ * minimums in g15_check_depth/g15_check_stencil (patch 0006). Qualified on a
+ * J613: D16, D24S8 and D32F from 3x3 to 417x60 with depth and stencil tests
+ * across two renders, and plasmashell's 417x60 OSD. On by default;
+ * ASAHI_G15_SMALL_ZS=0 turns it off. */
+static bool
+agx_g15_small_zs(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *env = getenv("ASAHI_G15_SMALL_ZS");
+      v = !(env && !strcmp(env, "0"));
+   }
+   return v;
+}
+
 /* G15 with ASAHI_G15_STENCIL=1: the framebuffer's stencil can be stored and
  * loaded by the ZLS unit (uncompressed, GPU-tiled, single-level S8 of the
  * framebuffer's size, sides >= 128 as the kernel checks). Otherwise stencil
@@ -2046,7 +2079,7 @@ agx_g15_stencil_storable(const struct pipe_framebuffer_state *fb)
           s->layout.levels == 1 && s->base.width0 == fb->width &&
           s->base.height0 == fb->height && fb->zsbuf.level == 0 &&
           fb->zsbuf.first_layer == 0 && fb->zsbuf.last_layer == 0 &&
-          fb->width >= 128 && fb->height >= 128;
+          ((fb->width >= 128 && fb->height >= 128) || agx_g15_small_zs());
 }
 
 bool
@@ -2073,12 +2106,13 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
                  agx_device(fb->zsbuf.texture->screen)->g15_z16;
       if (!util_format_has_depth(util_format_description(fb->zsbuf.format)) ||
           (z->layout.format != PIPE_FORMAT_Z32_FLOAT && !z16) ||
-          (z16 && fb->width < 128) ||
+          (z16 && fb->width < 128 && !agx_g15_small_zs()) ||
           z->layout.tiling != AIL_TILING_GPU || z->layout.compressed ||
           z->layout.levels != 1 || MAX2(z->base.nr_samples, 1) != 1 ||
           fb->zsbuf.level != 0 || fb->zsbuf.first_layer != 0 ||
           fb->zsbuf.last_layer != 0 || z->base.width0 != fb->width ||
-          z->base.height0 != fb->height || fb->width < 64 || fb->height < 64) {
+          z->base.height0 != fb->height ||
+          ((fb->width < 64 || fb->height < 64) && !agx_g15_small_zs())) {
          if (getenv("AGX_G15_TRACE_TARGET"))
             fprintf(stderr, "G15 depth target refused: %s/%s layout %s sep %d "
                     "tiling %d comp %d levels %u %ux%u fb %ux%u level %u layers %u-%u\n",
