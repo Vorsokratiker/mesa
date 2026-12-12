@@ -6,6 +6,7 @@
 
 #include "agx_env.h"
 #include <stdlib.h>
+#include <string.h>
 #include "agx_g15_compute.h"
 
 #define AGX_G15_CONTEXT_BASE UINT64_C(0x1000000000)
@@ -57,16 +58,18 @@ agx_g15_graphics_target_stride(unsigned width)
    return ((uint64_t)width * 4 + 127) & ~UINT64_C(127);
 }
 
-/* ASAHI_G15_MSAA=1 (opt-in): 2x and 4x multisampled colour targets, GPU-tiled
- * only. The kernel takes the utile (32x32 at 2x, 32x16 at 4x), the sample
- * count and the sample positions from the command (run Q). */
+/* 2x and 4x multisampled colour, depth and stencil targets, GPU-tiled only
+ * (on by default; ASAHI_G15_MSAA=0 turns them off). The kernel takes the
+ * utile (32x32 at 2x, 32x16 at 4x), the sample count and the sample
+ * positions from the command (run Q); depth/stencil load/store does not
+ * change with the sample count (run R). */
 static inline bool
 agx_g15_msaa(void)
 {
    static int on = -1;
    if (on < 0) {
       const char *env = AGX_ENV("ASAHI_G15_MSAA");
-      on = env && atoi(env) > 0;
+      on = !(env && !strcmp(env, "0"));
    }
    return on;
 }

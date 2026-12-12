@@ -561,8 +561,9 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    struct agx_device *dev = agx_device(screen);
    struct agx_resource *nresource;
 
-   /* ASAHI_G15_FAKE_MSAA: multisampled resources are single-sampled; the
-    * frontend's resolve then becomes a plain copy (no anti-aliasing). */
+   /* ASAHI_G15_FAKE_MSAA with ASAHI_G15_MSAA=0: multisampled resources are
+    * single-sampled; the frontend's resolve then becomes a plain copy (no
+    * anti-aliasing). */
    struct pipe_resource fake_ss;
    const struct pipe_resource *templ = templ_in;
    if (dev->g15_graphics && templ_in->nr_samples > 1 && !agx_g15_msaa() &&
@@ -2117,7 +2118,7 @@ agx_g15_stencil_storable(const struct pipe_framebuffer_state *fb)
 static bool agx_g15_color_target_ok(const struct pipe_framebuffer_state *fb,
                                     const struct pipe_surface *surf);
 
-/* Multisampled depth and stencil with ASAHI_G15_MSAA=1, at the colour
+/* Multisampled depth and stencil (unless ASAHI_G15_MSAA=0), at the colour
  * targets' sample count. The ZLS control word is the same for 1, 2 and 4
  * samples natively (run R); the buffer keeps a pixel's samples together, as
  * ail lays it out, and the kernel bounds it by its sample count. */
@@ -2174,11 +2175,12 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
           s->base.height0 != fb->height) {
          if (AGX_ENV("AGX_G15_TRACE_TARGET"))
             fprintf(stderr, "G15 stencil-only target refused: %s layout %s tiling %d "
-                    "comp %d levels %u %ux%u fb %ux%u\n",
+                    "comp %d levels %u %ux%u fb %ux%u samples %u fb samples %u cbufs %u\n",
                     util_format_short_name(fb->zsbuf.format),
                     util_format_short_name(s->layout.format), s->layout.tiling,
                     s->layout.compressed, s->layout.levels, s->base.width0,
-                    s->base.height0, fb->width, fb->height);
+                    s->base.height0, fb->width, fb->height, s->base.nr_samples,
+                    util_framebuffer_get_num_samples(fb), fb->nr_cbufs);
          return false;
       }
    } else if (fb->zsbuf.texture) {
@@ -2196,14 +2198,15 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
           ((fb->width < 64 || fb->height < 64) && !agx_g15_small_zs())) {
          if (AGX_ENV("AGX_G15_TRACE_TARGET"))
             fprintf(stderr, "G15 depth target refused: %s/%s layout %s sep %d "
-                    "tiling %d comp %d levels %u %ux%u fb %ux%u level %u layers %u-%u\n",
+                    "tiling %d comp %d levels %u %ux%u fb %ux%u level %u layers %u-%u samples %u fb samples %u\n",
                     util_format_short_name(fb->zsbuf.format),
                     util_format_short_name(z->base.format),
                     util_format_short_name(z->layout.format),
                     z->separate_stencil != NULL, z->layout.tiling,
                     z->layout.compressed, z->layout.levels, z->base.width0,
                     z->base.height0, fb->width, fb->height, fb->zsbuf.level,
-                    fb->zsbuf.first_layer, fb->zsbuf.last_layer);
+                    fb->zsbuf.first_layer, fb->zsbuf.last_layer,
+                    z->base.nr_samples, util_framebuffer_get_num_samples(fb));
          return false;
       }
    }
@@ -3232,11 +3235,10 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    if (sample_count > 1 && sample_count != 4 && sample_count != 2)
       return false;
 
-   /* G15 renders 2x/4x colour, depth and stencil targets with
-    * ASAHI_G15_MSAA=1 (see agx_g15_render_target_supported).
-    * Without it, the opt-in ASAHI_G15_FAKE_MSAA reports 2x/4x (ANGLE
-    * requires 4 samples for ES 3.0) and creates such resources
-    * single-sampled. */
+   /* G15 renders 2x/4x colour, depth and stencil targets (see
+    * agx_g15_render_target_supported). With ASAHI_G15_MSAA=0 it reports
+    * none, unless ASAHI_G15_FAKE_MSAA reports 2x/4x (ANGLE requires 4
+    * samples for ES 3.0) and creates such resources single-sampled. */
    bool g15_msaa = agx_device(pscreen)->g15_graphics && agx_g15_msaa();
    if (sample_count > 1 && agx_device(pscreen)->g15_graphics && !g15_msaa &&
        !AGX_ENV("ASAHI_G15_FAKE_MSAA"))
