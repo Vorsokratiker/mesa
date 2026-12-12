@@ -7297,6 +7297,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       memcpy(&record->raster_control, ctx->rast->cull,
              sizeof(record->raster_control));
       record->raster_control |= ctx->rast->base.front_ccw ? 1u << 16 : 0;
+      /* glDisable(GL_MULTISAMPLE) on a multisampled framebuffer: coverage
+       * from the pixel centre for every sample (CULL "Primitive MSAA", which
+       * Honeykrisp sets for Bresenham lines, rasterized as if single-sampled). */
+      if (!ctx->rast->base.multisample &&
+          util_framebuffer_get_num_samples(&batch->key) > 1)
+         record->raster_control |= 1u << 15;
       record->object_type = reduced_prim == MESA_PRIM_POINTS ? agx_point_object_type(ctx->rast)
                            : reduced_prim == MESA_PRIM_LINES ? AGX_OBJECT_TYPE_LINE
                                                             : AGX_OBJECT_TYPE_TRIANGLE;
