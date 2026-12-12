@@ -4,6 +4,7 @@
  */
 
 #include "agx_apple9.h"
+#include "asahi/lib/agx_g15_graphics.h"
 #include "asahi/compiler/agx_apple9_ir.h"
 #include "asahi/lib/pool.h"
 #include "pipe/p_defines.h"
@@ -822,7 +823,8 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    if (dev->g15_graphics &&
        (!agx_g15_graphics_stage_allowed(&pipeline->vertex, false) ||
         !agx_g15_graphics_stage_allowed(&pipeline->fragment, true) ||
-        pipeline->samples != 1 ||
+        (pipeline->samples != 1 &&
+         !((pipeline->samples == 2 || pipeline->samples == 4) && agx_g15_msaa())) ||
         (pipeline->color_formats[0] != PIPE_FORMAT_R8G8B8A8_UNORM &&
          !(dev->g15_formats &&
            (pipeline->color_formats[0] == PIPE_FORMAT_B8G8R8A8_UNORM ||

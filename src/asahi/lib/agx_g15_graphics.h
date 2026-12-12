@@ -56,6 +56,20 @@ agx_g15_graphics_target_stride(unsigned width)
    return ((uint64_t)width * 4 + 127) & ~UINT64_C(127);
 }
 
+/* ASAHI_G15_MSAA=1 (opt-in): 2x and 4x multisampled colour targets, GPU-tiled
+ * only. The kernel takes the utile (32x32 at 2x, 32x16 at 4x), the sample
+ * count and the sample positions from the command (run Q). */
+static inline bool
+agx_g15_msaa(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("ASAHI_G15_MSAA");
+      on = env && atoi(env) > 0;
+   }
+   return on;
+}
+
 static inline bool
 agx_g15_graphics_target_supported(unsigned width, unsigned height,
                                   unsigned layers, unsigned samples,
@@ -85,7 +99,9 @@ agx_g15_graphics_target_supported(unsigned width, unsigned height,
    }
    return width >= (unsigned)min_dim && width <= max_dim &&
           height >= (unsigned)min_dim &&
-          height <= max_dim && layers == 1 && samples == 1 &&
+          height <= max_dim && layers == 1 &&
+          (samples == 1 ||
+           ((samples == 2 || samples == 4) && !linear && agx_g15_msaa())) &&
           (level == 0 || !linear) && first_layer == 0 && last_layer == 0 &&
           size <= AGX_G15_GRAPHICS_MAX_TARGET_BYTES &&
           (!linear || (stride == agx_g15_graphics_target_stride(width) &&

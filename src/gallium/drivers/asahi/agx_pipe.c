@@ -564,7 +564,7 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
     * frontend's resolve then becomes a plain copy (no anti-aliasing). */
    struct pipe_resource fake_ss;
    const struct pipe_resource *templ = templ_in;
-   if (dev->g15_graphics && templ_in->nr_samples > 1 &&
+   if (dev->g15_graphics && templ_in->nr_samples > 1 && !agx_g15_msaa() &&
        getenv("ASAHI_G15_FAKE_MSAA")) {
       fake_ss = *templ_in;
       fake_ss.nr_samples = fake_ss.nr_storage_samples = 1;
@@ -2192,14 +2192,17 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
       }
    }
    /* Each target takes whole 32-bit words per pixel in the tile buffer, as
-    * agx_batch_init_state lays them out (an unbound slot one word); the
-    * kernel admits up to AGX_G15_MAX_TILE_BYTES. */
+    * agx_batch_init_state lays them out (an unbound slot one word), for
+    * every sample; the kernel admits up to AGX_G15_MAX_TILE_BYTES per pixel
+    * (a 32 KiB tile), so 4x MSAA holds 8 bytes per sample. */
    unsigned tile_bytes = 0;
    for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
       tile_bytes += 4 * agx_apple9_color_words(fb->cbufs[i].texture
                                                   ? fb->cbufs[i].format
                                                   : PIPE_FORMAT_NONE);
    }
+   tile_bytes = ALIGN_POT(tile_bytes, 8) *
+                MAX2(util_framebuffer_get_num_samples(fb), 1);
    if (tile_bytes > AGX_G15_MAX_TILE_BYTES) {
       if (getenv("AGX_G15_TRACE_TARGET"))
          fprintf(stderr, "G15 colour targets refused: %u cbufs, %u tile bytes\n",
@@ -3213,10 +3216,13 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    if (sample_count > 1 && sample_count != 4 && sample_count != 2)
       return false;
 
-   /* The G15 bridge renders single-sample targets only. With the opt-in
-    * ASAHI_G15_FAKE_MSAA, 2x/4x are reported (ANGLE requires 4 samples for
-    * ES 3.0) and such resources are created single-sampled. */
-   if (sample_count > 1 && agx_device(pscreen)->g15_graphics &&
+   /* G15 renders 2x/4x colour targets with ASAHI_G15_MSAA=1 (depth and
+    * stencil single-sampled only, see agx_g15_render_target_supported).
+    * Without it, the opt-in ASAHI_G15_FAKE_MSAA reports 2x/4x (ANGLE
+    * requires 4 samples for ES 3.0) and creates such resources
+    * single-sampled. */
+   bool g15_msaa = agx_device(pscreen)->g15_graphics && agx_g15_msaa();
+   if (sample_count > 1 && agx_device(pscreen)->g15_graphics && !g15_msaa &&
        !getenv("ASAHI_G15_FAKE_MSAA"))
       return false;
 
@@ -3226,7 +3232,7 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    if (MAX2(sample_count, 1) != MAX2(storage_sample_count, 1))
       return false;
 
-   if (sample_count > 1 && agx_device(pscreen)->g15_graphics)
+   if (sample_count > 1 && agx_device(pscreen)->g15_graphics && !g15_msaa)
       sample_count = storage_sample_count = 1;
 
    if (usage & PIPE_BIND_VERTEX_BUFFER) {
