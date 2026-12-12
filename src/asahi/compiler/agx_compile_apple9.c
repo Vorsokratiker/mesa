@@ -6161,6 +6161,8 @@ apple9_io_size(const struct glsl_type *type, bool bindless)
 struct apple9_color_lower {
    const struct agx_apple9_blend *blend;
    nir_def *src1;
+   /* Alpha-to-coverage mask from target 0, applied to every target. */
+   nir_def *a2c_mask;
    unsigned nr_targets;
    bool valid;
 };
@@ -6806,7 +6808,11 @@ apple9_collect_color(nir_shader *nir)
          .write_mask = 1, .src_type = nir_type_float32,
          .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
    }
-   for (int rt = 8; rt >= 0; --rt) {
+   /* The dual-source colour first (target 0 blends with it), then target 0,
+    * whose alpha-to-coverage mask applies to the targets after it. */
+   static const uint8_t order[] = {8, 0, 1, 2, 3, 4, 5, 6, 7};
+   for (unsigned i = 0; i < ARRAY_SIZE(order); ++i) {
+      unsigned rt = order[i];
       if (!color[rt])
          continue;
       b.cursor = nir_after_impl(impl);
@@ -6950,9 +6956,17 @@ apple9_lower_color(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), count), -1);
       nir_demote_samples(b, nir_u2u16(b, nir_inot(b, mask)));
       coverage = nir_iand(b, coverage, mask);
+      lower->a2c_mask = mask;
+   } else if (blend && blend->alpha_to_coverage && lower->a2c_mask) {
+      coverage = nir_iand(b, coverage, lower->a2c_mask);
    }
-   if (blend && blend->alpha_to_one)
+   /* Alpha-to-one sets both sources' alpha to 1, the dual-source one too. */
+   nir_def *src1 = lower->src1;
+   if (blend && blend->alpha_to_one) {
       src_color = nir_vector_insert_imm(b, src_color, nir_imm_float(b, 1), 3);
+      if (src1)
+         src1 = nir_vector_insert_imm(b, src1, nir_imm_float(b, 1), 3);
+   }
    nir_variable *sample_index = NULL;
    nir_def *sample_mask = coverage;
    if (sample_loop) {
@@ -7019,7 +7033,7 @@ apple9_lower_color(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          if (blend->logicop_enable)
             color = nir_color_logicop(b, color, dst, blend->logicop_func, format);
          else if (!integer)
-            color = nir_color_blend(b, color, lower->src1 ? lower->src1 : nir_undef(b, 4, 32),
+            color = nir_color_blend(b, color, src1 ? src1 : nir_undef(b, 4, 32),
                                     dst, &rt, false);
          color = nir_color_mask(b, color, dst, blend->colormask);
       }
@@ -7901,8 +7915,10 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    }
    if (!apple9_compile_dag(nir, out, NULL, &varyings, reason))
       return false;
+   /* Alpha-to-coverage demotes samples in the epilogue: a real discard. */
    out->info.apple9_actual_discard = uses_discard || writes_sample_mask ||
-                                    (blend && blend[0].disabled_samples);
+                                    (blend && (blend[0].disabled_samples ||
+                                               blend[0].alpha_to_coverage));
    return true;
 }
 
