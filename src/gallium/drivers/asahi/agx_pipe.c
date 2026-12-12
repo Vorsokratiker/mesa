@@ -1475,16 +1475,17 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
       bool bg_clear = first && color_buf &&
                       (color_buf == bound || bound == PIPE_CLEAR_COLOR0);
       /* One clear colour for all of them: refuse targets that clamp it
-       * differently (integer next to float formats). */
+       * differently (integer next to float formats). Compared with the
+       * first cleared target, as slot 0 may be unbound. */
       if (bg_clear && color_buf != PIPE_CLEAR_COLOR0) {
-         union pipe_color_union c0 =
-            util_clamp_color(batch->key.cbufs[0].format, color);
+         enum pipe_format f0 = batch->key.cbufs[ffs(color_buf >> 2) - 1].format;
+         union pipe_color_union c0 = util_clamp_color(f0, color);
          u_foreach_bit(rt, color_buf >> 2) {
             union pipe_color_union c =
                util_clamp_color(batch->key.cbufs[rt].format, color);
             bg_clear &= !memcmp(&c, &c0, sizeof(c)) &&
                         util_format_is_pure_integer(batch->key.cbufs[rt].format) ==
-                        util_format_is_pure_integer(batch->key.cbufs[0].format);
+                        util_format_is_pure_integer(f0);
          }
       }
       if (bg_clear)
