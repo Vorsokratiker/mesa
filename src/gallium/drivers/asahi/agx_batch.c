@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "asahi/lib/agx_env.h"
 #include <xf86drm.h>
 #include "util/libsync.h"
 #include "util/os_time.h"
@@ -1040,7 +1041,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    static int g15_timing = -1;
    if (g15_timing < 0)
-      g15_timing = dev->g15_graphics && getenv("ASAHI_G15_TIMING") != NULL;
+      g15_timing = dev->g15_graphics && AGX_ENV("ASAHI_G15_TIMING") != NULL;
    uint64_t t_in = g15_timing ? os_time_get_nano() : 0;
    batch->submit_ns = os_time_get_nano();
    int ret = dev->ops.submit(dev, &submit, &virt);
@@ -1290,7 +1291,7 @@ agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
     * ASAHI_G15_COMPUTE_BARRIER_FLUSH=1 restores the flush. */
    static int g15_keep = -1;
    if (g15_keep < 0) {
-      const char *e = getenv("ASAHI_G15_COMPUTE_BARRIER_FLUSH");
+      const char *e = AGX_ENV("ASAHI_G15_COMPUTE_BARRIER_FLUSH");
       g15_keep = !(e && !strcmp(e, "1"));
    }
    bool g15 = (dev->g15_graphics || dev->g15_compute) && g15_keep;

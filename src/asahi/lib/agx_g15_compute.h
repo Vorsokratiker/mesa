@@ -4,6 +4,7 @@
 #ifndef AGX_G15_COMPUTE_H
 #define AGX_G15_COMPUTE_H
 
+#include "agx_env.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -66,7 +67,7 @@ agx_g15_compute_select(const struct drm_asahi_params_global *params,
 static inline bool
 agx_g15_compute_allowed(const char *feature)
 {
-   const char *env = getenv("ASAHI_G15_COMPUTE_ALLOW");
+   const char *env = AGX_ENV("ASAHI_G15_COMPUTE_ALLOW");
    if (!env || !strcmp(env, "all"))
       return true;
    size_t n = strlen(feature);

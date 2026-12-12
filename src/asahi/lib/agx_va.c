@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "agx_env.h"
 #include <stdlib.h>
 #include <string.h>
 #include "agx_bo.h"
@@ -70,7 +71,7 @@ agx_va_free(struct agx_device *dev, struct agx_va *va, bool unbind)
     * to test whether G15 keeps stale translations after an unbind. */
    static int noreuse = -1;
    if (noreuse < 0) {
-      const char *env = getenv("ASAHI_G15_VA_NOREUSE");
+      const char *env = AGX_ENV("ASAHI_G15_VA_NOREUSE");
       noreuse = env && !strcmp(env, "1");
    }
    if (noreuse && !(va->flags & AGX_VA_FIXED)) {

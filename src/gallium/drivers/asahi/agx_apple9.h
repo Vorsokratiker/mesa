@@ -6,6 +6,7 @@
 #ifndef AGX_APPLE9_H
 #define AGX_APPLE9_H
 
+#include "asahi/lib/agx_env.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -91,7 +92,7 @@ agx_g15_max_cbufs(void)
 {
    static int n = -1;
    if (n < 0) {
-      const char *env = getenv("ASAHI_G15_MRT");
+      const char *env = AGX_ENV("ASAHI_G15_MRT");
       n = env ? atoi(env) : 8;
       n = n < 1 ? 1 : n > 8 ? 8 : n;
    }
@@ -114,7 +115,7 @@ agx_g15_graphics_stage_supported(const struct agx_apple9_render_stage *s,
     * only this gate excluded them. On by default (piglit: no regression,
     * Firefox and Chrome need them); ASAHI_G15_ALLOW_SYSVAL_TABLES=0 turns
     * them off. */
-   const char *sysval_env = getenv("ASAHI_G15_ALLOW_SYSVAL_TABLES");
+   const char *sysval_env = AGX_ENV("ASAHI_G15_ALLOW_SYSVAL_TABLES");
    const bool sysval_tables = !(sysval_env && !strcmp(sysval_env, "0"));
    for (unsigned i = 0; resources && i < s->resource_count; ++i) {
       unsigned b = s->resource_binding[i];
@@ -175,7 +176,7 @@ agx_g15_feature_allowed(const char *allow, const char *feature)
 static inline bool
 agx_g15_extra_rt_format(enum pipe_format format)
 {
-   const char *list = getenv("ASAHI_G15_RT_FORMATS");
+   const char *list = AGX_ENV("ASAHI_G15_RT_FORMATS");
    const char *name = NULL;
    switch (format) {
    case PIPE_FORMAT_R8_UNORM: name = "r8"; break;
@@ -205,7 +206,7 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
    if (!s)
       return false;
 
-   const char *allow = getenv("ASAHI_G15_ALLOW");
+   const char *allow = AGX_ENV("ASAHI_G15_ALLOW");
    struct agx_apple9_render_stage t = *s;
 
    if (t.reads_tile &&
@@ -243,7 +244,7 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
     * outputs to the XFB target buffers. Only that variant may store (piglit:
     * 7 transform-feedback tests fixed, none worse, no GPU fault). On by
     * default; ASAHI_G15_XFB=0 turns it off. */
-   const char *xfb = getenv("ASAHI_G15_XFB");
+   const char *xfb = AGX_ENV("ASAHI_G15_XFB");
    if (!fragment && t.xfb_capture && !(xfb && !strcmp(xfb, "0"))) {
       t.resource_ssbo_mask = 0;
       t.resource_write_mask = 0;
@@ -251,7 +252,7 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
 
    /* G2 diagnostic only: one writable fragment SSBO at API binding zero.
     * Clear only the gate copy; submission retains the real BO write mask. */
-   const char *progress = getenv("ASAHI_G15_FS_PROGRESS");
+   const char *progress = AGX_ENV("ASAHI_G15_FS_PROGRESS");
    unsigned ssbo = t.resource_ssbo_mask;
    bool one_ssbo = ssbo && !(ssbo & (ssbo - 1));
    unsigned slot = one_ssbo ? __builtin_ctz(ssbo) : 32;

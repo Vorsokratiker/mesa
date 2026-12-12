@@ -5,6 +5,7 @@
  * Copyright 2006 VMware, Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "asahi/lib/agx_env.h"
 #include <errno.h>
 #include <dlfcn.h>
 #include <stdio.h>
@@ -565,7 +566,7 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    struct pipe_resource fake_ss;
    const struct pipe_resource *templ = templ_in;
    if (dev->g15_graphics && templ_in->nr_samples > 1 && !agx_g15_msaa() &&
-       getenv("ASAHI_G15_FAKE_MSAA")) {
+       AGX_ENV("ASAHI_G15_FAKE_MSAA")) {
       fake_ss = *templ_in;
       fake_ss.nr_samples = fake_ss.nr_storage_samples = 1;
       templ = &fake_ss;
@@ -629,7 +630,7 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
        templ->nr_samples <= 1 &&
        !(templ->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT |
                         PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_LINEAR)) &&
-       getenv("ASAHI_G15_PROMOTE")) {
+       AGX_ENV("ASAHI_G15_PROMOTE")) {
       enum pipe_format storage = agx_g15_promoted_storage(templ->format);
       if (storage != PIPE_FORMAT_NONE)
          nresource->layout.format = storage;
@@ -1223,7 +1224,7 @@ agx_g15_read_inval(struct agx_bo *bo, unsigned usage)
 {
    static int on = -1;
    if (on < 0) {
-      const char *env = getenv("ASAHI_G15_READ_INVAL");
+      const char *env = AGX_ENV("ASAHI_G15_READ_INVAL");
       on = env && !strcmp(env, "1");
    }
    if (!on || !(usage & PIPE_MAP_READ))
@@ -2085,7 +2086,7 @@ agx_g15_small_zs(void)
 {
    static int v = -1;
    if (v < 0) {
-      const char *env = getenv("ASAHI_G15_SMALL_ZS");
+      const char *env = AGX_ENV("ASAHI_G15_SMALL_ZS");
       v = !(env && !strcmp(env, "0"));
    }
    return v;
@@ -2120,7 +2121,7 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
 {
    if (!fb || fb->nr_cbufs < 1 || fb->nr_cbufs > agx_g15_max_cbufs() ||
        !fb->cbufs[0].texture) {
-      if (fb && getenv("AGX_G15_TRACE_TARGET"))
+      if (fb && AGX_ENV("AGX_G15_TRACE_TARGET"))
          fprintf(stderr, "G15 colour target refused: cbufs %u first %s\n",
                  fb->nr_cbufs,
                  fb->nr_cbufs && fb->cbufs[0].texture ?
@@ -2143,7 +2144,7 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
     * canvas. On by default; ASAHI_G15_STENCIL_ONLY=0 turns it off. */
    static int stencil_only = -1;
    if (stencil_only < 0) {
-      const char *env = getenv("ASAHI_G15_STENCIL_ONLY");
+      const char *env = AGX_ENV("ASAHI_G15_STENCIL_ONLY");
       stencil_only = !(env && !strcmp(env, "0"));
    }
    if (fb->zsbuf.texture &&
@@ -2156,7 +2157,7 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
           fb->zsbuf.level != 0 || fb->zsbuf.first_layer != 0 ||
           fb->zsbuf.last_layer != 0 || s->base.width0 != fb->width ||
           s->base.height0 != fb->height) {
-         if (getenv("AGX_G15_TRACE_TARGET"))
+         if (AGX_ENV("AGX_G15_TRACE_TARGET"))
             fprintf(stderr, "G15 stencil-only target refused: %s layout %s tiling %d "
                     "comp %d levels %u %ux%u fb %ux%u\n",
                     util_format_short_name(fb->zsbuf.format),
@@ -2178,7 +2179,7 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
           fb->zsbuf.last_layer != 0 || z->base.width0 != fb->width ||
           z->base.height0 != fb->height ||
           ((fb->width < 64 || fb->height < 64) && !agx_g15_small_zs())) {
-         if (getenv("AGX_G15_TRACE_TARGET"))
+         if (AGX_ENV("AGX_G15_TRACE_TARGET"))
             fprintf(stderr, "G15 depth target refused: %s/%s layout %s sep %d "
                     "tiling %d comp %d levels %u %ux%u fb %ux%u level %u layers %u-%u\n",
                     util_format_short_name(fb->zsbuf.format),
@@ -2204,7 +2205,7 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
    tile_bytes = ALIGN_POT(tile_bytes, 8) *
                 MAX2(util_framebuffer_get_num_samples(fb), 1);
    if (tile_bytes > AGX_G15_MAX_TILE_BYTES) {
-      if (getenv("AGX_G15_TRACE_TARGET"))
+      if (AGX_ENV("AGX_G15_TRACE_TARGET"))
          fprintf(stderr, "G15 colour targets refused: %u cbufs, %u tile bytes\n",
                  fb->nr_cbufs, tile_bytes);
       return false;
@@ -2252,7 +2253,7 @@ agx_g15_color_target_ok(const struct pipe_framebuffer_state *fb,
                 linear ? ail_get_linear_stride_B(&res->layout, 0) : 0,
                 res->layout.size_B - res->layout.level_offsets_B[0],
                 rgba || bgra || extra, linear);
-   if (!ok && getenv("AGX_G15_TRACE_TARGET"))
+   if (!ok && AGX_ENV("AGX_G15_TRACE_TARGET"))
       fprintf(stderr, "G15 colour target refused: %s/%s tiling %d comp %d "
               "linear %d fb %ux%u layers %u samples %u level %u\n",
               util_format_short_name(surf->format),
@@ -2414,7 +2415,7 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
 
    /* AGX_G15_TRACE_BATCH=1: one line per G15 render, to find which pass of
     * a workload hangs. */
-   if (dev->g15_graphics && getenv("AGX_G15_TRACE_BATCH")) {
+   if (dev->g15_graphics && AGX_ENV("AGX_G15_TRACE_BATCH")) {
       static unsigned seq;
       const struct pipe_surface *cb = &batch->key.cbufs[0];
       const struct agx_resource *cr = cb->texture ? agx_resource(cb->texture) : NULL;
@@ -2781,7 +2782,7 @@ agx_query_memory_info(struct pipe_screen *pscreen,
 static bool
 agx_g15_fs_progress(void)
 {
-   const char *v = getenv("ASAHI_G15_FS_PROGRESS");
+   const char *v = AGX_ENV("ASAHI_G15_FS_PROGRESS");
    return v && !strcmp(v, "1");
 }
 
@@ -3153,7 +3154,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
       /* Opt-in for applications that refuse non-robust contexts (Chrome):
        * advertise robustness without the bounds-checking guarantee. Out of
        * bounds accesses are as undefined as in a non-robust context. */
-      if (getenv("ASAHI_G15_FAKE_ROBUSTNESS")) {
+      if (AGX_ENV("ASAHI_G15_FAKE_ROBUSTNESS")) {
          caps->device_reset_status_query = true;
          caps->robust_buffer_access_behavior = true;
       }
@@ -3223,7 +3224,7 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * single-sampled. */
    bool g15_msaa = agx_device(pscreen)->g15_graphics && agx_g15_msaa();
    if (sample_count > 1 && agx_device(pscreen)->g15_graphics && !g15_msaa &&
-       !getenv("ASAHI_G15_FAKE_MSAA"))
+       !AGX_ENV("ASAHI_G15_FAKE_MSAA"))
       return false;
 
    if (sample_count > 1 && agx_device(pscreen)->debug & AGX_DBG_NOMSAA)
@@ -3599,7 +3600,7 @@ agx_screen_create(int fd, struct renderonly *ro,
          &agx_screen->apple9_graphics_nir_options;
    }
 
-   const char *shim_present = getenv("G16G_RENDER_PRESENT_ON_SWAP");
+   const char *shim_present = AGX_ENV("G16G_RENDER_PRESENT_ON_SWAP");
    if (agx_apple9_direct_render_enabled(&agx_screen->dev) && shim_present &&
        strcmp(shim_present, "1") == 0)
       screen->flush_frontbuffer = agx_m1n1_flush_frontbuffer;

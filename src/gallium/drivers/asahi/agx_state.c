@@ -5,6 +5,7 @@
  * Copyright 2010 Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "asahi/lib/agx_env.h"
 #include "agx_state.h"
 #include "indices/u_primconvert.h"
 #include <errno.h>
@@ -3072,7 +3073,7 @@ retry_apple9_inputs:
           sizeof(link_key.prolog.vs.attribs));
 
    if (agx_apple9_direct_render_enabled(dev) &&
-       getenv("AGX_APPLE9_TRACE_VBO_PROLOG") != NULL) {
+       AGX_ENV("AGX_APPLE9_TRACE_VBO_PROLOG") != NULL) {
       nir_builder diagnostic = nir_builder_init_simple_shader(
          MESA_SHADER_VERTEX, &agx_nir_options, "Apple9 diagnostic VS prolog");
       agx_nir_vs_prolog(&diagnostic, &link_key.prolog.vs);
@@ -3083,7 +3084,7 @@ retry_apple9_inputs:
       /* This mode exists to inspect the generated prolog before it is safe
        * to execute.  Terminate before command emission, never after it.
        */
-      if (getenv("AGX_APPLE9_TRACE_VBO_PROLOG_EXIT") != NULL)
+      if (AGX_ENV("AGX_APPLE9_TRACE_VBO_PROLOG_EXIT") != NULL)
          exit(0);
    }
 
@@ -4398,7 +4399,7 @@ agx_batch_init_state(struct agx_batch *batch)
    /* ASAHI_G15_VDM_BARRIER=0 drops the barrier on G15 (for comparison). */
    static int g15_barrier = -1;
    if (g15_barrier < 0) {
-      const char *env = getenv("ASAHI_G15_VDM_BARRIER");
+      const char *env = AGX_ENV("ASAHI_G15_VDM_BARRIER");
       g15_barrier = !(env && !strcmp(env, "0"));
    }
 
@@ -6521,7 +6522,7 @@ agx_g15_allow(const char *feature)
     * baseline loss (G3: 305/617, 78 more than without them), so they are
     * on by default. ASAHI_G15_ALLOW=none turns them all off; a list enables
     * only the named ones. */
-   const char *env = getenv("ASAHI_G15_ALLOW");
+   const char *env = AGX_ENV("ASAHI_G15_ALLOW");
    if (!env || !strcmp(env, "all"))
       return true;
    if (!strcmp(env, "none"))
@@ -7415,7 +7416,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        * (p1-hotspot x192) sets bit 6; the constant triangle does not. */
       pipeline.pipeline_word = 0x01000000;
       {
-         const char *v40 = getenv("ASAHI_G15_VDM_VARY40");
+         const char *v40 = AGX_ENV("ASAHI_G15_VDM_VARY40");
          if (v40 && ((!strcmp(v40, "1") && pipeline.vertex.varying_components) ||
                      !strcmp(v40, "2")))
             pipeline.pipeline_word |= 0x40;

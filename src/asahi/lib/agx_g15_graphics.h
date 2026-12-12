@@ -4,6 +4,7 @@
 #ifndef AGX_G15_GRAPHICS_H
 #define AGX_G15_GRAPHICS_H
 
+#include "agx_env.h"
 #include <stdlib.h>
 #include "agx_g15_compute.h"
 
@@ -64,7 +65,7 @@ agx_g15_msaa(void)
 {
    static int on = -1;
    if (on < 0) {
-      const char *env = getenv("ASAHI_G15_MSAA");
+      const char *env = AGX_ENV("ASAHI_G15_MSAA");
       on = env && atoi(env) > 0;
    }
    return on;
@@ -82,7 +83,7 @@ agx_g15_graphics_target_supported(unsigned width, unsigned height,
     * (256..16384). The attachment must also fit 256 MiB. */
    static unsigned max_dim;
    if (!max_dim) {
-      const char *env = getenv("ASAHI_G15_MAX_DIM");
+      const char *env = AGX_ENV("ASAHI_G15_MAX_DIM");
       unsigned v = env ? (unsigned)strtoul(env, NULL, 0) : 8192;
       max_dim = v >= AGX_G15_GRAPHICS_MAX_DIM && v <= 16384 ? v
                                                           : AGX_G15_GRAPHICS_MAX_DIM;
@@ -92,7 +93,7 @@ agx_g15_graphics_target_supported(unsigned width, unsigned height,
     * targets below ASAHI_G15_MIN_DIM (e.g. 32) avoids the rejected submit. */
    static int min_dim = -1;
    if (min_dim < 0) {
-      const char *env = getenv("ASAHI_G15_MIN_DIM");
+      const char *env = AGX_ENV("ASAHI_G15_MIN_DIM");
       min_dim = env ? (int)strtoul(env, NULL, 0) : 1;
       if (min_dim < 1)
          min_dim = 1;

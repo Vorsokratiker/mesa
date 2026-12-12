@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "agx_env.h"
 #include "agx_bo.h"
 #include <inttypes.h>
 #include <dlfcn.h>
@@ -421,7 +422,7 @@ agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
       fprintf(stderr, "asahi/g15 bo: va %#" PRIx64 "..%#" PRIx64 " size %#zx flags %#x %s\n",
               (uint64_t)bo->va->addr, (uint64_t)(bo->va->addr + bo->size), (size_t)bo->size,
               (unsigned)flags, label);
-   if (getenv("AGX_BO_TRACE_LABELS"))
+   if (AGX_ENV("AGX_BO_TRACE_LABELS"))
       fprintf(stderr, "AGX_BO_LABEL fd=%d handle=%u flags=%u size=%zu label=%s\n",
               dev->fd, bo->uapi_handle, bo->flags, bo->size, label);
    p_atomic_set(&bo->refcnt, 1);

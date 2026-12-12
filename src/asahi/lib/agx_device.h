@@ -4,6 +4,7 @@
  */
 
 #pragma once
+#include "agx_env.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -362,6 +363,6 @@ agx_g15_runs_compute(const struct agx_device *dev)
       return true;
    if (!dev->g15_graphics)
       return false;
-   const char *e = getenv("ASAHI_G15_GL_COMPUTE");
+   const char *e = AGX_ENV("ASAHI_G15_GL_COMPUTE");
    return !e || strcmp(e, "0");
 }

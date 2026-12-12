@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "asahi/lib/agx_env.h"
 #include "agx_apple9.h"
 #include "asahi/lib/agx_g15_graphics.h"
 #include "asahi/compiler/agx_apple9_ir.h"
@@ -1072,7 +1073,7 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
     * cf0 (direct-bind +0x18 count = 0), wclamp (native W clamp 0x1e3ce508
     * and Cull2 clamp-W bit 5), stencil0 (inactive stencil masks 0). */
    {
-      const char *ab = getenv("ASAHI_G15_PPP_AB");
+      const char *ab = AGX_ENV("ASAHI_G15_PPP_AB");
       if (ab && !strcmp(ab, "cf0"))
          apple9_put_u32(group + 0x18, 0);
       else if (ab && !strcmp(ab, "wclamp")) {
