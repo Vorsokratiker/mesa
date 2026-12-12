@@ -2116,6 +2116,20 @@ agx_g15_stencil_storable(const struct pipe_framebuffer_state *fb)
 static bool agx_g15_color_target_ok(const struct pipe_framebuffer_state *fb,
                                     const struct pipe_surface *surf);
 
+/* Multisampled depth and stencil with ASAHI_G15_MSAA=1, at the colour
+ * targets' sample count. The ZLS control word is the same for 1, 2 and 4
+ * samples natively (run R); the buffer keeps a pixel's samples together, as
+ * ail lays it out, and the kernel bounds it by its sample count. */
+static bool
+agx_g15_zs_samples_ok(const struct pipe_framebuffer_state *fb,
+                      const struct agx_resource *zs)
+{
+   unsigned samples = MAX2(zs->base.nr_samples, 1);
+   return samples == 1 ||
+          ((samples == 2 || samples == 4) && agx_g15_msaa() &&
+           samples == MAX2(util_framebuffer_get_num_samples(fb), 1));
+}
+
 bool
 agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
 {
@@ -2153,7 +2167,7 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
       const struct agx_resource *s = agx_resource(fb->zsbuf.texture);
       if (s->layout.format != PIPE_FORMAT_S8_UINT ||
           s->layout.tiling != AIL_TILING_GPU || s->layout.compressed ||
-          s->layout.levels != 1 || MAX2(s->base.nr_samples, 1) != 1 ||
+          s->layout.levels != 1 || !agx_g15_zs_samples_ok(fb, s) ||
           fb->zsbuf.level != 0 || fb->zsbuf.first_layer != 0 ||
           fb->zsbuf.last_layer != 0 || s->base.width0 != fb->width ||
           s->base.height0 != fb->height) {
@@ -2174,7 +2188,7 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
           (z->layout.format != PIPE_FORMAT_Z32_FLOAT && !z16) ||
           (z16 && fb->width < 128 && !agx_g15_small_zs()) ||
           z->layout.tiling != AIL_TILING_GPU || z->layout.compressed ||
-          z->layout.levels != 1 || MAX2(z->base.nr_samples, 1) != 1 ||
+          z->layout.levels != 1 || !agx_g15_zs_samples_ok(fb, z) ||
           fb->zsbuf.level != 0 || fb->zsbuf.first_layer != 0 ||
           fb->zsbuf.last_layer != 0 || z->base.width0 != fb->width ||
           z->base.height0 != fb->height ||
@@ -3217,8 +3231,8 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    if (sample_count > 1 && sample_count != 4 && sample_count != 2)
       return false;
 
-   /* G15 renders 2x/4x colour targets with ASAHI_G15_MSAA=1 (depth and
-    * stencil single-sampled only, see agx_g15_render_target_supported).
+   /* G15 renders 2x/4x colour, depth and stencil targets with
+    * ASAHI_G15_MSAA=1 (see agx_g15_render_target_supported).
     * Without it, the opt-in ASAHI_G15_FAKE_MSAA reports 2x/4x (ANGLE
     * requires 4 samples for ES 3.0) and creates such resources
     * single-sampled. */
