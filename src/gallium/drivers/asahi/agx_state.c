@@ -1110,14 +1110,16 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
    }
 
    /* G15 (ASAHI_G15_DEPTHONLY=1): a depth-only pass gets a scratch RGBA8
-    * colour target of its size, so it runs on the colour-plus-depth path
-    * the kernel and Mesa's tile programs support. Colour writes land in the
-    * scratch target and are never read. */
+    * colour target of its size and sample count, so it runs on the
+    * colour-plus-depth path the kernel and Mesa's tile programs support.
+    * Colour writes land in the scratch target and are never read. */
    struct pipe_framebuffer_state *fb = &ctx->framebuffer;
    if (agx_device(pctx->screen)->g15_depthonly && fb->nr_cbufs == 0 &&
        fb->zsbuf.texture && fb->width && fb->height) {
       struct pipe_resource *s = ctx->g15_scratch_rt;
-      if (!s || s->width0 != fb->width || s->height0 != fb->height) {
+      unsigned samples = MAX2(fb->zsbuf.texture->nr_samples, 1);
+      if (!s || s->width0 != fb->width || s->height0 != fb->height ||
+          MAX2(s->nr_samples, 1) != samples) {
          pipe_resource_reference(&ctx->g15_scratch_rt, NULL);
          const struct pipe_resource templ = {
             .target = PIPE_TEXTURE_2D,
@@ -1126,6 +1128,8 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
             .height0 = fb->height,
             .depth0 = 1,
             .array_size = 1,
+            .nr_samples = samples > 1 ? samples : 0,
+            .nr_storage_samples = samples > 1 ? samples : 0,
             .bind = PIPE_BIND_RENDER_TARGET,
          };
          ctx->g15_scratch_rt =
