@@ -2212,8 +2212,8 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
    }
    /* Each target takes whole 32-bit words per pixel in the tile buffer, as
     * agx_batch_init_state lays them out (an unbound slot one word), for
-    * every sample; the kernel admits up to AGX_G15_MAX_TILE_BYTES per pixel
-    * (a 32 KiB tile), so 4x MSAA holds 8 bytes per sample. */
+    * every sample; the kernel admits up to 32 KiB per utile
+    * (agx_g15_max_tile_bytes), so 4x MSAA holds 16 bytes per sample. */
    unsigned tile_bytes = 0;
    for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
       tile_bytes += 4 * agx_apple9_color_words(fb->cbufs[i].texture
@@ -2222,7 +2222,8 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
    }
    tile_bytes = ALIGN_POT(tile_bytes, 8) *
                 MAX2(util_framebuffer_get_num_samples(fb), 1);
-   if (tile_bytes > AGX_G15_MAX_TILE_BYTES) {
+   if (tile_bytes >
+       agx_g15_max_tile_bytes(MAX2(util_framebuffer_get_num_samples(fb), 1))) {
       if (AGX_ENV("AGX_G15_TRACE_TARGET"))
          fprintf(stderr, "G15 colour targets refused: %u cbufs, %u tile bytes\n",
                  fb->nr_cbufs, tile_bytes);

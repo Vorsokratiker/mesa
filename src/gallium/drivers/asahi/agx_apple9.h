@@ -84,8 +84,14 @@ struct agx_apple9_render_stage {
  * at n (1 restores single-target rendering). Fragment shaders (the API's and
  * Mesa's tile reload/store programs) may write as many. The tile-buffer size
  * goes to the kernel in sample_size_B (blocks per utile, 3D 0x10051, kernel
- * 0018), which admits at most AGX_G15_MAX_TILE_BYTES per pixel. */
-#define AGX_G15_MAX_TILE_BYTES 32
+ * 0018), which admits at most 32 KiB per utile: 32 bytes per pixel, over
+ * all samples, in the 32x32 utiles of 1x and 2x, and 64 in the 32x16 utiles
+ * of 4x MSAA (kernel 0022; 16 bytes per sample, 4x RGBA32F). */
+static inline unsigned
+agx_g15_max_tile_bytes(unsigned samples)
+{
+   return samples == 4 ? 64 : 32;
+}
 
 static inline unsigned
 agx_g15_max_cbufs(void)
@@ -170,9 +176,9 @@ agx_g15_feature_allowed(const char *allow, const char *feature)
 /* Colour formats beyond RGBA8/BGRA8 on G15 render targets. The tile buffer
  * stores R8/RG8/A8/RGB10A2 as one 32-bit word, as RGBA8 (qualified with
  * render-and-readback tests against llvmpipe and piglit's fbo-*-formats),
- * and RGBA16F as two, sized for the kernel by sample_size_B. On by default;
+ * RGBA16F as two and RGBA32F as four, sized for the kernel by sample_size_B. On by default;
  * ASAHI_G15_RT_FORMATS=none turns them off, a list (r8, rg8, a8, rgb10a2,
- * rgba16f) admits only those. */
+ * rgba16f, rgba32f) admits only those. */
 static inline bool
 agx_g15_extra_rt_format(enum pipe_format format)
 {
@@ -187,6 +193,8 @@ agx_g15_extra_rt_format(enum pipe_format format)
    /* 8 bytes per pixel: GPU-tiled targets only (see agx_pipe.c). */
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R16G16B16X16_FLOAT: name = "rgba16f"; break;
+   /* 16 bytes per pixel, four tile words: GPU-tiled targets only. */
+   case PIPE_FORMAT_R32G32B32A32_FLOAT: name = "rgba32f"; break;
    default: break;
    }
    if (!name)
