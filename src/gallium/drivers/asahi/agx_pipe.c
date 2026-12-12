@@ -1438,9 +1438,16 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
          return;
       unsigned depth_buf = buffers & PIPE_CLEAR_DEPTH;
       unsigned stencil_buf = buffers & PIPE_CLEAR_STENCIL;
-      if ((buffers & ~(PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) ||
-          scissor_state ||
-          ((buffers & PIPE_CLEAR_COLOR0) && !color) ||
+      unsigned bound = 0;
+      for (unsigned rt = 0; rt < batch->key.nr_cbufs; ++rt) {
+         if (batch->key.cbufs[rt].texture)
+            bound |= PIPE_CLEAR_COLOR0 << rt;
+      }
+      buffers &= bound | PIPE_CLEAR_DEPTHSTENCIL;
+      if (!buffers)
+         return;
+      if (scissor_state ||
+          ((buffers & PIPE_CLEAR_COLOR) && !color) ||
           (depth_buf && !batch->key.zsbuf.texture)) {
          fprintf(stderr, "G15 bridge supports full colour and depth clears only\n");
          return;
@@ -1460,8 +1467,28 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
          batch->clear_stencil = stencil;
          buffers &= ~PIPE_CLEAR_STENCIL;
       }
+      /* The tile background either clears every colour target (one clear
+       * program) or reloads them all, so a first clear of only some of
+       * several targets is a blitter draw over the reload. */
+      unsigned color_buf = buffers & PIPE_CLEAR_COLOR;
+      bool bg_clear = first && color_buf &&
+                      (color_buf == bound || bound == PIPE_CLEAR_COLOR0);
+      /* One clear colour for all of them: refuse targets that clamp it
+       * differently (integer next to float formats). */
+      if (bg_clear && color_buf != PIPE_CLEAR_COLOR0) {
+         union pipe_color_union c0 =
+            util_clamp_color(batch->key.cbufs[0].format, color);
+         u_foreach_bit(rt, color_buf >> 2) {
+            union pipe_color_union c =
+               util_clamp_color(batch->key.cbufs[rt].format, color);
+            bg_clear &= !memcmp(&c, &c0, sizeof(c)) &&
+                        util_format_is_pure_integer(batch->key.cbufs[rt].format) ==
+                        util_format_is_pure_integer(batch->key.cbufs[0].format);
+         }
+      }
+      if (bg_clear)
+         batch->clear |= color_buf;
       if (first) {
-         batch->clear |= buffers & PIPE_CLEAR_COLOR0;
          agx_batch_init_state(batch);
          /* Mesa's end-of-tile store is prepared with the batch's first
           * clear or draw, so a clear-only batch has it too. */
@@ -1477,13 +1504,14 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
          return;
       /* R9: the first colour clear of a batch is Mesa's clear program run
        * as the tile background, as on other AGX generations. */
-      if (first && buffers == PIPE_CLEAR_COLOR0 &&
+      if (bg_clear && buffers == color_buf &&
           agx_device(pctx->screen)->g15_mesa_bg) {
          union pipe_color_union c =
             util_clamp_color(batch->key.cbufs[0].format, color);
-         if (agx_apple9_clear_color(batch, &c))
+         if (agx_apple9_clear_color(batch, color_buf, &c))
             return;
          fprintf(stderr, "G15 clear background program unavailable\n");
+         batch->clear &= ~color_buf;
       }
       if (first && buffers == PIPE_CLEAR_COLOR0 &&
           !agx_device(pctx->screen)->g15_mesa_bg) {
@@ -2084,10 +2112,14 @@ agx_g15_stencil_storable(const struct pipe_framebuffer_state *fb)
           ((fb->width >= 128 && fb->height >= 128) || agx_g15_small_zs());
 }
 
+static bool agx_g15_color_target_ok(const struct pipe_framebuffer_state *fb,
+                                    const struct pipe_surface *surf);
+
 bool
 agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
 {
-   if (!fb || fb->nr_cbufs != 1 || !fb->cbufs[0].texture) {
+   if (!fb || fb->nr_cbufs < 1 || fb->nr_cbufs > agx_g15_max_cbufs() ||
+       !fb->cbufs[0].texture) {
       if (fb && getenv("AGX_G15_TRACE_TARGET"))
          fprintf(stderr, "G15 colour target refused: cbufs %u first %s\n",
                  fb->nr_cbufs,
@@ -2159,7 +2191,32 @@ agx_g15_render_target_supported(const struct pipe_framebuffer_state *fb)
          return false;
       }
    }
-   const struct pipe_surface *surf = &fb->cbufs[0];
+   /* Each target takes whole 32-bit words per pixel in the tile buffer, as
+    * agx_batch_init_state lays them out (an unbound slot one word); the
+    * kernel admits up to AGX_G15_MAX_TILE_BYTES. */
+   unsigned tile_bytes = 0;
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      tile_bytes += 4 * agx_apple9_color_words(fb->cbufs[i].texture
+                                                  ? fb->cbufs[i].format
+                                                  : PIPE_FORMAT_NONE);
+   }
+   if (tile_bytes > AGX_G15_MAX_TILE_BYTES) {
+      if (getenv("AGX_G15_TRACE_TARGET"))
+         fprintf(stderr, "G15 colour targets refused: %u cbufs, %u tile bytes\n",
+                 fb->nr_cbufs, tile_bytes);
+      return false;
+   }
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (!fb->cbufs[i].texture || !agx_g15_color_target_ok(fb, &fb->cbufs[i]))
+         return false;
+   }
+   return true;
+}
+
+static bool
+agx_g15_color_target_ok(const struct pipe_framebuffer_state *fb,
+                        const struct pipe_surface *surf)
+{
    const struct agx_resource *res = agx_resource(surf->texture);
    bool formats = agx_device(surf->texture->screen)->g15_formats;
    bool linear = res->modifier == DRM_FORMAT_MOD_LINEAR;
@@ -2215,7 +2272,7 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
 
    if (dev->g15_graphics) {
       if (!agx_g15_render_target_supported(&batch->key) ||
-          (((batch->load & ~batch->clear & PIPE_CLEAR_COLOR0) ||
+          (((batch->load & ~batch->clear & PIPE_CLEAR_COLOR) ||
             dev->g15_mesa_bg) &&
            !batch->apple9_color_reload_launch) ||
           ((dev->g15_mesa_eot || dev->g15_mesa_partial) &&
@@ -2328,11 +2385,11 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
       memset(&cmdbuf->partial_eot, 0, sizeof(cmdbuf->partial_eot));
    }
    if (dev->g15_graphics && dev->g15_mesa_bg &&
-       (batch->clear & PIPE_CLEAR_COLOR0) && batch->apple9_color_clear_launch) {
+       (batch->clear & PIPE_CLEAR_COLOR) && batch->apple9_color_clear_launch) {
       cmdbuf->bg.usc = batch->apple9_color_clear_launch;
       cmdbuf->bg.rsrc_spec = 0;
    } else if (dev->g15_graphics &&
-       ((batch->load & ~batch->clear & PIPE_CLEAR_COLOR0) || dev->g15_mesa_bg)) {
+       ((batch->load & ~batch->clear & PIPE_CLEAR_COLOR) || dev->g15_mesa_bg)) {
       cmdbuf->bg.usc = batch->apple9_color_reload_launch;
       cmdbuf->bg.rsrc_spec = 0;
       agx_batch_add_bo(batch, dev->apple9_entries);

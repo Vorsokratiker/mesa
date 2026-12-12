@@ -6895,7 +6895,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    /* G15 R7: a batch that keeps its target's contents reloads them with
     * Mesa's background program instead of the bundle's clear. */
    if (dev->g15_graphics && !batch->apple9_preparing_tile_helper &&
-       ((batch->load & ~batch->clear & PIPE_CLEAR_COLOR0) || dev->g15_mesa_eot ||
+       ((batch->load & ~batch->clear & PIPE_CLEAR_COLOR) || dev->g15_mesa_eot ||
         dev->g15_mesa_partial || dev->g15_mesa_bg) &&
        (!agx_apple9_reload_color(batch) || !batch->apple9_color_reload_launch ||
         ((dev->g15_mesa_eot || dev->g15_mesa_partial) &&

@@ -1036,7 +1036,7 @@ agx_apple9_reload_color(struct agx_batch *batch)
 }
 
 bool
-agx_apple9_clear_color(struct agx_batch *batch,
+agx_apple9_clear_color(struct agx_batch *batch, unsigned buffers,
                        const union pipe_color_union *color)
 {
    struct agx_context *ctx = batch->ctx;
@@ -1054,7 +1054,7 @@ agx_apple9_clear_color(struct agx_batch *batch,
    batch->apple9_preparing_tile_helper = true;
    util_blitter_clear(ctx->blitter, batch->key.width, batch->key.height,
                       util_framebuffer_get_num_layers(&batch->key),
-                      PIPE_CLEAR_COLOR0, color, 0.0, 0,
+                      buffers & PIPE_CLEAR_COLOR, color, 0.0, 0,
                       batch->tilebuffer_layout.nr_samples > 1);
    batch->apple9_preparing_tile_helper = false;
 

@@ -79,6 +79,25 @@ struct agx_apple9_render_stage {
    uint8_t render_targets;
 };
 
+/* Colour targets per render: up to 8 by default, ASAHI_G15_MRT=n caps it
+ * at n (1 restores single-target rendering). Fragment shaders (the API's and
+ * Mesa's tile reload/store programs) may write as many. The tile-buffer size
+ * goes to the kernel in sample_size_B (blocks per utile, 3D 0x10051, kernel
+ * 0018), which admits at most AGX_G15_MAX_TILE_BYTES per pixel. */
+#define AGX_G15_MAX_TILE_BYTES 32
+
+static inline unsigned
+agx_g15_max_cbufs(void)
+{
+   static int n = -1;
+   if (n < 0) {
+      const char *env = getenv("ASAHI_G15_MRT");
+      n = env ? atoi(env) : 8;
+      n = n < 1 ? 1 : n > 8 ? 8 : n;
+   }
+   return n;
+}
+
 static inline bool
 agx_g15_graphics_stage_supported(const struct agx_apple9_render_stage *s,
                                   bool fragment)
@@ -121,7 +140,9 @@ agx_g15_graphics_stage_supported(const struct agx_apple9_render_stage *s,
           !s->writes_point_size && !s->writes_layer_viewport &&
           !s->reads_point_coord &&
           s->position_components == (fragment ? 0 : 4) &&
-          s->render_targets == (fragment ? 1 : 0);
+          (fragment ? s->render_targets >= 1 &&
+                      s->render_targets <= agx_g15_max_cbufs()
+                    : s->render_targets == 0);
 }
 
 static inline bool
@@ -146,11 +167,11 @@ agx_g15_feature_allowed(const char *allow, const char *feature)
 }
 
 /* Colour formats beyond RGBA8/BGRA8 on G15 render targets. The tile buffer
- * stores each as one 32-bit word, as RGBA8, so the tile geometry and the
- * kernel's built-in profile are unchanged. Qualified with render-and-readback
- * tests against llvmpipe and piglit's fbo-*-formats (RGB10/RGB10_A2 fixed,
- * no format worse). On by default; ASAHI_G15_RT_FORMATS=none turns them off,
- * a list (r8, rg8, a8, rgb10a2) admits only those. */
+ * stores R8/RG8/A8/RGB10A2 as one 32-bit word, as RGBA8 (qualified with
+ * render-and-readback tests against llvmpipe and piglit's fbo-*-formats),
+ * and RGBA16F as two, sized for the kernel by sample_size_B. On by default;
+ * ASAHI_G15_RT_FORMATS=none turns them off, a list (r8, rg8, a8, rgb10a2,
+ * rgba16f) admits only those. */
 static inline bool
 agx_g15_extra_rt_format(enum pipe_format format)
 {
@@ -162,6 +183,9 @@ agx_g15_extra_rt_format(enum pipe_format format)
    case PIPE_FORMAT_A8_UNORM: name = "a8"; break;
    case PIPE_FORMAT_R10G10B10A2_UNORM:
    case PIPE_FORMAT_B10G10R10A2_UNORM: name = "rgb10a2"; break;
+   /* 8 bytes per pixel: GPU-tiled targets only (see agx_pipe.c). */
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16X16_FLOAT: name = "rgba16f"; break;
    default: break;
    }
    if (!name)

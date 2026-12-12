@@ -1336,7 +1336,7 @@ void agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
 
 void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 bool agx_apple9_reload_color(struct agx_batch *batch);
-bool agx_apple9_clear_color(struct agx_batch *batch,
+bool agx_apple9_clear_color(struct agx_batch *batch, unsigned buffers,
                             const union pipe_color_union *color);
 void agx_destroy_color_reload(struct agx_context *ctx);
 

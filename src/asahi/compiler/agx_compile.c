@@ -660,6 +660,13 @@ agx_format_for_pipe(enum pipe_format format)
    CASE(RGB9E5);
 
 #undef CASE
+   /* Apple9 colour lowering accesses multi-word tile formats (RGBA16F,
+    * 32-bit channels) as raw 32-bit words; its native backend emits one tile
+    * access per word, and this backend only supplies metadata for them. */
+   if (format == PIPE_FORMAT_R32G32_UINT ||
+       format == PIPE_FORMAT_R32G32B32_UINT ||
+       format == PIPE_FORMAT_R32G32B32A32_UINT)
+      return AGX_FORMAT_I32;
    UNREACHABLE("Invalid format");
 }
 
