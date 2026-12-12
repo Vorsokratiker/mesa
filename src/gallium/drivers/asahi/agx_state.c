@@ -3240,8 +3240,10 @@ agx_update_fs(struct agx_batch *batch)
                             : 0,
             .alpha_to_coverage = nr_samples > 1 && ctx->rast->base.multisample &&
                                  ctx->blend->key.alpha_to_coverage,
+            /* GL's alpha-to-one leaves integer outputs alone. */
             .alpha_to_one = nr_samples > 1 && ctx->rast->base.multisample &&
-                            ctx->blend->key.alpha_to_one,
+                            ctx->blend->key.alpha_to_one &&
+                            !util_format_is_pure_integer(batch->key.cbufs[rt].format),
             .logicop_enable = ctx->blend->key.logicop_enable,
             .logicop_func = ctx->blend->key.logicop_func,
          };
@@ -6517,7 +6519,7 @@ agx_apple9_upload_compute_textures(struct agx_batch *batch,
 /* ASAHI_G15_ALLOW: comma-separated G15 draw gates to lift, for hardware
  * qualification of features the general Apple9 path implements but G15 has
  * not proven: index, restart, instance, multidraw, prims, scissor, dbias,
- * fill, blend, colormask, stencil, query, logicop, a2c; or "all". blend
+ * fill, blend, colormask, stencil, query, logicop, a2c, a2one; or "all". blend
  * (or all) also admits tile-reading fragment shaders. */
 static bool
 agx_g15_allow(const char *feature)
@@ -6590,7 +6592,7 @@ agx_g15_draw_unsupported(struct agx_context *ctx,
               !agx_g15_allow("fill"));
    G15_REJECT(blend->logicop_enable && !agx_g15_allow("logicop"));
    G15_REJECT(blend->alpha_to_coverage && !agx_g15_allow("a2c"));
-   G15_REJECT(blend->alpha_to_one);
+   G15_REJECT(blend->alpha_to_one && !agx_g15_allow("a2one"));
    G15_REJECT(blend->rt[0].advanced_blend);
    G15_REJECT(blend->rt[0].mode != agx_pack_blend_standard(
       PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
