@@ -877,6 +877,8 @@ struct apple9_dag_lower {
    bool buffer_table;
    unsigned groups_argument;
    unsigned shared_argument;
+   /* Last NIR instruction the DAG emitter started (rejection reports). */
+   nir_instr *last_instr;
    unsigned preamble_base;
    uint32_t texture_mask, sampler_mask, image_mask;
    unsigned load_instruction_count;
@@ -2671,6 +2673,14 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                   if (source == AGX_APPLE9_VREG_INVALID)
                      return source;
                }
+               /* nir_opt_algebraic folds f2i32(f2f32(half)) to f2i32(half);
+                * the float-to-int forms read 32-bit floats, so widen. */
+               if (bits == 16 && (op == nir_op_f2i32 || op == nir_op_f2u32)) {
+                  source = apple9_dag_emit(lower, AGX_APPLE9_VIR_UNPACK_HALF,
+                     AGX_APPLE9_ENC_HALF_TO_FLOAT, &source, 1, 0);
+                  if (source == AGX_APPLE9_VREG_INVALID)
+                     return source;
+               }
                enum agx_apple9_vir_opcode vir_op =
                   (op == nir_op_u2f32 || op == nir_op_u2f16) ? AGX_APPLE9_VIR_U2F32
                   : (op == nir_op_i2f32 || op == nir_op_i2f16) ? AGX_APPLE9_VIR_I2F32
@@ -3106,6 +3116,11 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
             *reason = instr->type == nir_instr_type_tex
                          ? "Apple9 texture operation is unsupported"
                          : "Apple9 buffer compiler encountered unsupported NIR";
+            if (getenv("ASAHI_G15_REJECT_DEBUG")) {
+               fprintf(stderr, "Apple9 unsupported: ");
+               nir_print_instr(instr, stderr);
+               fprintf(stderr, "\n");
+            }
             return false;
          }
          if (instr->type != nir_instr_type_intrinsic)
@@ -3711,6 +3726,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
    lower->active_emitted_load_count = 0;
 
    nir_foreach_instr(instr, block) {
+      lower->last_instr = instr;
       if (instr->type == nir_instr_type_phi) {
          nir_phi_instr *phi = nir_instr_as_phi(instr);
          for (unsigned c = 0; c < phi->def.num_components; ++c) {
@@ -4544,6 +4560,49 @@ apple9_lower_half_conversion(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+/* OpenCL: conversions to 8/16-bit integers and 16-bit packing have no
+ * Apple9 form here. Convert at 32 bits, then narrow with the integer
+ * truncations the backend selects. */
+static bool
+apple9_lower_narrow_int(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   b->cursor = nir_before_instr(&alu->instr);
+   unsigned bits = alu->def.bit_size;
+   switch (alu->op) {
+   case nir_op_f2i8: case nir_op_f2i16: {
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      if (x->bit_size != 32)
+         x = nir_f2f32(b, x);
+      nir_def_replace(&alu->def, nir_i2iN(b, nir_f2i32(b, x), bits));
+      return true;
+   }
+   case nir_op_f2u8: case nir_op_f2u16: {
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      if (x->bit_size != 32)
+         x = nir_f2f32(b, x);
+      nir_def_replace(&alu->def, nir_u2uN(b, nir_f2u32(b, x), bits));
+      return true;
+   }
+   case nir_op_pack_64_4x16: {
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *lo = nir_ior(b, nir_u2u32(b, nir_channel(b, x, 0)),
+                            nir_ishl_imm(b, nir_u2u32(b, nir_channel(b, x, 1)), 16));
+      nir_def *hi = nir_ior(b, nir_u2u32(b, nir_channel(b, x, 2)),
+                            nir_ishl_imm(b, nir_u2u32(b, nir_channel(b, x, 3)), 16));
+      nir_def_replace(&alu->def, nir_pack_64_2x32_split(b, lo, hi));
+      return true;
+   }
+   case nir_op_pack_32_2x16_split: {
+      nir_def *lo = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0));
+      nir_def *hi = nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 1));
+      nir_def_replace(&alu->def, nir_ior(b, lo, nir_ishl_imm(b, hi, 16)));
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
 static void
 apple9_legalize_buffer_accesses(nir_shader *nir)
 {
@@ -4587,7 +4646,9 @@ apple9_legalize_buffer_accesses(nir_shader *nir)
    nir_lower_64bit_phis(nir);
    nir_lower_alu(nir);
    nir_lower_pack(nir);
+   nir_shader_alu_pass(nir, apple9_lower_narrow_int, nir_metadata_control_flow, NULL);
    nir_opt_algebraic(nir);
+   nir_shader_alu_pass(nir, apple9_lower_narrow_int, nir_metadata_control_flow, NULL);
    nir_shader_alu_pass(nir, apple9_lower_memory_pack, nir_metadata_control_flow, NULL);
 
    /* Undefined lanes can remain in vectors with partial output write masks.
@@ -4665,6 +4726,7 @@ apple9_prepare_dag(nir_shader *nir)
     * every shader, not only shaders which happened to contain division.
     * Re-legalize scalar packing/extraction introduced by those rules. */
    nir_opt_algebraic_late(nir);
+   nir_shader_alu_pass(nir, apple9_lower_narrow_int, nir_metadata_control_flow, NULL);
    nir_shader_alu_pass(nir, apple9_lower_memory_pack,
                       nir_metadata_control_flow, NULL);
    do {
@@ -4698,6 +4760,13 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    struct util_dynarray stores = UTIL_DYNARRAY_INIT;
    struct util_dynarray atomics = UTIL_DYNARRAY_INIT;
    struct apple9_buffer_map resource_map = *resources;
+   if (nir_shader_alu_pass(nir, apple9_lower_narrow_int,
+                           nir_metadata_control_flow, NULL)) {
+      nir_opt_constant_folding(nir);
+      nir_opt_dce(nir);
+   }
+   if (getenv("ASAHI_G15_PRINT_NIR"))
+      nir_print_shader(nir, stderr);
 
    if (!apple9_find_buffer_dag(nir, &resource_map, &loads, &stores, &atomics,
                                reason)) {
@@ -4933,6 +5002,11 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       *reason = lower.reason != NULL
                    ? lower.reason
                    : "could not emit Apple9 structured control flow";
+      if (lower.last_instr && getenv("ASAHI_G15_REJECT_DEBUG")) {
+         fprintf(stderr, "Apple9 rejected at: ");
+         nir_print_instr(lower.last_instr, stderr);
+         fprintf(stderr, "\n");
+      }
       goto fail;
    }
 
