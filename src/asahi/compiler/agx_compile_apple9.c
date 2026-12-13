@@ -205,6 +205,12 @@ apple9_memory_format(nir_intrinsic_op op, uint8_t bytes, uint8_t bit_size,
       return (nir_mem_access_size_align){.num_components = 1, .bit_size = 32,
          .align = 4, .shift = nir_mem_access_shift_method_scalar};
    unsigned alignment = nir_combined_align(align_mul, align_offset);
+   const bool shared = op == nir_intrinsic_load_shared ||
+                       op == nir_intrinsic_store_shared;
+   /* Shared memory has 1-, 2- and 4-word accesses, no 3. */
+   if (bit_size == 32 && alignment >= 4 && bytes >= 12 && shared && bytes < 16)
+      return (nir_mem_access_size_align){.num_components = 2, .bit_size = 32,
+                                         .align = 4};
    if (bit_size == 32 && alignment >= 4 && bytes >= 12)
       return (nir_mem_access_size_align){.num_components = MIN2(bytes / 4, 4),
                                          .bit_size = 32, .align = 4};
@@ -3803,6 +3809,32 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             lower->program.private_size = lower->nir->scratch_size;
             continue;
          }
+         if (intr->intrinsic == nir_intrinsic_store_shared &&
+             intr->src[0].ssa->bit_size < 32 && intr->num_components == 1 &&
+             lower->shared_argument != UINT_MAX &&
+             nir_intrinsic_align_mul(intr) >= 4 &&
+             nir_intrinsic_base(intr) < 32768) {
+            /* Narrow shared store (after apple9_split_narrow_shared_store):
+             * word index register, constant byte offset in the store. */
+            const unsigned bits = intr->src[0].ssa->bit_size;
+            uint32_t address = apple9_lower_dag_scalar(lower,
+               nir_get_scalar(intr->src[1].ssa, 0));
+            address = apple9_dag_shift_imm(lower, nir_op_ushr, address, 2);
+            uint32_t sources[] = {
+               apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[0].ssa, 0)),
+               address,
+            };
+            if (address == AGX_APPLE9_VREG_INVALID ||
+                !agx_apple9_vir_emit_side_effect(&lower->program,
+                   AGX_APPLE9_VIR_SHARED_STORE, AGX_APPLE9_ENC_SHARED_STORE,
+                   sources, 2, lower->argument_base + lower->shared_argument))
+               return false;
+            struct agx_apple9_vir_instr *st =
+               lower->program.instructions[lower->program.instruction_count - 1];
+            st->memory_bits = bits;
+            st->memory_offset = nir_intrinsic_base(intr); /* bytes */
+            continue;
+         }
          if (intr->intrinsic == nir_intrinsic_store_shared) {
             if (intr->src[0].ssa->bit_size != 32 ||
                 nir_intrinsic_align_mul(intr) < 4 ||
@@ -4607,6 +4639,47 @@ apple9_lower_half_conversion(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+/* Narrow (8/16-bit) shared stores: the hardware takes a word index and a
+ * constant byte-in-word offset (bits 75-76 of the store; probe on G15).
+ * Branch on the dynamic low address bits so each store has a constant
+ * byte offset in its base. */
+static bool
+apple9_split_narrow_shared_store(nir_builder *b, nir_intrinsic_instr *intr,
+                                 void *data)
+{
+   if (intr->intrinsic == nir_intrinsic_load_shared &&
+       intr->def.bit_size < 32 && intr->num_components == 1) {
+      /* Narrow loads: the containing word, shifted down. */
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *addr = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
+      nir_def *word = nir_load_shared(b, 1, 32, nir_iand_imm(b, addr, ~3u),
+                                      .align_mul = 4);
+      nir_def *shift = nir_ishl_imm(b, nir_iand_imm(b, addr, 3), 3);
+      nir_def_replace(&intr->def,
+                      nir_u2uN(b, nir_ushr(b, word, shift), intr->def.bit_size));
+      return true;
+   }
+   if (intr->intrinsic != nir_intrinsic_store_shared ||
+       intr->src[0].ssa->bit_size >= 32 || intr->num_components != 1 ||
+       nir_intrinsic_align_mul(intr) >= 4)
+      return false;
+   const unsigned bits = intr->src[0].ssa->bit_size;
+   const unsigned step = bits / 8;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value = intr->src[0].ssa;
+   nir_def *addr = nir_iadd_imm(b, intr->src[1].ssa, nir_intrinsic_base(intr));
+   nir_def *word = nir_iand_imm(b, addr, ~3u);
+   nir_def *sel = nir_iand_imm(b, addr, 3);
+   for (unsigned off = 0; off < 4; off += step) {
+      nir_push_if(b, nir_ieq_imm(b, sel, off));
+      nir_store_shared(b, value, word, .base = off, .align_mul = 4,
+                       .align_offset = off, .write_mask = 1);
+      nir_pop_if(b, NULL);
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 /* read_first_invocation has no Apple9 form: read the lowest active lane
  * (ballot of true, then its first set bit). */
 static bool
@@ -4948,6 +5021,14 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    struct util_dynarray stores = UTIL_DYNARRAY_INIT;
    struct util_dynarray atomics = UTIL_DYNARRAY_INIT;
    struct apple9_buffer_map resource_map = *resources;
+   const char *nss = getenv("ASAHI_G15_NARROW_SSTORE");
+   if ((!nss || strcmp(nss, "0")) &&
+       nir_shader_intrinsics_pass(nir, apple9_split_narrow_shared_store,
+                                  nir_metadata_none, NULL)) {
+      nir_opt_dce(nir);
+      nir_index_ssa_defs(nir_shader_get_entrypoint(nir));
+      nir_index_blocks(nir_shader_get_entrypoint(nir));
+   }
    bool first_lowered = nir_shader_intrinsics_pass(nir,
       apple9_lower_first_invocation, nir_metadata_control_flow, NULL);
    /* nir_opt_algebraic folds ilt(i2i32(x), 0) back to a narrow compare;

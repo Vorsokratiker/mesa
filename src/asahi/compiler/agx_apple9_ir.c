@@ -6147,7 +6147,9 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           (load && (instruction->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
                     instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)) ||
           instruction->memory_offset < 0 ||
-          instruction->memory_offset > 8191)
+          instruction->memory_offset >
+             (!load && (instruction->memory_bits == 8 ||
+                        instruction->memory_bits == 16) ? 32767 : 8191))
          return false;
       const unsigned stored = load ? 0 : MAX2(instruction->memory_components, 1);
       unsigned data = phys[load ? instruction->dest : instruction->src[0]];
@@ -6178,7 +6180,13 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          load ? 0xc0 : 0x30,
          load ? 0x08 : 0x02, 0};
       packed_init(packed, bytes, sizeof(bytes));
-      if (instruction->memory_offset) {
+      const bool narrow_store = !load && (instruction->memory_bits == 8 ||
+                                          instruction->memory_bits == 16);
+      if (instruction->memory_offset && narrow_store) {
+         /* Narrow stores: the offset field counts bytes from bit 75 (bits
+          * 75-76 pick the byte in the word; probe on G15). */
+         set_bits(packed->bytes, 75, 15, instruction->memory_offset);
+      } else if (instruction->memory_offset) {
          /* Constant word offset, first measured in macOS binaries (loads at
           * +1, +5, +64 and +700 words: bit 0 in byte 9 bit 7, bits 1-8 in
           * byte 10, bit 9 in byte 11 bit 0). It adds to the index in words. */
@@ -6194,6 +6202,11 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
              * bits (0-8191 words, all of 32 KiB; measured to 7936). */
             set_bits(packed->bytes, 77, 13, off);
          }
+      }
+      if (narrow_store) {
+         /* The device-store narrow formats (16: 0x01, 8: 0x21) shifted by
+          * two like the other fields (probe on G15). */
+         packed->bytes[8] = instruction->memory_bits == 16 ? 0x04 : 0x84;
       }
       if (!load && stored > 1) {
          /* The loads' width field (MPS stores vec4 with byte 8 0x5c). */
