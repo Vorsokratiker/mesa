@@ -1901,8 +1901,19 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
       struct agx_compiled_shader *compiled = CALLOC_STRUCT(agx_compiled_shader);
       const char *reason = NULL;
 
-      if (!agx_compile_apple9_tiny(
-             early, &compiled->b, &compiled->apple9_compute_profile, &reason)) {
+      bool compiled_ok = agx_compile_apple9_tiny(
+         early, &compiled->b, &compiled->apple9_compute_profile, &reason);
+      if (!compiled_ok && reason &&
+          strstr(reason, "requires at least one SSBO store")) {
+         /* Nothing it computes is visible; dispatches are no-ops. */
+         ralloc_free(early);
+         compiled->apple9_noop = true;
+         compiled->apple9_tiny = true;
+         compiled->stage = MESA_SHADER_COMPUTE;
+         compiled->so = so;
+         return compiled;
+      }
+      if (!compiled_ok) {
          fprintf(stderr,
                  "Apple9 compute shader is outside the bounded NIR "
                  "compiler: %s\n",
@@ -2715,8 +2726,14 @@ agx_get_compute_state_info(struct pipe_context *pctx, void *cso,
                            struct pipe_compute_state_object_info *info)
 {
    union asahi_shader_key key = {0};
-   struct agx_compiled_shader *so =
-      agx_get_shader_variant(agx_screen(pctx->screen), pctx, cso, &key);
+   /* A rejected compute shader has no CSO (rusticl asks anyway). */
+   struct agx_compiled_shader *so = cso ?
+      agx_get_shader_variant(agx_screen(pctx->screen), pctx, cso, &key) : NULL;
+   if (!so) {
+      memset(info, 0, sizeof(*info));
+      info->preferred_simd_size = info->simd_sizes = 32;
+      return;
+   }
 
    info->max_threads =
       agx_occupancy_for_register_count(so->b.info.nr_gprs).max_threads;
@@ -7765,6 +7782,8 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       return;
    }
    struct agx_compiled_shader *cs = variant->data;
+   if (cs->apple9_noop)
+      return;
 
    /* A shader the compiler or the G15 gate refused leaves a NULL variant;
     * skip the dispatch instead of dereferencing it. */

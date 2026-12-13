@@ -231,6 +231,8 @@ struct agx_compiled_shader {
     * allocation.  Apple9 package validation still constrains the resulting
     * static-plus-dynamic total to the exact capture-backed ABI size. */
    bool apple9_has_variable_shared_mem;
+   /* Compute shader without visible effects (no stores): launches do nothing. */
+   bool apple9_noop;
    struct agx_apple9_compute_profile apple9_compute_profile;
    struct agx_apple9_texture_mapping apple9_compute_textures;
 

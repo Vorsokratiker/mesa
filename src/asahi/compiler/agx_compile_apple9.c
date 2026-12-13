@@ -4583,6 +4583,26 @@ apple9_lower_narrow_int(nir_builder *b, nir_alu_instr *alu, void *data)
       nir_def_replace(&alu->def, nir_u2uN(b, nir_f2u32(b, x), bits));
       return true;
    }
+   case nir_op_b2i8:
+   case nir_op_b2i16: {
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def_replace(&alu->def, nir_bcsel(b, x, nir_imm_intN_t(b, 1, bits),
+                                           nir_imm_intN_t(b, 0, bits)));
+      return true;
+   }
+   case nir_op_b2f16: {
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def_replace(&alu->def, nir_bcsel(b, x, nir_imm_float16(b, 1.0),
+                                           nir_imm_float16(b, 0.0)));
+      return true;
+   }
+   case nir_op_fcanonicalize: {
+      /* A multiply by one quiets signalling NaNs and applies the
+       * denormal mode, which is what canonicalization asks for. */
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def_replace(&alu->def, nir_fmul(b, x, nir_imm_floatN_t(b, 1.0, x->bit_size)));
+      return true;
+   }
    case nir_op_pack_64_4x16: {
       nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
       nir_def *lo = nir_ior(b, nir_u2u32(b, nir_channel(b, x, 0)),
