@@ -4728,10 +4728,10 @@ apple9_lower_first_invocation(nir_builder *b, nir_intrinsic_instr *intr,
       if (op == nir_op_iadd && x->bit_size == 32 &&
           intr->intrinsic != nir_intrinsic_reduce)
          return false;
-      if (intr->intrinsic == nir_intrinsic_reduce &&
-          nir_intrinsic_cluster_size(intr) != 0 &&
-          nir_intrinsic_cluster_size(intr) != 32)
-         return false;
+      unsigned cluster = intr->intrinsic == nir_intrinsic_reduce ?
+         nir_intrinsic_cluster_size(intr) : 0;
+      if (!cluster || cluster > 32)
+         cluster = 32;
       if (x->num_components != 1)
          return false;
       /* Unrolled over the 32 lanes: broadcast lane l, keep it if l is
@@ -4744,6 +4744,9 @@ apple9_lower_first_invocation(nir_builder *b, nir_intrinsic_instr *intr,
       for (unsigned l = 0; l < 32; ++l) {
          nir_def *lane = nir_imm_int(b, l);
          nir_def *keep = nir_ine_imm(b, nir_iand_imm(b, active, 1u << l), 0);
+         if (cluster < 32)
+            keep = nir_iand(b, keep, nir_ieq_imm(b, nir_iand_imm(b, id, ~(cluster - 1)),
+                                                 l & ~(cluster - 1)));
          if (intr->intrinsic == nir_intrinsic_inclusive_scan)
             keep = nir_iand(b, keep, nir_uge(b, id, lane));
          else if (intr->intrinsic == nir_intrinsic_exclusive_scan)
@@ -4752,6 +4755,59 @@ apple9_lower_first_invocation(nir_builder *b, nir_intrinsic_instr *intr,
          acc = nir_bcsel(b, keep, nir_build_alu2(b, op, acc, v), acc);
       }
       nir_def_replace(&intr->def, acc);
+      return true;
+   }
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_rotate: {
+      /* The broadcast reads one lane for the whole subgroup (the CTS
+       * shuffle tests fail with a per-lane index), so broadcast each lane
+       * and keep the requested one. Correct but slow. */
+      nir_def *x = intr->src[0].ssa, *d = intr->src[1].ssa;
+      nir_def *id = nir_load_subgroup_invocation(b);
+      nir_def *lane;
+      switch (intr->intrinsic) {
+      case nir_intrinsic_shuffle: lane = d; break;
+      case nir_intrinsic_shuffle_xor: lane = nir_ixor(b, id, d); break;
+      case nir_intrinsic_shuffle_up: lane = nir_isub(b, id, d); break;
+      case nir_intrinsic_shuffle_down: lane = nir_iadd(b, id, d); break;
+      default: {
+         unsigned cs = nir_intrinsic_cluster_size(intr);
+         if (!cs)
+            cs = 32;
+         nir_def *base = nir_iand_imm(b, id, ~(cs - 1));
+         lane = nir_iadd(b, base, nir_iand_imm(b, nir_iadd(b, id, d), cs - 1));
+         break;
+      }
+      }
+      lane = nir_iand_imm(b, lane, 31);
+      nir_def *acc = nir_undef(b, x->num_components, x->bit_size);
+      for (unsigned l = 0; l < 32; ++l)
+         acc = nir_bcsel(b, nir_ieq_imm(b, lane, l),
+                         nir_read_invocation(b, x, nir_imm_int(b, l)), acc);
+      nir_def_replace(&intr->def, acc);
+      return true;
+   }
+   case nir_intrinsic_elect: {
+      nir_def *m = nir_ballot(b, 1, 32, nir_imm_true(b));
+      nir_def *first = nir_ufind_msb(b, nir_iand(b, m, nir_ineg(b, m)));
+      nir_def_replace(&intr->def, nir_ieq(b, nir_load_subgroup_invocation(b), first));
+      return true;
+   }
+   case nir_intrinsic_vote_ieq:
+   case nir_intrinsic_vote_feq: {
+      nir_def *x = intr->src[0].ssa;
+      nir_def *f = nir_read_invocation(b, x,
+         nir_ufind_msb(b, nir_iand(b, nir_ballot(b, 1, 32, nir_imm_true(b)),
+                                   nir_ineg(b, nir_ballot(b, 1, 32, nir_imm_true(b))))));
+      nir_def *eq = intr->intrinsic == nir_intrinsic_vote_ieq ? nir_ieq(b, x, f)
+                                                              : nir_feq(b, x, f);
+      if (eq->num_components > 1)
+         eq = nir_ball(b, eq);
+      nir_def_replace(&intr->def,
+         nir_ieq_imm(b, nir_ballot(b, 1, 32, nir_inot(b, eq)), 0));
       return true;
    }
    case nir_intrinsic_vote_any:
