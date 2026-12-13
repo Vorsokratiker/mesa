@@ -4910,6 +4910,52 @@ apple9_lower_narrow_int(nir_builder *b, nir_alu_instr *alu, void *data)
       nir_def_replace(&alu->def, nir_bcsel(b, away, down, h));
       return true;
    }
+   case nir_op_iadd_sat:
+   case nir_op_isub_sat:
+   case nir_op_uadd_sat:
+   case nir_op_usub_sat: {
+      /* No saturating integer forms: test overflow by hand. */
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *y = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *r;
+      if (bits < 32) {
+         /* Narrow: exact in 32 bits from extended operands, then clamp. */
+         const bool sgn = alu->op == nir_op_iadd_sat || alu->op == nir_op_isub_sat;
+         nir_def *X = sgn ? nir_i2i32(b, x) : nir_u2u32(b, x);
+         nir_def *Y = sgn ? nir_i2i32(b, y) : nir_u2u32(b, y);
+         const bool add = alu->op == nir_op_iadd_sat || alu->op == nir_op_uadd_sat;
+         nir_def *v = add ? nir_iadd(b, X, Y) : nir_isub(b, X, Y);
+         if (sgn) {
+            v = nir_imax(b, nir_imin(b, v, nir_imm_int(b, u_intN_max(bits))),
+                         nir_imm_int(b, u_intN_min(bits)));
+         } else {
+            v = nir_imax(b, nir_imin(b, v, nir_imm_int(b, u_uintN_max(bits))),
+                         nir_imm_int(b, 0));
+         }
+         nir_def_replace(&alu->def, nir_u2uN(b, v, bits));
+         return true;
+      }
+      if (alu->op == nir_op_uadd_sat) {
+         nir_def *sum = nir_iadd(b, x, y);
+         r = nir_bcsel(b, nir_ult(b, sum, x), nir_imm_intN_t(b, -1, bits), sum);
+      } else if (alu->op == nir_op_usub_sat) {
+         r = nir_bcsel(b, nir_ult(b, x, y), nir_imm_intN_t(b, 0, bits),
+                       nir_isub(b, x, y));
+      } else {
+         const bool add = alu->op == nir_op_iadd_sat;
+         nir_def *v = add ? nir_iadd(b, x, y) : nir_isub(b, x, y);
+         /* Overflow: (x ^ v) & (add ? (y ^ v) : (x ^ y)) has the sign set. */
+         nir_def *ovf = nir_ilt_imm(b,
+            nir_iand(b, nir_ixor(b, x, v),
+                     add ? nir_ixor(b, y, v) : nir_ixor(b, x, y)), 0);
+         nir_def *lim = nir_bcsel(b, nir_ilt_imm(b, x, 0),
+            nir_imm_intN_t(b, u_intN_min(bits), bits),
+            nir_imm_intN_t(b, u_intN_max(bits), bits));
+         r = nir_bcsel(b, ovf, lim, v);
+      }
+      nir_def_replace(&alu->def, r);
+      return true;
+   }
    case nir_op_flrp: {
       /* OpenCL mix(): a + t * (b - a) is the specified form. */
       nir_def *a = nir_ssa_for_alu_src(b, alu, 0);

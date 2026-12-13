@@ -3468,6 +3468,9 @@ static void
 agx_delete_uncompiled_shader(struct agx_device *dev,
                              struct agx_uncompiled_shader *so)
 {
+   /* rusticl deletes the CSO of a kernel whose creation failed. */
+   if (!so)
+      return;
    hash_table_foreach(so->variants, ent) {
       agx_delete_compiled_shader(dev, ent->data);
    }
