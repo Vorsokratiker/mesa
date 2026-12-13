@@ -4553,6 +4553,20 @@ apple9_float_alu_width(const nir_instr *instr, void *data)
    if (instr->type != nir_instr_type_alu)
       return 0;
    const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   /* Narrow integers keep arbitrary upper register bits; operations that
+    * read the sign or the high bits run at 32 bits after an explicit
+    * extension (OpenCL char/short any/all/select, CTS relationals). */
+   switch (alu->op) {
+   case nir_op_ilt: case nir_op_ige: case nir_op_ult: case nir_op_uge:
+   case nir_op_ieq: case nir_op_ine:
+   case nir_op_imin: case nir_op_imax: case nir_op_umin: case nir_op_umax:
+   case nir_op_ishr: case nir_op_ushr:
+   case nir_op_idiv: case nir_op_udiv: case nir_op_irem: case nir_op_imod:
+   case nir_op_umod:
+      return alu->src[0].src.ssa->bit_size < 32 ? 32 : 0;
+   default:
+      break;
+   }
    switch (alu->op) {
    case nir_op_fadd:
    case nir_op_fsub:
@@ -4936,6 +4950,9 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    struct apple9_buffer_map resource_map = *resources;
    bool first_lowered = nir_shader_intrinsics_pass(nir,
       apple9_lower_first_invocation, nir_metadata_control_flow, NULL);
+   /* nir_opt_algebraic folds ilt(i2i32(x), 0) back to a narrow compare;
+    * widen again where no algebraic pass follows. */
+   first_lowered |= nir_lower_bit_size(nir, apple9_float_alu_width, NULL);
    if (nir_shader_alu_pass(nir, apple9_lower_narrow_int,
                            nir_metadata_control_flow, NULL) || first_lowered) {
       nir_opt_constant_folding(nir);
