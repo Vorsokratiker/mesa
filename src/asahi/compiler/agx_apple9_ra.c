@@ -46,6 +46,17 @@ enum apple9_schedule_resource {
    APPLE9_SCHED_ALL = BITFIELD_MASK(5),
 };
 
+static bool
+apple9_matrix_sched_free(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("ASAHI_G15_MATRIX_SCHED");
+      on = !e || strcmp(e, "0");
+   }
+   return on;
+}
+
 static void
 apple9_schedule_resources(const agx_instr *I, uint32_t *reads, uint32_t *writes)
 {
@@ -68,6 +79,12 @@ apple9_schedule_resources(const agx_instr *I, uint32_t *reads, uint32_t *writes)
    }
    const struct agx_apple9_vir_instr *ins = I->apple9;
    if (agx_apple9_instr_is_pure_alu(ins))
+      return;
+   /* The matrix multiply-add reads and writes only registers (lanes trade
+    * operands inside the simdgroup, no memory or state). As a full fence it
+    * pinned every device load right before its use and exposed the latency.
+    * ASAHI_G15_MATRIX_SCHED=0 keeps the fence. */
+   if (ins->op == AGX_APPLE9_VIR_MATRIX_FMA && apple9_matrix_sched_free())
       return;
    if (ins->publication_handoff ||
        ins->encoding == AGX_APPLE9_ENC_FLOAT2_EXPORT ||
