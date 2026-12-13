@@ -4823,6 +4823,29 @@ apple9_lower_narrow_int(nir_builder *b, nir_alu_instr *alu, void *data)
       nir_def_replace(&alu->def, nir_u2uN(b, nir_f2u32(b, x), bits));
       return true;
    }
+   case nir_op_f2f16_rtne:
+      nir_def_replace(&alu->def, nir_f2f16(b, nir_ssa_for_alu_src(b, alu, 0)));
+      return true;
+   case nir_op_f2f16_rtz: {
+      /* Round to nearest even, then one step toward zero where that
+       * rounded away from zero (overflow to inf becomes the largest
+       * finite half). */
+      nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+      if (x->bit_size != 32)
+         x = nir_f2f32(b, x);
+      /* Exact, so nir_opt_algebraic keeps the round trip. */
+      uint32_t was_ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl |= nir_fp_exact | nir_fp_preserve_sz_inf_nan;
+      nir_def *h = nir_f2f16(b, x);
+      nir_def *r = nir_f2f32(b, h);
+      nir_def *away = nir_iand(b, nir_flt(b, nir_fabs(b, x), nir_fabs(b, r)),
+                               nir_feq(b, x, x));
+      nir_def *bits = nir_u2u32(b, h);
+      nir_def *down = nir_u2u16(b, nir_iadd_imm(b, bits, -1));
+      b->fp_math_ctrl = was_ctrl;
+      nir_def_replace(&alu->def, nir_bcsel(b, away, down, h));
+      return true;
+   }
    case nir_op_flrp: {
       /* OpenCL mix(): a + t * (b - a) is the specified form. */
       nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
