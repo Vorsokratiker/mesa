@@ -3754,9 +3754,17 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
          if (intr->intrinsic == nir_intrinsic_barrier) {
             unsigned scope = nir_intrinsic_execution_scope(intr);
             unsigned modes = nir_intrinsic_memory_modes(intr);
+            /* A subgroup's lanes run in lockstep: its execution barrier
+             * needs no instruction, only the memory part below. */
+            /* Shared memory is one in-order store per workgroup, so a
+             * subgroup barrier's shared fence also needs nothing. */
+            const bool subgroup_exec = scope == SCOPE_SUBGROUP;
+            if (subgroup_exec)
+               scope = SCOPE_NONE;
             if ((scope != SCOPE_NONE && scope != SCOPE_WORKGROUP) ||
                 (modes & ~(nir_var_mem_shared | nir_var_mem_global | nir_var_mem_ssbo)) ||
-                (scope == SCOPE_NONE && (modes & nir_var_mem_shared))) {
+                (scope == SCOPE_NONE && (modes & nir_var_mem_shared) &&
+                 !subgroup_exec)) {
                lower->reason = "Apple9 barrier scope or memory class is unsupported";
                return false;
             }
@@ -4517,6 +4525,31 @@ apple9_lower_global_address_pair(nir_builder *b, nir_intrinsic_instr *intr,
 static unsigned
 apple9_float_alu_width(const nir_instr *instr, void *data)
 {
+   if (instr->type == nir_instr_type_intrinsic) {
+      /* Subgroup operations on 8/16-bit values run at 32 bits. */
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_read_invocation:
+      case nir_intrinsic_read_first_invocation:
+      case nir_intrinsic_shuffle:
+      case nir_intrinsic_shuffle_xor:
+      case nir_intrinsic_shuffle_up:
+      case nir_intrinsic_shuffle_down:
+      case nir_intrinsic_reduce:
+      case nir_intrinsic_inclusive_scan:
+      case nir_intrinsic_exclusive_scan:
+      case nir_intrinsic_quad_broadcast:
+      case nir_intrinsic_quad_swap_horizontal:
+      case nir_intrinsic_quad_swap_vertical:
+      case nir_intrinsic_quad_swap_diagonal:
+         return intr->def.bit_size < 32 ? 32 : 0;
+      case nir_intrinsic_vote_ieq:
+      case nir_intrinsic_vote_feq:
+         return intr->src[0].ssa->bit_size < 32 ? 32 : 0;
+      default:
+         return 0;
+      }
+   }
    if (instr->type != nir_instr_type_alu)
       return 0;
    const nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -4557,6 +4590,115 @@ apple9_lower_half_conversion(nir_builder *b, nir_alu_instr *alu, void *data)
    nir_def *wide = alu->op == nir_op_u2f16 ? nir_u2f32(b, source)
                                            : nir_i2f32(b, source);
    nir_def_replace(&alu->def, nir_f2f16(b, wide));
+   return true;
+}
+
+/* read_first_invocation has no Apple9 form: read the lowest active lane
+ * (ballot of true, then its first set bit). */
+static bool
+apple9_lower_first_invocation(nir_builder *b, nir_intrinsic_instr *intr,
+                              void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   /* 32 lanes: masks and ballots live in component 0, the rest is zero. */
+   nir_def *mask32 = NULL;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_subgroup_eq_mask:
+   case nir_intrinsic_load_subgroup_ge_mask:
+   case nir_intrinsic_load_subgroup_gt_mask:
+   case nir_intrinsic_load_subgroup_le_mask:
+   case nir_intrinsic_load_subgroup_lt_mask: {
+      nir_def *id = nir_load_subgroup_invocation(b);
+      nir_def *eq = nir_ishl(b, nir_imm_int(b, 1), id);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_subgroup_eq_mask: mask32 = eq; break;
+      case nir_intrinsic_load_subgroup_ge_mask: mask32 = nir_ineg(b, eq); break;
+      case nir_intrinsic_load_subgroup_gt_mask:
+         mask32 = nir_iand(b, nir_ineg(b, eq), nir_inot(b, eq)); break;
+      case nir_intrinsic_load_subgroup_le_mask:
+         mask32 = nir_ior(b, eq, nir_iadd_imm(b, eq, -1)); break;
+      default: mask32 = nir_iadd_imm(b, eq, -1); break;
+      }
+      break;
+   }
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan: {
+      nir_op op = nir_intrinsic_reduction_op(intr);
+      nir_def *x = intr->src[0].ssa;
+      /* The native exclusive iadd scan stays. */
+      if (op == nir_op_iadd && x->bit_size == 32 &&
+          intr->intrinsic != nir_intrinsic_reduce)
+         return false;
+      if (intr->intrinsic == nir_intrinsic_reduce &&
+          nir_intrinsic_cluster_size(intr) != 0 &&
+          nir_intrinsic_cluster_size(intr) != 32)
+         return false;
+      if (x->num_components != 1)
+         return false;
+      /* Unrolled over the 32 lanes: broadcast lane l, keep it if l is
+       * active (and below/at this lane for scans). Correct with inactive
+       * lanes, where a butterfly would lose their partners' values. */
+      nir_def *active = nir_ballot(b, 1, 32, nir_imm_true(b));
+      nir_def *id = nir_load_subgroup_invocation(b);
+      nir_def *acc = nir_build_imm(b, 1, x->bit_size,
+         (nir_const_value[]){nir_alu_binop_identity(op, x->bit_size)});
+      for (unsigned l = 0; l < 32; ++l) {
+         nir_def *lane = nir_imm_int(b, l);
+         nir_def *keep = nir_ine_imm(b, nir_iand_imm(b, active, 1u << l), 0);
+         if (intr->intrinsic == nir_intrinsic_inclusive_scan)
+            keep = nir_iand(b, keep, nir_uge(b, id, lane));
+         else if (intr->intrinsic == nir_intrinsic_exclusive_scan)
+            keep = nir_iand(b, keep, nir_ult(b, lane, id));
+         nir_def *v = nir_read_invocation(b, x, lane);
+         acc = nir_bcsel(b, keep, nir_build_alu2(b, op, acc, v), acc);
+      }
+      nir_def_replace(&intr->def, acc);
+      return true;
+   }
+   case nir_intrinsic_vote_any:
+      nir_def_replace(&intr->def,
+         nir_ine_imm(b, nir_ballot(b, 1, 32, intr->src[0].ssa), 0));
+      return true;
+   case nir_intrinsic_vote_all:
+      nir_def_replace(&intr->def,
+         nir_ieq_imm(b, nir_ballot(b, 1, 32, nir_inot(b, intr->src[0].ssa)), 0));
+      return true;
+   case nir_intrinsic_inverse_ballot: {
+      nir_def *v = nir_channel(b, intr->src[0].ssa, 0);
+      v = nir_u2u32(b, v);
+      nir_def *bit = nir_iand_imm(b, nir_ushr(b, v, nir_load_subgroup_invocation(b)), 1);
+      nir_def_replace(&intr->def, nir_ine_imm(b, bit, 0));
+      return true;
+   }
+   case nir_intrinsic_ballot:
+      if (intr->def.num_components == 1 && intr->def.bit_size == 32)
+         return false;
+      mask32 = nir_ballot(b, 1, 32, intr->src[0].ssa);
+      break;
+   default:
+      break;
+   }
+   if (mask32) {
+      nir_def *v = mask32;
+      if (intr->def.bit_size == 64)
+         v = nir_u2u64(b, v);
+      if (intr->def.num_components > 1) {
+         nir_def *c[4] = {v, nir_imm_intN_t(b, 0, v->bit_size),
+                          nir_imm_intN_t(b, 0, v->bit_size),
+                          nir_imm_intN_t(b, 0, v->bit_size)};
+         v = nir_vec(b, c, intr->def.num_components);
+      }
+      nir_def_replace(&intr->def, v);
+      return true;
+   }
+   if (intr->intrinsic != nir_intrinsic_read_first_invocation)
+      return false;
+   nir_def *mask = nir_ballot(b, 1, 32, nir_imm_true(b));
+   /* find_lsb is not native; the lowest set bit is ufind_msb(x & -x). */
+   nir_def *lane = nir_ufind_msb(b, nir_iand(b, mask, nir_ineg(b, mask)));
+   nir_def_replace(&intr->def,
+                   nir_read_invocation(b, intr->src[0].ssa, lane));
    return true;
 }
 
@@ -4626,6 +4768,10 @@ apple9_lower_narrow_int(nir_builder *b, nir_alu_instr *alu, void *data)
 static void
 apple9_legalize_buffer_accesses(nir_shader *nir)
 {
+   /* Subgroup lowering first, so 64-bit pieces it builds meet int64
+    * lowering below. */
+   nir_shader_intrinsics_pass(nir, apple9_lower_first_invocation,
+                              nir_metadata_control_flow, NULL);
    nir_shader_alu_pass(nir, apple9_lower_half_conversion,
                        nir_metadata_control_flow, NULL);
    nir_lower_bit_size(nir, apple9_float_alu_width, NULL);
@@ -4780,8 +4926,10 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    struct util_dynarray stores = UTIL_DYNARRAY_INIT;
    struct util_dynarray atomics = UTIL_DYNARRAY_INIT;
    struct apple9_buffer_map resource_map = *resources;
+   bool first_lowered = nir_shader_intrinsics_pass(nir,
+      apple9_lower_first_invocation, nir_metadata_control_flow, NULL);
    if (nir_shader_alu_pass(nir, apple9_lower_narrow_int,
-                           nir_metadata_control_flow, NULL)) {
+                           nir_metadata_control_flow, NULL) || first_lowered) {
       nir_opt_constant_folding(nir);
       nir_opt_dce(nir);
    }
