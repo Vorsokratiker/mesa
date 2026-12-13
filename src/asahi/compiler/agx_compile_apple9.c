@@ -4725,6 +4725,14 @@ apple9_lower_narrow_int(nir_builder *b, nir_alu_instr *alu, void *data)
       nir_def_replace(&alu->def, nir_u2uN(b, nir_f2u32(b, x), bits));
       return true;
    }
+   case nir_op_flrp: {
+      /* OpenCL mix(): a + t * (b - a) is the specified form. */
+      nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *c = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *t = nir_ssa_for_alu_src(b, alu, 2);
+      nir_def_replace(&alu->def, nir_ffma(b, t, nir_fsub(b, c, a), a));
+      return true;
+   }
    case nir_op_b2i8:
    case nir_op_b2i16: {
       nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
