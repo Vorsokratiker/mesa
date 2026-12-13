@@ -63,7 +63,8 @@ apple9_chase_trivial(nir_scalar scalar)
          return scalar;
 
       nir_op op = nir_scalar_alu_op(scalar);
-      if (op == nir_op_vec2 || op == nir_op_vec3 || op == nir_op_vec4) {
+      if (op == nir_op_vec2 || op == nir_op_vec3 || op == nir_op_vec4 ||
+          op == nir_op_vec5 || op == nir_op_vec8 || op == nir_op_vec16) {
          scalar = nir_scalar_chase_alu_src(scalar, scalar.comp);
          continue;
       }
@@ -679,6 +680,9 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
       case nir_op_vec2:
       case nir_op_vec3:
       case nir_op_vec4:
+      case nir_op_vec5:
+      case nir_op_vec8:
+      case nir_op_vec16:
       case nir_op_b2b1:
       case nir_op_b2i32:
       case nir_op_b2f32:
@@ -1855,6 +1859,10 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
    scalar = apple9_chase_trivial(scalar);
    if (scalar.def->bit_size == 1)
       return apple9_lower_bool_scalar(lower, scalar);
+   /* Wide (vec8/vec16) OpenCL constants: any component is an immediate. */
+   if (scalar.comp >= 4 && nir_scalar_is_const(scalar) &&
+       scalar.def->bit_size <= 32)
+      return apple9_dag_imm(lower, nir_scalar_as_uint(scalar));
    bool wide_product = scalar.def->bit_size == 64 &&
       nir_def_instr_type(scalar.def) == nir_instr_type_alu &&
       (nir_scalar_alu_op(scalar) == nir_op_imul_2x32_64 ||
@@ -5111,6 +5119,11 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    struct util_dynarray stores = UTIL_DYNARRAY_INIT;
    struct util_dynarray atomics = UTIL_DYNARRAY_INIT;
    struct apple9_buffer_map resource_map = *resources;
+   /* OpenCL vec8/vec16 constants (shuffles): scalar components. */
+   if (nir_lower_load_const_to_scalar(nir)) {
+      nir_opt_cse(nir);
+      nir_opt_dce(nir);
+   }
    const char *nss = getenv("ASAHI_G15_NARROW_SSTORE");
    if ((!nss || strcmp(nss, "0")) &&
        nir_shader_intrinsics_pass(nir, apple9_split_narrow_shared_store,
