@@ -4660,8 +4660,11 @@ apple9_split_narrow_shared_store(nir_builder *b, nir_intrinsic_instr *intr,
       return true;
    }
    if (intr->intrinsic != nir_intrinsic_store_shared ||
-       intr->src[0].ssa->bit_size >= 32 || intr->num_components != 1 ||
-       nir_intrinsic_align_mul(intr) >= 4)
+       intr->src[0].ssa->bit_size >= 32 || intr->num_components != 1)
+      return false;
+   /* Already in the emitted form: word address, byte offset in base. */
+   if (nir_intrinsic_align_mul(intr) >= 4 && nir_intrinsic_align_offset(intr) == 0 &&
+       nir_intrinsic_base(intr) < 4)
       return false;
    const unsigned bits = intr->src[0].ssa->bit_size;
    const unsigned step = bits / 8;
@@ -4669,11 +4672,19 @@ apple9_split_narrow_shared_store(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *value = intr->src[0].ssa;
    nir_def *addr = nir_iadd_imm(b, intr->src[1].ssa, nir_intrinsic_base(intr));
    nir_def *word = nir_iand_imm(b, addr, ~3u);
+   if (nir_intrinsic_align_mul(intr) >= 4) {
+      /* Known byte in the word: one store. */
+      unsigned off = (nir_intrinsic_align_offset(intr) + nir_intrinsic_base(intr)) & 3;
+      nir_store_shared(b, value, word, .base = off, .align_mul = 4,
+                       .align_offset = 0, .write_mask = 1);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
    nir_def *sel = nir_iand_imm(b, addr, 3);
    for (unsigned off = 0; off < 4; off += step) {
       nir_push_if(b, nir_ieq_imm(b, sel, off));
       nir_store_shared(b, value, word, .base = off, .align_mul = 4,
-                       .align_offset = off, .write_mask = 1);
+                       .align_offset = 0, .write_mask = 1);
       nir_pop_if(b, NULL);
    }
    nir_instr_remove(&intr->instr);
