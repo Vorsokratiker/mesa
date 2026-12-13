@@ -2730,7 +2730,11 @@ agx_get_compute_state_info(struct pipe_context *pctx, void *cso,
    struct agx_compiled_shader *so = cso ?
       agx_get_shader_variant(agx_screen(pctx->screen), pctx, cso, &key) : NULL;
    if (!so) {
+      /* Report the usual limit: callers loop until a size fits (the CTS
+       * halves until it reaches max_threads, forever at 0). The dispatch
+       * itself is skipped ("compute shader has no compiled variant"). */
       memset(info, 0, sizeof(*info));
+      info->max_threads = 1024;
       info->preferred_simd_size = info->simd_sizes = 32;
       return;
    }
