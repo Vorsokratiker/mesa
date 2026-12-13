@@ -2676,10 +2676,11 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    enum drm_asahi_priority priority = DRM_ASAHI_PRIORITY_MEDIUM;
 
-   if (flags & PIPE_CONTEXT_PRIORITY_LOW)
+   /* Context flags, not the screen's PIPE_CONTEXT_PRIORITY_* cap bits:
+    * PIPE_CONTEXT_PRIORITY_LOW is bit 0 = PIPE_CONTEXT_COMPUTE_ONLY, so every
+    * compute-only (OpenCL) context became low priority, which G15 rejects. */
+   if (flags & PIPE_CONTEXT_LOW_PRIORITY)
       priority = DRM_ASAHI_PRIORITY_LOW;
-   else if (flags & PIPE_CONTEXT_PRIORITY_MEDIUM)
-      priority = DRM_ASAHI_PRIORITY_MEDIUM;
 
    /* TODO: High/realtime need us to handle errors since we might not have
     * permission. Sort this out later.
