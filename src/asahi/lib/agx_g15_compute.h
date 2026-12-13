@@ -101,8 +101,9 @@ agx_g15_compute_shader_supported(const struct agx_apple9_compute_profile *p)
    buffers = buffers && agx_g15_compute_allowed("buffers");
    return p->abi == AGX_APPLE9_COMPUTE_ABI_DIRECT_BUFFERS &&
           (one_ssbo || buffers) &&
-          !p->writes_global && !p->variable_local_size &&
-          ((p->local_size[0] == 1 && p->local_size[1] == 1 && p->local_size[2] == 1) ||
+          ((!p->writes_global && !p->variable_local_size) ||
+           agx_g15_compute_allowed("cl")) &&
+          (p->variable_local_size || (p->local_size[0] == 1 && p->local_size[1] == 1 && p->local_size[2] == 1) ||
            (agx_g15_compute_allowed("local") &&
             p->local_size[0] * p->local_size[1] * p->local_size[2] <= 1024)) &&
           (!p->required_threadgroup_memory_bytes || agx_g15_compute_allowed("shared")) &&

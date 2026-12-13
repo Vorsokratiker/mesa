@@ -1914,7 +1914,8 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
       }
       if (agx_g15_runs_compute(dev) &&
           (!agx_g15_compute_shader_supported(&compiled->apple9_compute_profile) ||
-           early->info.cs.has_variable_shared_mem ||
+           (early->info.cs.has_variable_shared_mem &&
+            !agx_g15_compute_allowed("cl")) ||
            compiled->b.info.apple9_texture_mask ||
            compiled->b.info.apple9_sampler_mask ||
            compiled->b.info.apple9_image_mask)) {
@@ -7864,7 +7865,10 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
             &cs->apple9_compute_profile);
       uint64_t allocation = threadgroup_memory_bytes
          ? util_next_power_of_two64(MAX2(threadgroup_memory_bytes, 128)) : 0;
-      if (allocation != required_threadgroup_memory_bytes) {
+      /* Variable (OpenCL __local) shaders reserve the maximum. */
+      if (cs->apple9_has_variable_shared_mem
+             ? allocation > required_threadgroup_memory_bytes
+             : allocation != required_threadgroup_memory_bytes) {
          fprintf(stderr,
                  "Apple9 compute threadgroup memory total is outside the "
                  "compiled shader profile\n");
@@ -7890,6 +7894,15 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    agx_batch_init_state(batch);
 
    if (cs->apple9_tiny) {
+      /* OpenCL buffers are global bindings (set_global_binding), reached
+       * through addresses in the kernel input. Track them as written, as
+       * agx_launch does, so a map or read flushes and waits for this batch. */
+      util_dynarray_foreach(&ctx->global_buffers, struct pipe_resource *, res) {
+         if (!*res)
+            continue;
+         agx_batch_writes(batch, agx_resource(*res), 0);
+         batch->incoherent_writes = true;
+      }
       struct agx_stage *stage = &ctx->stage[MESA_SHADER_COMPUTE];
 
       unsigned resource_count =

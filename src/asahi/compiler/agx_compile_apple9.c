@@ -2991,7 +2991,11 @@ apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
 
    qsort(map->resource, map->count, sizeof(map->resource[0]),
          apple9_compare_buffer_resource);
-   if (nir->info.shared_size) {
+   /* OpenCL __local arguments size the shared memory at launch
+    * (variable_shared_mem): reserve the whole 32 KiB for them. */
+   if (nir->info.shared_size ||
+       (nir->info.stage == MESA_SHADER_COMPUTE &&
+        nir->info.cs.has_variable_shared_mem)) {
       if (nir->info.stage != MESA_SHADER_COMPUTE ||
           nir->info.shared_size > 32768 || /* the launch gate decides */
           map->count == AGX_APPLE9_COMPUTE_MAX_RESOURCES) {
@@ -5228,7 +5232,9 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       profile->resource_read_mask = resource_map.read_mask;
       profile->resource_write_mask = resource_map.write_mask;
       profile->writes_global = resource_map.writes_global;
-      profile->required_threadgroup_memory_bytes = nir->info.shared_size
+      profile->required_threadgroup_memory_bytes =
+         nir->info.cs.has_variable_shared_mem ? 32768
+         : nir->info.shared_size
          ? util_next_power_of_two(MAX2(nir->info.shared_size, 128)) : 0;
       for (unsigned i = 0; i < profile->resource_binding_count; ++i) {
          profile->resource_binding[i] = resource_map.resource[i].binding;
