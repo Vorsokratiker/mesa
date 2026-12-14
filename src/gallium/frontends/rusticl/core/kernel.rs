@@ -1780,7 +1780,10 @@ impl Kernel {
                     .resource_create_buffer(printf_size, ResourceType::Staging, PIPE_BIND_GLOBAL, 0)
                     .unwrap();
 
-                let init_data: [u8; 1] = [4];
+                // The whole u32 header (bytes used so far, starting after the
+                // header): a recycled buffer need not be zeroed, so writing one
+                // byte left garbage in the upper bytes of the length.
+                let init_data: [u8; 4] = 4u32.to_ne_bytes();
                 ctx.buffer_subdata(&buf, 0, init_data.as_ptr().cast(), init_data.len() as u32);
 
                 printf_buf = Some(buf);
