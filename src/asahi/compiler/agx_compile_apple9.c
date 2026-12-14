@@ -22,6 +22,39 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "util/u_debug.h"
+
+/* Native one-instruction subgroup reductions and scans (32-bit, whole
+ * subgroup). ASAHI_G15_NATIVE_REDUCE=0 keeps the unrolled broadcast form. */
+DEBUG_GET_ONCE_BOOL_OPTION(apple9_native_reduce, "ASAHI_G15_NATIVE_REDUCE", true)
+
+static int
+apple9_native_subgroup_kind(const nir_intrinsic_instr *intr)
+{
+   if (intr->def.bit_size != 32 || intr->def.num_components != 1)
+      return -1;
+   const nir_op op = nir_intrinsic_reduction_op(intr);
+   if (intr->intrinsic == nir_intrinsic_reduce) {
+      unsigned cluster = nir_intrinsic_cluster_size(intr);
+      if ((cluster && cluster < 32) || !debug_get_option_apple9_native_reduce())
+         return -1;
+      switch (op) {
+      case nir_op_iadd: return AGX_APPLE9_SUBGROUP_REDUCE_IADD;
+      case nir_op_umin: return AGX_APPLE9_SUBGROUP_REDUCE_UMIN;
+      case nir_op_fadd: return AGX_APPLE9_SUBGROUP_REDUCE_FADD;
+      case nir_op_fmax: return AGX_APPLE9_SUBGROUP_REDUCE_FMAX;
+      default: return -1;
+      }
+   }
+   if (intr->intrinsic == nir_intrinsic_inclusive_scan ||
+       intr->intrinsic == nir_intrinsic_exclusive_scan) {
+      if (op == nir_op_iadd)
+         return AGX_APPLE9_SUBGROUP_EXCL_IADD;
+      if (op == nir_op_fadd && debug_get_option_apple9_native_reduce())
+         return AGX_APPLE9_SUBGROUP_EXCL_FADD;
+   }
+   return -1;
+}
 
 /* Apple9 compute compilation uses one NIR-to-VIR-to-machine pipeline. */
 
@@ -811,6 +844,7 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
              op == nir_intrinsic_load_subgroup_size ||
              op == nir_intrinsic_inclusive_scan ||
              op == nir_intrinsic_exclusive_scan ||
+             op == nir_intrinsic_reduce ||
              op == nir_intrinsic_read_invocation ||
              op == nir_intrinsic_simdgroup_matrix_fma_mesa ||
              op == nir_intrinsic_ballot ||
@@ -2102,20 +2136,25 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             load->memory_offset = words;
          }
       } else if (intr && (intr->intrinsic == nir_intrinsic_inclusive_scan ||
-                   intr->intrinsic == nir_intrinsic_exclusive_scan)) {
-         if (scalar.def->bit_size != 32 ||
-             nir_intrinsic_reduction_op(intr) != nir_op_iadd) {
-            lower->reason = "Apple9 subgroup scans require 32-bit integer addition";
+                   intr->intrinsic == nir_intrinsic_exclusive_scan ||
+                   intr->intrinsic == nir_intrinsic_reduce)) {
+         const int kind = apple9_native_subgroup_kind(intr);
+         if (kind < 0) {
+            lower->reason = "Apple9 subgroup operation has no native form";
             return AGX_APPLE9_VREG_INVALID;
          }
          uint32_t source = apple9_lower_dag_scalar(lower,
             nir_get_scalar(intr->src[0].ssa, scalar.comp));
          value = apple9_dag_emit(lower, AGX_APPLE9_VIR_SUBGROUP_SCAN_IADD,
-            AGX_APPLE9_ENC_SUBGROUP_SCAN_IADD, &source, 1, 0);
+            kind ? AGX_APPLE9_ENC_SUBGROUP_REDUCE : AGX_APPLE9_ENC_SUBGROUP_SCAN_IADD,
+            &source, 1, kind);
          if (intr->intrinsic == nir_intrinsic_inclusive_scan) {
+            const bool fl = kind == AGX_APPLE9_SUBGROUP_EXCL_FADD;
             uint32_t add[] = {value, source};
-            value = apple9_dag_emit(lower, AGX_APPLE9_VIR_IADD,
-               AGX_APPLE9_ENC_INT_ADD_EXTENDED, add, 2, 0);
+            value = apple9_dag_emit(lower,
+               fl ? AGX_APPLE9_VIR_FADD : AGX_APPLE9_VIR_IADD,
+               fl ? AGX_APPLE9_ENC_FLOAT2_COMPACT : AGX_APPLE9_ENC_INT_ADD_EXTENDED,
+               add, 2, 0);
          }
       } else if (intr && intr->intrinsic == nir_intrinsic_simdgroup_matrix_fma_mesa) {
          /* One instruction defines both components of the pair. */
@@ -4732,9 +4771,8 @@ apple9_lower_first_invocation(nir_builder *b, nir_intrinsic_instr *intr,
    case nir_intrinsic_exclusive_scan: {
       nir_op op = nir_intrinsic_reduction_op(intr);
       nir_def *x = intr->src[0].ssa;
-      /* The native exclusive iadd scan stays. */
-      if (op == nir_op_iadd && x->bit_size == 32 &&
-          intr->intrinsic != nir_intrinsic_reduce)
+      /* Native forms stay (one instruction). */
+      if (apple9_native_subgroup_kind(intr) >= 0)
          return false;
       unsigned cluster = intr->intrinsic == nir_intrinsic_reduce ?
          nir_intrinsic_cluster_size(intr) : 0;

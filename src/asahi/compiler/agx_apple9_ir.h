@@ -165,6 +165,21 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_MATRIX_FMA,
 };
 
+/* Immediate of AGX_APPLE9_VIR_SUBGROUP_SCAN_IADD: which 32-lane subgroup
+ * reduction or scan. Templates from macOS 15.7 Metal code (run T: simd_sum,
+ * simd_max, simd_min, simd_prefix_exclusive_sum); inactive lanes are
+ * ignored by the hardware. */
+enum agx_apple9_subgroup_kind {
+   AGX_APPLE9_SUBGROUP_EXCL_IADD = 0,
+   AGX_APPLE9_SUBGROUP_REDUCE_IADD,
+   AGX_APPLE9_SUBGROUP_REDUCE_UMIN,
+   AGX_APPLE9_SUBGROUP_REDUCE_FADD,
+   AGX_APPLE9_SUBGROUP_REDUCE_FMAX,
+   AGX_APPLE9_SUBGROUP_EXCL_FADD,
+   AGX_APPLE9_SUBGROUP_KIND_COUNT,
+};
+
+
 enum agx_apple9_unpack_norm_mode {
    AGX_APPLE9_UNPACK_SNORM16 = 2,
    AGX_APPLE9_UNPACK_SNORM8 = 3,

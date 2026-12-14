@@ -6226,15 +6226,29 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       return true;
    }
    case AGX_APPLE9_VIR_SUBGROUP_SCAN_IADD: {
-      if (instruction->encoding != AGX_APPLE9_ENC_SUBGROUP_SCAN_IADD ||
-          instruction->nr_srcs != 1 || instruction->immediate ||
+      if (instruction->encoding != (instruction->immediate
+                                       ? AGX_APPLE9_ENC_SUBGROUP_REDUCE
+                                       : AGX_APPLE9_ENC_SUBGROUP_SCAN_IADD) ||
+          instruction->nr_srcs != 1 ||
+          instruction->immediate >= AGX_APPLE9_SUBGROUP_KIND_COUNT ||
           phys[instruction->dest] >= 64 || phys[instruction->src[0]] >= 64)
          return false;
-      /* Authored integer scans use an exclusive primitive. Retain the input
-       * so inclusive scans can add it and later SSA uses remain valid. */
-      const uint8_t bytes[] = {0xbf, 0x01, 0x54,
+      /* Opcode bytes 0-1 and mode bytes 6-7 per kind; byte 3 = dest << 1,
+       * byte 5 = source << 2. Authored integer scans use an exclusive
+       * primitive. Retain the input so inclusive scans can add it and later
+       * SSA uses remain valid. */
+      static const uint8_t kinds[][4] = {
+         [AGX_APPLE9_SUBGROUP_EXCL_IADD] = {0xbf, 0x01, 0x16, 0x09},
+         [AGX_APPLE9_SUBGROUP_REDUCE_IADD] = {0xbf, 0x01, 0x14, 0x03},
+         [AGX_APPLE9_SUBGROUP_REDUCE_UMIN] = {0x3f, 0x03, 0x14, 0x03},
+         [AGX_APPLE9_SUBGROUP_REDUCE_FADD] = {0x3f, 0x06, 0x14, 0x12},
+         [AGX_APPLE9_SUBGROUP_REDUCE_FMAX] = {0xbf, 0x07, 0x08, 0x12},
+         [AGX_APPLE9_SUBGROUP_EXCL_FADD] = {0x3f, 0x06, 0x14, 0x32},
+      };
+      const uint8_t *k = kinds[instruction->immediate];
+      const uint8_t bytes[] = {k[0], k[1], 0x54,
          phys[instruction->dest] << 1, 0x03,
-         phys[instruction->src[0]] << 2, 0x16, 0x09};
+         phys[instruction->src[0]] << 2, k[2], k[3]};
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
