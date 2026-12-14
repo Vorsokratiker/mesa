@@ -972,6 +972,7 @@ struct agx_screen {
     * same general instruction set. */
    nir_shader_compiler_options apple9_nir_options;
    nir_shader_compiler_options apple9_graphics_nir_options;
+   nir_shader_compiler_options apple9_compute_nir_options;
 
 
    struct agx_bo *rodata;

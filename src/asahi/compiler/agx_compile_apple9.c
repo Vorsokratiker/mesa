@@ -5188,8 +5188,12 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       nir_opt_constant_folding(nir);
       nir_opt_dce(nir);
    }
-   if (getenv("ASAHI_G15_PRINT_NIR"))
+   if (getenv("ASAHI_G15_PRINT_NIR")) {
+      fprintf(stderr, "APPLE9 NIR name=%s scratch=%u shared=%u\n",
+              nir->info.name ? nir->info.name : "?", nir->scratch_size,
+              nir->info.shared_size);
       nir_print_shader(nir, stderr);
+   }
 
    if (!apple9_find_buffer_dag(nir, &resource_map, &loads, &stores, &atomics,
                                reason)) {

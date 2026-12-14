@@ -3601,6 +3601,22 @@ agx_screen_create(int fd, struct renderonly *ro,
          : &agx_nir_options;
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
       screen->nir_options[i] = nir_options;
+   {
+      /* Compute: rusticl lowers private arrays that survive its optimization
+       * loop to scratch, so unroll further to keep tiled kernels'
+       * accumulator arrays in registers (llama.cpp's l4_lm matmul kernels:
+       * 256 B scratch at 32, none at 64; q4_K prompt 3x faster; GL tiled
+       * matmul -1%). ASAHI_G15_COMPUTE_UNROLL overrides (32 = before). */
+      const char *u = getenv("ASAHI_G15_COMPUTE_UNROLL");
+      const int unroll = u && atoi(u) > 0 ? atoi(u) : 64;
+      if (agx_apple9_compute_enabled(&agx_screen->dev) &&
+          nir_options->max_unroll_iterations != unroll) {
+         agx_screen->apple9_compute_nir_options = *nir_options;
+         agx_screen->apple9_compute_nir_options.max_unroll_iterations = unroll;
+         screen->nir_options[MESA_SHADER_COMPUTE] =
+            &agx_screen->apple9_compute_nir_options;
+      }
+   }
    if (agx_apple9_direct_render_enabled(&agx_screen->dev)) {
       /* The Apple9 backend supports structured loops. Expanding nested
        * texture loops with Apple8's unroll policy greatly increases shader
