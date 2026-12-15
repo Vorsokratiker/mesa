@@ -41,6 +41,37 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 
+/// The bytes of an argument passed by value. Every enqueue copies the arguments and another thread
+/// drops them, so keep the common small ones out of the heap.
+#[derive(Clone)]
+pub enum ConstantArg {
+    Inline([u8; 16], u8),
+    Shared(Arc<[u8]>),
+}
+
+impl From<&[u8]> for ConstantArg {
+    fn from(data: &[u8]) -> Self {
+        let mut bytes = [0; 16];
+        if let Some(dst) = bytes.get_mut(..data.len()) {
+            dst.copy_from_slice(data);
+            Self::Inline(bytes, data.len() as u8)
+        } else {
+            Self::Shared(data.into())
+        }
+    }
+}
+
+impl std::ops::Deref for ConstantArg {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes, len) => &bytes[..*len as usize],
+            Self::Shared(data) => data,
+        }
+    }
+}
+
 // According to the CL spec we are not allowed to let any cl_kernel object hold any references on
 // its arguments as this might make it unfeasible for applications to free the backing memory of
 // memory objects allocated with `CL_USE_HOST_PTR`.
@@ -61,7 +92,7 @@ pub enum KernelArgValue {
         buffer: Weak<Buffer>,
         offset: usize,
     },
-    Constant(Vec<u8>),
+    Constant(ConstantArg),
     Image(Weak<Image>),
     LocalMem(usize),
     Sampler(Arc<Sampler>),
@@ -1694,7 +1725,7 @@ impl Kernel {
     ) -> CLResult<EventSig> {
         // Clone all the data we need to execute this kernel
         let work_group_size_hint = self.kernel_info.work_group_size_hint;
-        let args = self.kernel_info.args.clone();
+        let kernel_info = Arc::clone(&self.kernel_info);
         let nir_kernel_builds = Arc::clone(&self.builds[dev]);
         let mut bdas = self.bdas.clone();
         let svms = self.svms.clone();
@@ -1734,6 +1765,7 @@ impl Kernel {
         self.optimize_local_size(dev, work_dim, &mut grid, &mut block);
 
         Ok(Box::new(move |cl_ctx, ctx| {
+            let args = &kernel_info.args;
             let hw_max_grid = ctx.dev.max_grid_size();
 
             let variant = if offsets == [0; 3]

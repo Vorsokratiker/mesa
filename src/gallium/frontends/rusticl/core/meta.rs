@@ -101,7 +101,7 @@ impl Meta {
             &[0, 0, 0],
             &[size / len, 1, 1],
             &[0, 0, 0],
-            vec![Some(mem), Some(KernelArgValue::Constant(pattern))],
+            vec![Some(mem), Some(KernelArgValue::Constant(pattern.as_slice().into()))],
         )
     }
 

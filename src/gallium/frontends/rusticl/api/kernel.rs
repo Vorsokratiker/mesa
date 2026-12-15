@@ -442,7 +442,7 @@ fn set_kernel_arg(
         let arg = match arg.kind {
             KernelArgType::Constant(_) if !arg.dead => KernelArgValue::Constant(
                 // SAFETY: for constant args arg_value points to raw data.
-                unsafe { slice::from_raw_parts(arg_value.cast(), arg_size) }.to_vec(),
+                unsafe { slice::from_raw_parts(arg_value.cast::<u8>(), arg_size) }.into(),
             ),
             KernelArgType::MemConstant | KernelArgType::MemGlobal => {
                 let ptr: *const cl_mem = arg_value.cast();
