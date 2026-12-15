@@ -727,6 +727,12 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
       create_flags |= AGX_BO_WRITEBACK;
    }
 
+   /* OpenCL buffers have no usage hint and are often read by the CPU, which is
+    * very slow through a write-combine mapping. The GPU snoops the CPU caches.
+    */
+   if (templ->target == PIPE_BUFFER && (bind & PIPE_BIND_GLOBAL))
+      create_flags |= AGX_BO_WRITEBACK;
+
    /* Allow disabling write-combine to debug performance issues */
    if (dev->debug & AGX_DBG_NOWC) {
       create_flags |= AGX_BO_WRITEBACK;
