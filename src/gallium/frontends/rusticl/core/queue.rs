@@ -530,11 +530,28 @@ impl Queue {
         }))
     }
 
-    pub fn queue(&self, e: Arc<Event>) {
+    /// Returns the number of events not yet handed to the worker thread.
+    pub fn queue(&self, e: Arc<Event>) -> usize {
         if self.is_profiling_enabled() {
             e.set_time(EventTimes::Queued, self.device.screen().get_timestamp());
         }
-        self.state.lock().unwrap().pending.push(e);
+        let pending = &mut self.state.lock().unwrap().pending;
+        pending.push(e);
+        pending.len()
+    }
+
+    /// Queues an event and submits the pending ones once there are enough of them.
+    ///
+    /// Applications might enqueue hundreds of commands before their first flush or blocking call.
+    /// Holding all of them back leaves the device idle for that time, which costs performance and
+    /// can also make the device firmware lower its clocks.
+    pub fn queue_and_auto_flush(&self, e: Arc<Event>) -> CLResult<()> {
+        let pending = self.queue(e);
+        let flush_every = Platform::dbg().flush_every;
+        if flush_every != 0 && pending >= flush_every {
+            self.flush(false)?;
+        }
+        Ok(())
     }
 
     pub fn flush(&self, wait: bool) -> CLResult<()> {

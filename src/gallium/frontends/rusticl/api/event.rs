@@ -188,7 +188,7 @@ pub fn create_and_queue(
             return Err(err);
         }
     } else {
-        q.queue(e);
+        q.queue_and_auto_flush(e)?;
     }
     Ok(())
 }

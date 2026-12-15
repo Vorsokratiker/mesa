@@ -65,6 +65,7 @@ pub enum PerfDebugLevel {
 pub struct PlatformDebug {
     pub allow_invalid_spirv: bool,
     pub clc: bool,
+    pub flush_every: usize,
     pub max_grid_size: u32,
     pub memory: bool,
     pub nir: bool,
@@ -101,6 +102,7 @@ static mut PLATFORM: Platform = Platform {
 static mut PLATFORM_DBG: PlatformDebug = PlatformDebug {
     allow_invalid_spirv: false,
     clc: false,
+    flush_every: 0,
     max_grid_size: 0,
     memory: false,
     nir: false,
@@ -138,6 +140,11 @@ fn load_env() {
             }
         }
     }
+
+    debug.flush_every = env::var("RUSTICL_FLUSH_EVERY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32);
 
     debug.max_grid_size = env::var("RUSTICL_MAX_WORK_GROUPS")
         .ok()

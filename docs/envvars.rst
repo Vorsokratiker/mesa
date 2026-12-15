@@ -1270,6 +1270,11 @@ Rusticl environment variables
    - ``sync`` waits on the GPU to complete after every event
    - ``validate`` validates any internally generated SPIR-Vs, e.g. through compiling OpenCL C code
 
+.. envvar:: RUSTICL_FLUSH_EVERY
+
+   Submits the pending commands of a queue to the device once there are this many of them, without
+   waiting for the application to flush. The default is 32, 0 disables it.
+
 .. envvar:: RUSTICL_MAX_WORK_GROUPS
 
    Limits the amount of threads per dimension in a work-group. Useful for splitting up long running
