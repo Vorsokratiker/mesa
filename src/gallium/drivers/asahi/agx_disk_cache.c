@@ -10,10 +10,12 @@
 
 #include "asahi/compiler/agx_debug.h"
 #include "compiler/shader_enums.h"
+#define XXH_INLINE_ALL
 #include "util/blob.h"
 #include "util/build_id.h"
 #include "util/disk_cache.h"
 #include "util/mesa-blake3.h"
+#include "util/xxhash.h"
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "agx_disk_cache.h"
@@ -194,6 +196,124 @@ agx_disk_cache_retrieve(struct agx_screen *screen,
 #else
    return NULL;
 #endif
+}
+
+#ifdef ENABLE_SHADER_CACHE
+extern char **environ;
+
+/* The key covers the early NIR and the compiler switches in the environment.
+ * Returns false if a switch that prints during compilation is set.
+ */
+static bool
+apple9_compute_key(struct disk_cache *cache,
+                   const struct agx_uncompiled_shader *uncompiled,
+                   cache_key cache_key)
+{
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   uint64_t env = 0;
+
+   for (char **e = environ; e && *e; ++e) {
+      if (!strncmp(*e, "AGX_APPLE9_", 11) ||
+          !strncmp(*e, "ASAHI_G15_PRINT_NIR=", 20) ||
+          !strncmp(*e, "ASAHI_G15_REJECT_DEBUG=", 23))
+         return false;
+      /* Independent of the order of the variables. */
+      if (!strncmp(*e, "ASAHI_G15_", 10))
+         env += XXH64(*e, strlen(*e), 0);
+   }
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, "apple9-compute-1", 16);
+   _mesa_blake3_update(&ctx, &env, sizeof(env));
+   _mesa_blake3_update(&ctx, uncompiled->early_serialized_nir.data,
+                       uncompiled->early_serialized_nir.size);
+   _mesa_blake3_final(&ctx, hash);
+   disk_cache_compute_key(cache, hash, sizeof(hash), cache_key);
+   return true;
+}
+#endif
+
+void
+agx_disk_cache_store_apple9_compute(struct disk_cache *cache,
+                                    const struct agx_uncompiled_shader *uncompiled,
+                                    const struct agx_compiled_shader *binary)
+{
+#ifdef ENABLE_SHADER_CACHE
+   cache_key key;
+   if (!cache || binary->apple9_noop || !binary->b.binary ||
+       !binary->b.info.binary_size ||
+       !apple9_compute_key(cache, uncompiled, key))
+      return;
+
+   struct blob blob;
+   blob_init(&blob);
+   blob_write_bytes(&blob, &binary->b.info, sizeof(binary->b.info));
+   blob_write_bytes(&blob, &binary->apple9_compute_profile,
+                    sizeof(binary->apple9_compute_profile));
+   blob_write_uint8(&blob, binary->apple9_has_variable_shared_mem);
+   blob_write_bytes(&blob, binary->b.binary, binary->b.info.binary_size);
+   if (!blob.out_of_memory)
+      disk_cache_put(cache, key, blob.data, blob.size, NULL);
+   blob_finish(&blob);
+#endif
+}
+
+struct agx_compiled_shader *
+agx_disk_cache_retrieve_apple9_compute(struct agx_screen *screen,
+                                       const struct agx_uncompiled_shader *uncompiled)
+{
+#ifdef ENABLE_SHADER_CACHE
+   struct disk_cache *cache = screen->disk_cache;
+   cache_key key;
+   if (!cache || !apple9_compute_key(cache, uncompiled, key))
+      return NULL;
+
+   size_t size;
+   void *buffer = disk_cache_get(cache, key, &size);
+   if (!buffer)
+      return NULL;
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, buffer, size);
+
+   struct agx_compiled_shader *binary = CALLOC_STRUCT(agx_compiled_shader);
+   blob_copy_bytes(&blob, &binary->b.info, sizeof(binary->b.info));
+   blob_copy_bytes(&blob, &binary->apple9_compute_profile,
+                   sizeof(binary->apple9_compute_profile));
+   binary->apple9_has_variable_shared_mem = blob_read_uint8(&blob);
+
+   size_t code_size = binary->b.info.binary_size;
+   const void *code = blob_read_bytes(&blob, code_size);
+   if (blob.overrun || blob.current != blob.end || !code_size)
+      goto fail;
+
+   binary->b.binary = malloc(code_size);
+   binary->bo = agx_bo_create(&screen->dev, code_size, 0,
+                              AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK,
+                              "Apple9 compute body");
+   if (!binary->b.binary || !binary->bo)
+      goto fail;
+   memcpy(binary->b.binary, code, code_size);
+   memcpy(agx_bo_map(binary->bo), code, code_size);
+   agx_bo_note_cpu_write(binary->bo, 0, code_size);
+
+   for (unsigned i = 0; i < 32; ++i)
+      binary->apple9_compute_textures.samplers[i] = i;
+   binary->apple9_tiny = true;
+   binary->stage = MESA_SHADER_COMPUTE;
+   binary->so = uncompiled;
+   free(buffer);
+   return binary;
+
+fail:
+   if (binary->bo)
+      agx_bo_unreference(&screen->dev, binary->bo);
+   free(binary->b.binary);
+   FREE(binary);
+   free(buffer);
+#endif
+   return NULL;
 }
 
 /**

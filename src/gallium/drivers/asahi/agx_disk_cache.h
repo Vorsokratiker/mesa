@@ -20,4 +20,13 @@ agx_disk_cache_retrieve(struct agx_screen *screen,
                         const struct agx_uncompiled_shader *uncompiled,
                         const union asahi_shader_key *key);
 
+/* Apple9 compute shaders, compiled from the early NIR. */
+void agx_disk_cache_store_apple9_compute(struct disk_cache *cache,
+                                         const struct agx_uncompiled_shader *uncompiled,
+                                         const struct agx_compiled_shader *binary);
+
+struct agx_compiled_shader *
+agx_disk_cache_retrieve_apple9_compute(struct agx_screen *screen,
+                                       const struct agx_uncompiled_shader *uncompiled);
+
 void agx_disk_cache_init(struct agx_screen *screen);

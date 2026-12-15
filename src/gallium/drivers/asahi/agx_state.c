@@ -2345,7 +2345,9 @@ agx_get_shader_variant(struct agx_screen *screen, struct pipe_context *pctx,
        so->type == MESA_SHADER_GEOMETRY);
    bool apple9_bounded = apple9_compute || apple9_render;
    struct agx_compiled_shader *compiled =
-      apple9_bounded ? NULL : agx_disk_cache_retrieve(screen, so, key);
+      apple9_compute ? agx_disk_cache_retrieve_apple9_compute(screen, so)
+      : apple9_bounded ? NULL
+                       : agx_disk_cache_retrieve(screen, so, key);
 
    if (!compiled) {
       compiled = agx_compile_variant(&screen->dev, pctx, so, key);
@@ -2376,7 +2378,9 @@ agx_get_shader_variant(struct agx_screen *screen, struct pipe_context *pctx,
          return NULL;
       }
 
-      if (!apple9_bounded)
+      if (apple9_compute)
+         agx_disk_cache_store_apple9_compute(screen->disk_cache, so, compiled);
+      else if (!apple9_bounded)
          agx_disk_cache_store(screen->disk_cache, so, key, compiled);
    }
 
