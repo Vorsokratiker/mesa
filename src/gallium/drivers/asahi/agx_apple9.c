@@ -55,7 +55,7 @@ apple9_compute_abi(const struct agx_apple9_compute_profile *profile)
       .cdm_constant = 0x01000040,
       /* Match the full post-dispatch CDM barrier used by the Apple8 path.
        * GPU cache ordering is independent of asynchronous CPU submission. */
-      .cdm_tail = 0x600fffff,
+      .cdm_tail = AGX_APPLE9_CDM_BARRIER_FULL,
       .supports_indirect_dispatch = true,
    };
 
@@ -490,6 +490,23 @@ agx_apple9_compute_enabled(const struct agx_device *dev)
    /* These generated launch and resource encodings have been exercised on
     * T8132. Shared Apple9 ISA support alone does not validate G17P launch ABI. */
    return dev->chip == AGX_CHIP_G16G || agx_g15_runs_compute(dev);
+}
+
+/* ASAHI_G15_CDM_TAIL=hex: another subset of the full barrier, 600fffff for the
+ * full one.
+ */
+uint32_t
+agx_apple9_cdm_buffer_barrier(void)
+{
+   static uint32_t word;
+   if (!word) {
+      const char *e = AGX_ENV("ASAHI_G15_CDM_TAIL");
+      uint32_t v = e ? strtoul(e, NULL, 16) : 0;
+      word = (v & 0x60000000) == 0x60000000 &&
+                   !(v & ~AGX_APPLE9_CDM_BARRIER_FULL)
+                ? v : AGX_APPLE9_CDM_BARRIER_BUFFER;
+   }
+   return word;
 }
 
 bool

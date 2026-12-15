@@ -471,6 +471,10 @@ struct agx_batch {
     */
    bool incoherent_writes;
 
+   /* Barrier word of the last Apple9 dispatch if it is not the full barrier.
+    * Made full when the stream ends. */
+   uint32_t *apple9_cdm_barrier;
+
    /* A tiling read depends on a GPU writer, or a tiling write may
     * race a previous fragment read. Keep the render barrier before tiling.
     */
@@ -671,6 +675,9 @@ struct agx_context {
 
    struct pipe_context base;
    struct agx_compiled_shader *vs, *fs, *gs, *tcs;
+
+   /* Created with PIPE_CONTEXT_COMPUTE_ONLY (OpenCL). */
+   bool compute_only;
    struct {
       struct agx_linked_shader *vs, *fs;
    } linked;

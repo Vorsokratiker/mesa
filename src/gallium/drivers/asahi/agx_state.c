@@ -8045,6 +8045,20 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       }
       batch->cdm.current += cdm_record_size;
 
+      bool buffers_only = ctx->compute_only &&
+                          !cs->b.info.apple9_texture_mask &&
+                          !cs->b.info.apple9_sampler_mask &&
+                          !cs->b.info.apple9_image_mask;
+      if (buffers_only) {
+         /* The barrier is the last word of both record layouts. */
+         batch->apple9_cdm_barrier = (uint32_t *)batch->cdm.current - 1;
+         *batch->apple9_cdm_barrier = agx_apple9_cdm_buffer_barrier();
+      } else if (batch->apple9_cdm_barrier) {
+         /* This dispatch can read earlier writes through the texture unit. */
+         *batch->apple9_cdm_barrier = AGX_APPLE9_CDM_BARRIER_FULL;
+         batch->apple9_cdm_barrier = NULL;
+      }
+
       if (statistic && !is_indirect) {
          agx_query_increment_cpu(ctx, statistic, apple9_invocation_count);
       }

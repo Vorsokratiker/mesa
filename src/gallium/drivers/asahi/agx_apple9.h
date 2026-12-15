@@ -431,6 +431,14 @@ bool agx_apple9_emit_direct_dispatch(
    void *out, uint64_t launch, const uint32_t global[3],
    const uint32_t local[3], const struct agx_apple9_compute_profile *profile);
 
+/* Barrier word at the end of every dispatch record. The full barrier also
+ * covers readers outside the stream. Between two dispatches on plain buffers
+ * macOS only sets bits 5, 6 and 8, which makes short dispatches much cheaper.
+ */
+#define AGX_APPLE9_CDM_BARRIER_FULL   0x600fffffu
+#define AGX_APPLE9_CDM_BARRIER_BUFFER 0x60000160u
+uint32_t agx_apple9_cdm_buffer_barrier(void);
+
 bool agx_apple9_emit_indirect_dispatch(
    void *out, uint64_t launch, uint64_t indirect, const uint32_t local[3],
    bool indirect_local, const struct agx_apple9_compute_profile *profile);

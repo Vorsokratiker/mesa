@@ -2036,6 +2036,8 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
       abort();
    }
    /* Finalize the encoder */
+   if (batch->apple9_cdm_barrier)
+      *batch->apple9_cdm_barrier = AGX_APPLE9_CDM_BARRIER_FULL;
    agx_pack(batch->cdm.current, CDM_STREAM_TERMINATE, _)
       ;
 
@@ -2663,6 +2665,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    pctx->screen = screen;
    pctx->priv = priv;
+   ctx->compute_only = flags & PIPE_CONTEXT_COMPUTE_ONLY;
 
    util_dynarray_init(&ctx->writer, ctx);
    util_dynarray_init(&ctx->global_buffers, ctx);
