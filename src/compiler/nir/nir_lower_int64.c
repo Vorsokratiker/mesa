@@ -512,13 +512,9 @@ lower_isign64(nir_builder *b, nir_def *x)
 }
 
 static void
-lower_udiv64_mod64(nir_builder *b, nir_def *n, nir_def *d,
-                   nir_def **q, nir_def **r)
+lower_udiv64_mod64_full(nir_builder *b, nir_def *n, nir_def *d,
+                        nir_def **q, nir_def **r)
 {
-   /* TODO: We should specially handle the case where the denominator is a
-    * constant.  In that case, we should be able to reduce it to a multiply by
-    * a constant, some shifts, and an add.
-    */
    nir_def *n_lo = nir_unpack_64_2x32_split_x(b, n);
    nir_def *n_hi = nir_unpack_64_2x32_split_y(b, n);
    nir_def *d_lo = nir_unpack_64_2x32_split_x(b, d);
@@ -600,6 +596,51 @@ lower_udiv64_mod64(nir_builder *b, nir_def *n, nir_def *d,
 
    *q = nir_pack_64_2x32_split(b, q_lo, q_hi);
    *r = n;
+}
+
+/* Constant denominators were turned into multiplies by nir_opt_idiv_const (see
+ * nir_lower_int64), if the backend lowers 64-bit high multiplies.
+ */
+static void
+lower_udiv64_mod64(nir_builder *b, nir_def *n, nir_def *d,
+                   nir_def **q, nir_def **r)
+{
+   /* Most 64-bit divisions have operands that fit in 32 bits (sizes, strides
+    * and offsets in CL kernels). The 32-bit division is far cheaper than the
+    * loop over all quotient bits.
+    */
+   nir_def *n_lo = nir_unpack_64_2x32_split_x(b, n);
+   nir_def *n_hi = nir_unpack_64_2x32_split_y(b, n);
+   nir_def *d_lo = nir_unpack_64_2x32_split_x(b, d);
+   nir_def *d_hi = nir_unpack_64_2x32_split_y(b, d);
+   nir_def *is_32bit = nir_ball(b, nir_ieq_imm(b, nir_ior(b, n_hi, d_hi), 0));
+
+   nir_def *zero = nir_imm_zero(b, n->num_components, 32);
+   nir_def *q_small, *r_small, *q_full, *r_full;
+   nir_def *q_full_lo, *q_full_hi, *r_full_lo, *r_full_hi;
+
+   nir_push_if(b, is_32bit);
+   {
+      q_small = nir_udiv(b, n_lo, d_lo);
+      r_small = nir_umod(b, n_lo, d_lo);
+   }
+   nir_push_else(b, NULL);
+   {
+      lower_udiv64_mod64_full(b, n, d, &q_full, &r_full);
+      q_full_lo = nir_unpack_64_2x32_split_x(b, q_full);
+      q_full_hi = nir_unpack_64_2x32_split_y(b, q_full);
+      r_full_lo = nir_unpack_64_2x32_split_x(b, r_full);
+      r_full_hi = nir_unpack_64_2x32_split_y(b, r_full);
+   }
+   nir_pop_if(b, NULL);
+
+   /* Do not create 64-bit phis, backends may not expect them this late. */
+   nir_def *q_lo = nir_if_phi(b, q_small, q_full_lo);
+   nir_def *q_hi = nir_if_phi(b, zero, q_full_hi);
+   nir_def *r_lo = nir_if_phi(b, r_small, r_full_lo);
+   nir_def *r_hi = nir_if_phi(b, zero, r_full_hi);
+   *q = nir_pack_64_2x32_split(b, q_lo, q_hi);
+   *r = nir_pack_64_2x32_split(b, r_lo, r_hi);
 }
 
 static nir_def *
@@ -1423,9 +1464,19 @@ lower_int64_instr(nir_builder *b, nir_instr *instr, void *_options)
 bool
 nir_lower_int64(nir_shader *shader)
 {
-   return nir_shader_lower_instructions(shader, should_lower_int64_instr,
-                                        lower_int64_instr,
-                                        (void *)shader->options);
+   bool progress = false;
+
+   /* Turn divisions by constants into multiplies first, the generic lowering
+    * is a loop over all quotient bits.
+    */
+   const unsigned needed = nir_lower_divmod64 | nir_lower_imul_high64;
+   if ((shader->options->lower_int64_options & needed) == needed)
+      progress |= nir_opt_idiv_const(shader, 64);
+
+   progress |= nir_shader_lower_instructions(shader, should_lower_int64_instr,
+                                             lower_int64_instr,
+                                             (void *)shader->options);
+   return progress;
 }
 
 static bool

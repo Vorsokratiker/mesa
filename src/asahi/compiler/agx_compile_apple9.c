@@ -6021,6 +6021,15 @@ apple9_opt_algebraic(nir_shader *nir)
 static void
 apple9_lower_idiv(nir_shader *nir)
 {
+   /* Expand 64-bit divisions first: their fast path is a 32-bit division. The
+    * other 64-bit operations are lowered with the buffer accesses. */
+   const nir_shader_compiler_options *int64_saved = nir->options;
+   nir_shader_compiler_options int64_options = *int64_saved;
+   int64_options.lower_int64_options = nir_lower_divmod64 | nir_lower_imul_high64;
+   nir->options = &int64_options;
+   nir_lower_int64(nir);
+   nir->options = int64_saved;
+
    /* Optimize constants before quotient/refinement lowering. High products
     * remain semantic NIR and select the upper word of a native wide multiply. */
    bool optimized = nir_opt_idiv_const(nir, 32);
