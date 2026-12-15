@@ -198,6 +198,7 @@ struct vtn_function {
    const uint32_t *end;
 
    SpvLinkageType linkage;
+   const char *linkage_name;
    SpvFunctionControlMask control;
 
    unsigned block_count;

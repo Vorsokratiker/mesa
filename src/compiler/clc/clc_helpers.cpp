@@ -984,6 +984,9 @@ clc_compile_to_llvm_module(LLVMContext &llvm_ctx,
          c->getPreprocessorOpts().addMacroDef("__opencl_c_ext_fp32_local_atomic_min_max=1");
       }
    }
+   if (args->features.mesa_simdgroup_matrix) {
+      c->getPreprocessorOpts().addMacroDef("cl_mesa_simdgroup_matrix=1");
+   }
    if (args->features.extended_bit_ops) {
       c->getPreprocessorOpts().addMacroDef("cl_khr_extended_bit_ops=1");
    }
@@ -1349,6 +1352,32 @@ const char* clc_spirv_tools_version() {
    return spvSoftwareVersionString();
 }
 
+/* Functions that spirv_to_nir implements itself. They stay imports. */
+static bool
+is_imported_builtin(const std::string &name)
+{
+   return name == "simdgroup_matrix_fma_mesa";
+}
+
+static std::vector<std::string>
+get_spirv_imports(const std::vector<uint32_t> &words)
+{
+   std::vector<std::string> imports;
+   for (size_t i = 5; i < words.size();) {
+      const uint32_t count = words[i] >> 16, op = words[i] & 0xffff;
+      if (count == 0 || i + count > words.size() || op == 54 /* OpFunction */)
+         break;
+      if (op == 71 /* OpDecorate */ && count > 4 &&
+          words[i + 2] == 41 /* LinkageAttributes */ &&
+          words[i + count - 1] == 1 /* Import */) {
+         const char *name = reinterpret_cast<const char *>(&words[i + 3]);
+         imports.emplace_back(name, strnlen(name, (count - 4) * 4));
+      }
+      i += count;
+   }
+   return imports;
+}
+
 int
 clc_link_spirv_binaries(const struct clc_linker_args *args,
                         const struct clc_logger *logger,
@@ -1366,7 +1395,11 @@ clc_link_spirv_binaries(const struct clc_linker_args *args,
    spvtools::Context context(spirv_target);
    context.SetMessageConsumer(msgconsumer);
    spvtools::LinkerOptions options;
-   options.SetAllowPartialLinkage(args->create_library);
+   bool has_imported_builtin = false;
+   for (const auto &bin : binaries)
+      for (const auto &name : get_spirv_imports(bin))
+         has_imported_builtin |= is_imported_builtin(name);
+   options.SetAllowPartialLinkage(args->create_library || has_imported_builtin);
    options.SetUseHighestVersion(true);
    #if defined(HAS_SPIRV_LINK_LLVM_WORKAROUND) && LLVM_VERSION_MAJOR >= 17
       options.SetAllowPtrTypeMismatch(true);
@@ -1380,6 +1413,19 @@ clc_link_spirv_binaries(const struct clc_linker_args *args,
         clc_warning(logger, "Please update in order to prevent spurious linking failures\n");
       #endif
       return -1;
+   }
+
+   if (has_imported_builtin && !args->create_library) {
+      bool unresolved = false;
+      for (const auto &name : get_spirv_imports(linkingResult)) {
+         /* Built-in variables are imports as well. */
+         if (is_imported_builtin(name) || name.rfind("__spirv_BuiltIn", 0) == 0)
+            continue;
+         clc_error(logger, "Unresolved external reference to \"%s\".\n", name.c_str());
+         unresolved = true;
+      }
+      if (unresolved)
+         return -1;
    }
 
    out_spirv->size = linkingResult.size() * 4;

@@ -55,6 +55,7 @@ struct clc_optional_features {
    bool atomic_fp32_add;
    bool atomic_fp32_minmax;
    bool extended_bit_ops;
+   bool mesa_simdgroup_matrix;
    bool fp16;
    bool fp64;
    bool generic_address_space;

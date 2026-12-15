@@ -178,12 +178,44 @@ vtn_ssa_value_load_function_param(struct vtn_builder *b,
    }
 }
 
+/* cl_mesa_simdgroup_matrix: SPIR-V has no matching instruction, so the
+ * function arrives as an import (kept by clc_link_spirv_binaries).
+ *
+ *    float2 simdgroup_matrix_fma_mesa(float2 a, float2 b, float2 c);
+ */
+static bool
+vtn_handle_imported_builtin(struct vtn_builder *b, struct vtn_function *callee,
+                            const uint32_t *w)
+{
+   if (callee->linkage != SpvLinkageTypeImport || !callee->linkage_name ||
+       strcmp(callee->linkage_name, "simdgroup_matrix_fma_mesa"))
+      return false;
+
+   const struct glsl_type *vec2 = glsl_vec2_type();
+   vtn_fail_if(callee->type->length != 3 ||
+               callee->type->return_type->type != vec2,
+               "simdgroup_matrix_fma_mesa must be float2(float2, float2, float2)");
+   nir_def *src[3];
+   for (unsigned i = 0; i < 3; i++) {
+      struct vtn_ssa_value *value = vtn_ssa_value(b, w[4 + i]);
+      vtn_fail_if(value->type != vec2,
+                  "simdgroup_matrix_fma_mesa takes float2 arguments");
+      src[i] = value->def;
+   }
+   vtn_push_nir_ssa(b, w[2],
+                    nir_simdgroup_matrix_fma_mesa(&b->nb, src[0], src[1], src[2]));
+   return true;
+}
+
 void
 vtn_handle_function_call(struct vtn_builder *b, SpvOp opcode,
                          const uint32_t *w, unsigned count)
 {
    struct vtn_function *vtn_callee =
       vtn_value(b, w[3], vtn_value_type_function)->func;
+
+   if (vtn_handle_imported_builtin(b, vtn_callee, w))
+      return;
 
    vtn_callee->referenced = true;
 
@@ -231,7 +263,7 @@ function_decoration_cb(struct vtn_builder *b, struct vtn_value *val, int member,
          vtn_string_literal(b, dec->operands, dec->num_operands, &name_words);
       vtn_fail_if(name_words >= dec->num_operands,
                   "Malformed LinkageAttributes decoration");
-      (void)name; /* TODO: What is this? */
+      func->linkage_name = name;
       func->linkage = dec->operands[name_words];
       break;
    }

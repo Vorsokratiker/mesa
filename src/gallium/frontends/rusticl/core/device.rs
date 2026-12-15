@@ -808,6 +808,10 @@ impl DeviceBase {
                 add_ext(1, 0, 0, "cl_khr_subgroup_shuffle_relative");
             }
 
+            if self.screen.caps().simdgroup_matrix {
+                add_ext(1, 0, 0, "cl_mesa_simdgroup_matrix");
+            }
+
             if self.intel_subgroups_supported() {
                 // add_cap(SpvCapability::SpvCapabilitySubgroupBufferBlockIOINTEL);
                 // add_cap(SpvCapability::SpvCapabilitySubgroupImageBlockIOINTEL);
@@ -1380,6 +1384,7 @@ impl DeviceBase {
             atomic_fp32_add: self.has_atomic_float_add(),
             atomic_fp32_minmax: self.has_atomic_float_minmax(),
             extended_bit_ops: true,
+            mesa_simdgroup_matrix: self.screen.caps().simdgroup_matrix && self.subgroups_supported(),
             fp16: self.fp16_supported(),
             fp64: self.fp64_supported(),
             int64: self.int64_supported(),
