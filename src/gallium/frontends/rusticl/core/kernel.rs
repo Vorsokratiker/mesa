@@ -2035,7 +2035,9 @@ impl Kernel {
             ctx.bind_shader_images(iviews);
             ctx.set_global_binding(resources, &mut globals);
 
-            ctx.memory_barrier(read_barriers);
+            if ctx.in_order {
+                ctx.memory_barrier(read_barriers);
+            }
 
             for z in 0..grid[2].div_ceil(hw_max_grid[2]) {
                 for y in 0..grid[1].div_ceil(hw_max_grid[1]) {
@@ -2068,7 +2070,9 @@ impl Kernel {
                 }
             }
 
-            ctx.memory_barrier(write_barriers);
+            if ctx.in_order {
+                ctx.memory_barrier(write_barriers);
+            }
             ctx.clear_global_binding(globals.len() as u32);
 
             if let Some(printf_buf) = &printf_buf {

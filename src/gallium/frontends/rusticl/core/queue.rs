@@ -58,6 +58,8 @@ impl Drop for CSOWrapper<'_> {
 pub struct QueueContext<'a> {
     pub ctx: &'a PipeContext,
     pub dev: &'static Device,
+    /// Commands depend on the ones before them without an explicit barrier or event.
+    pub in_order: bool,
 }
 
 // This should go once we moved all state tracking into QueueContext
@@ -217,10 +219,15 @@ struct SendableQueueContext {
     // need to use ManuallyDrop so we can recycle the context without cloning
     ctx: ManuallyDrop<PipeContext>,
     dev: &'static Device,
+    in_order: bool,
 }
 
 impl SendableQueueContext {
-    fn new(device: &'static Device, prio: cl_queue_priority_khr) -> CLResult<Self> {
+    fn new(
+        device: &'static Device,
+        prio: cl_queue_priority_khr,
+        in_order: bool,
+    ) -> CLResult<Self> {
         let prio = if prio & CL_QUEUE_PRIORITY_HIGH_KHR != 0 {
             PipeContextPrio::High
         } else if prio & CL_QUEUE_PRIORITY_MED_KHR != 0 {
@@ -232,6 +239,7 @@ impl SendableQueueContext {
         Ok(Self {
             ctx: ManuallyDrop::new(device.create_context(prio).ok_or(CL_OUT_OF_HOST_MEMORY)?),
             dev: device,
+            in_order: in_order,
         })
     }
 
@@ -240,6 +248,7 @@ impl SendableQueueContext {
         QueueContext {
             ctx: &self.ctx,
             dev: self.dev,
+            in_order: self.in_order,
         }
     }
 }
@@ -284,6 +293,10 @@ impl QueueEvent {
 
     fn deps(&self) -> &[Arc<Event>] {
         &self.0.deps
+    }
+
+    fn is_barrier(&self) -> bool {
+        self.0.cmd_type == CL_COMMAND_BARRIER
     }
 
     fn into_inner(self) -> Arc<Event> {
@@ -385,7 +398,8 @@ impl Queue {
 
         // we assume that memory allocation is the only possible failure. Any other failure reason
         // should be detected earlier (e.g.: checking for CAPs).
-        let ctx = SendableQueueContext::new(device, prio)?;
+        let in_order = props & cl_command_queue_properties::from(CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) == 0;
+        let ctx = SendableQueueContext::new(device, prio, in_order)?;
         let (tx_q, rx_t) = mpsc::channel::<Vec<Arc<Event>>>();
         let (tx_q2, rx_t2) = mpsc::channel();
         Ok(Arc::new(Self {
@@ -463,6 +477,12 @@ impl Queue {
                                 // If a dependency failed, fail this event as well.
                                 e.set_user_status(last_err);
                                 continue;
+                            }
+
+                            // Out-of-order queues still execute commands in order, but launches only
+                            // wait for each other at barriers and event dependencies.
+                            if !ctx.in_order && (e.is_barrier() || !e.deps().is_empty()) {
+                                ctx.memory_barrier(PIPE_BARRIER_ALL);
                             }
 
                             // if there is an execution error don't bother signaling it as the  context

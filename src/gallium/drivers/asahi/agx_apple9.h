@@ -437,6 +437,7 @@ bool agx_apple9_emit_direct_dispatch(
  */
 #define AGX_APPLE9_CDM_BARRIER_FULL   0x600fffffu
 #define AGX_APPLE9_CDM_BARRIER_BUFFER 0x60000160u
+#define AGX_APPLE9_CDM_BARRIER_NONE   0x60000000u
 uint32_t agx_apple9_cdm_buffer_barrier(void);
 
 bool agx_apple9_emit_indirect_dispatch(

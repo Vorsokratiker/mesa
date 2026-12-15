@@ -4101,6 +4101,13 @@ agx_apple9_launch_compute(struct agx_batch *batch, struct agx_grid grid,
                          uint64_t group_counts)
 {
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
+
+   /* Internal dispatches (copies, fills) depend on everything before them. */
+   if (batch->apple9_cdm_barrier) {
+      *batch->apple9_cdm_barrier = AGX_APPLE9_CDM_BARRIER_FULL;
+      batch->apple9_cdm_barrier = NULL;
+   }
+
    struct agx_apple9_compute_geometry geometry = {
       .mode = grid.mode == AGX_CDM_MODE_DIRECT
                  ? AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT
@@ -8052,7 +8059,9 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       if (buffers_only) {
          /* The barrier is the last word of both record layouts. */
          batch->apple9_cdm_barrier = (uint32_t *)batch->cdm.current - 1;
-         *batch->apple9_cdm_barrier = agx_apple9_cdm_buffer_barrier();
+         /* agx_memory_barrier makes it wait. Without a barrier from the frontend
+          * the next dispatch may run at the same time. */
+         *batch->apple9_cdm_barrier = AGX_APPLE9_CDM_BARRIER_NONE;
       } else if (batch->apple9_cdm_barrier) {
          /* This dispatch can read earlier writes through the texture unit. */
          *batch->apple9_cdm_barrier = AGX_APPLE9_CDM_BARRIER_FULL;

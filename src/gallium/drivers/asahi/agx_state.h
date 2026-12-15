@@ -472,7 +472,7 @@ struct agx_batch {
    bool incoherent_writes;
 
    /* Barrier word of the last Apple9 dispatch if it is not the full barrier.
-    * Made full when the stream ends. */
+    * agx_memory_barrier sets the wait, the end of the stream makes it full. */
    uint32_t *apple9_cdm_barrier;
 
    /* A tiling read depends on a GPU writer, or a tiling write may

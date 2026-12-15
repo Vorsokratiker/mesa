@@ -1284,8 +1284,8 @@ agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
    struct agx_context *ctx = agx_context(pctx);
    struct agx_device *dev = agx_device(pctx->screen);
 
-   /* G15: every dispatch record of a compute stream ends in the full CDM
-    * barrier (0x600fffff), so dependent dispatches of one compute batch are
+   /* G15: every dispatch record of a compute stream ends in a CDM barrier (in
+    * compute-only contexts it is enabled here), so dependent dispatches of one compute batch are
     * already ordered and see each other's writes. Readers outside the batch
     * (renders, the CPU) still wait for it through the writer tracking. Keep
     * the batch open: one job instead of one per dispatch.
@@ -1301,8 +1301,11 @@ agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
    foreach_active(ctx, i) {
       struct agx_batch *batch = &ctx->batches.slots[i];
 
-      if (g15 && agx_batch_is_compute(batch))
+      if (g15 && agx_batch_is_compute(batch)) {
+         if (batch->apple9_cdm_barrier)
+            *batch->apple9_cdm_barrier = agx_apple9_cdm_buffer_barrier();
          continue;
+      }
 
       if (batch->incoherent_writes)
          agx_flush_batch_for_reason(ctx, batch, "Memory barrier");
