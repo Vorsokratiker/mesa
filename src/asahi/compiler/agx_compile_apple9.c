@@ -27,6 +27,9 @@
 /* Native one-instruction subgroup reductions and scans (32-bit, whole
  * subgroup). ASAHI_G15_NATIVE_REDUCE=0 keeps the unrolled broadcast form. */
 DEBUG_GET_ONCE_BOOL_OPTION(apple9_native_reduce, "ASAHI_G15_NATIVE_REDUCE", true)
+/* ASAHI_G15_GLOBAL_INDEX=0: compute the full 64-bit address of every global
+ * access instead of using the instructions' index operand. */
+DEBUG_GET_ONCE_BOOL_OPTION(apple9_global_index, "ASAHI_G15_GLOBAL_INDEX", true)
 
 static int
 apple9_native_subgroup_kind(const nir_intrinsic_instr *intr)
@@ -859,6 +862,8 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
              op == nir_intrinsic_store_ssbo ||
              op == nir_intrinsic_load_global_2x32 ||
              op == nir_intrinsic_store_global_2x32 ||
+             op == nir_intrinsic_load_global_index_2x32_agx ||
+             op == nir_intrinsic_store_global_index_2x32_agx ||
              op == nir_intrinsic_global_atomic_2x32 ||
              op == nir_intrinsic_global_atomic_swap_2x32 ||
              op == nir_intrinsic_ssbo_atomic ||
@@ -2309,7 +2314,9 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                   nir_def_as_intrinsic(scalar.def)->intrinsic ==
                      nir_intrinsic_load_ubo ||
                   nir_def_as_intrinsic(scalar.def)->intrinsic ==
-                     nir_intrinsic_load_global_2x32)) {
+                     nir_intrinsic_load_global_2x32 ||
+                  nir_def_as_intrinsic(scalar.def)->intrinsic ==
+                     nir_intrinsic_load_global_index_2x32_agx)) {
          struct apple9_scalar_load *load = NULL;
          for (unsigned i = 0; i < lower->load_count; ++i) {
             if (&lower->loads[i].intr->def == scalar.def &&
@@ -3005,6 +3012,7 @@ apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
 
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          map->writes_global |= intr->intrinsic == nir_intrinsic_store_global_2x32 ||
+                               intr->intrinsic == nir_intrinsic_store_global_index_2x32_agx ||
                                apple9_is_global_atomic(intr->intrinsic);
          if (intr->intrinsic != nir_intrinsic_load_ssbo &&
              intr->intrinsic != nir_intrinsic_load_ubo &&
@@ -3186,6 +3194,8 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
              intr->intrinsic != nir_intrinsic_store_ssbo &&
              intr->intrinsic != nir_intrinsic_load_global_2x32 &&
              intr->intrinsic != nir_intrinsic_store_global_2x32 &&
+             intr->intrinsic != nir_intrinsic_load_global_index_2x32_agx &&
+             intr->intrinsic != nir_intrinsic_store_global_index_2x32_agx &&
              !apple9_is_buffer_atomic(intr->intrinsic))
             continue;
          const bool atomic = apple9_is_buffer_atomic(intr->intrinsic);
@@ -3194,11 +3204,15 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
             return false;
          }
 
-         const bool global = intr->intrinsic == nir_intrinsic_load_global_2x32 ||
+         const bool indexed = intr->intrinsic == nir_intrinsic_load_global_index_2x32_agx ||
+                              intr->intrinsic == nir_intrinsic_store_global_index_2x32_agx;
+         const bool global = indexed ||
+                             intr->intrinsic == nir_intrinsic_load_global_2x32 ||
                              intr->intrinsic == nir_intrinsic_store_global_2x32 ||
                              apple9_is_global_atomic(intr->intrinsic);
          const bool load = intr->intrinsic != nir_intrinsic_store_ssbo &&
-                           intr->intrinsic != nir_intrinsic_store_global_2x32 && !atomic;
+                           intr->intrinsic != nir_intrinsic_store_global_2x32 &&
+                           intr->intrinsic != nir_intrinsic_store_global_index_2x32_agx && !atomic;
          nir_def *address = global ? intr->src[load || atomic ? 0 : 1].ssa : NULL;
          if (address && (address->bit_size != 32 || address->num_components != 2)) {
             *reason = "Apple9 global access requires a 64-bit address pair";
@@ -3216,7 +3230,11 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
                                            : intr->src[0].ssa->bit_size;
          const unsigned components = atomic ? 1 : load ? intr->def.num_components
                                                        : intr->src[0].ssa->num_components;
-         if (!(atomic ? apple9_element_index(intr, offset, bit_size / 8, components,
+         if (indexed) {
+            index = apple9_chase_trivial(nir_get_scalar(intr->src[load ? 1 : 2].ssa, 0));
+            index_shift = nir_intrinsic_offset_shift(intr);
+            byte_offset = nir_intrinsic_base(intr);
+         } else if (!(atomic ? apple9_element_index(intr, offset, bit_size / 8, components,
                                               &index, &index_scale, &index_add)
                       : apple9_memory_address(nir, intr, offset, bit_size / 8, components,
                                               &index, &index_shift, &byte_offset))) {
@@ -4041,7 +4059,8 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             continue;
          }
          if (intr->intrinsic == nir_intrinsic_store_ssbo ||
-             intr->intrinsic == nir_intrinsic_store_global_2x32) {
+             intr->intrinsic == nir_intrinsic_store_global_2x32 ||
+             intr->intrinsic == nir_intrinsic_store_global_index_2x32_agx) {
             struct apple9_buffer_store *store = apple9_find_store(stores, intr);
             if (store == NULL ||
                 !apple9_lower_buffer_store_operands(lower, store) ||
@@ -4564,6 +4583,136 @@ apple9_emit_cf_list(struct apple9_dag_lower *lower,
    return true;
 }
 
+/* Match scale * extend64(index). Scales above 16 bytes stay in the base.
+ * The outputs are written only on a match. */
+static bool
+apple9_match_scaled_index(nir_scalar term, nir_scalar *index, unsigned *shift, bool *is_signed)
+{
+   unsigned amount_log2 = 0;
+   if (!nir_scalar_is_alu(term))
+      return false;
+   nir_op op = nir_scalar_alu_op(term);
+   if (op == nir_op_ishl || op == nir_op_imul || op == nir_op_amul) {
+      nir_scalar amount = nir_scalar_chase_alu_src(term, 1);
+      if (!nir_scalar_is_const(amount))
+         return false;
+      uint64_t value = nir_scalar_as_uint(amount);
+      if (op != nir_op_ishl) {
+         if (!util_is_power_of_two_nonzero64(value))
+            return false;
+         value = util_logbase2_64(value);
+      }
+      if (value > 4)
+         return false;
+      amount_log2 = value;
+      term = nir_scalar_chase_alu_src(term, 0);
+      if (!nir_scalar_is_alu(term))
+         return false;
+      op = nir_scalar_alu_op(term);
+   }
+   if (op != nir_op_u2u64 && op != nir_op_i2i64)
+      return false;
+   nir_scalar source = nir_scalar_chase_alu_src(term, 0);
+   if (source.def->bit_size != 8 && source.def->bit_size != 16 &&
+       source.def->bit_size != 32)
+      return false;
+   *is_signed = op == nir_op_i2i64;
+   *index = source;
+   *shift = amount_log2;
+   return true;
+}
+
+/* Split a 64-bit address into base + (zext(index) << shift) + offset, the
+ * form of the device load and store instructions. Without this, each access
+ * computes its full address: 8 to 12 instructions. */
+static bool
+apple9_lower_global_indexed(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   bool load = intr->intrinsic != nir_intrinsic_store_global;
+   nir_src *address = &intr->src[load ? 0 : 1];
+   unsigned components = load ? intr->def.num_components : intr->src[0].ssa->num_components;
+   unsigned bit_size = load ? intr->def.bit_size : intr->src[0].ssa->bit_size;
+   int64_t max_offset = INT16_MAX - (int64_t)(components - 1) * (bit_size / 8);
+
+   nir_scalar base = nir_get_scalar(address->ssa, 0), index = {0};
+   unsigned shift = 0;
+   int64_t offset = 0;
+   bool is_signed = false;
+   for (unsigned depth = 0; depth < 8; ++depth) {
+      base = nir_scalar_chase_movs(base);
+      if (!nir_scalar_is_alu(base) || nir_scalar_alu_op(base) != nir_op_iadd)
+         break;
+      bool peeled = false;
+      for (unsigned s = 0; s < 2 && !peeled; ++s) {
+         nir_scalar term = nir_scalar_chase_alu_src(base, s);
+         nir_scalar other = nir_scalar_chase_alu_src(base, 1 - s);
+         if (nir_scalar_is_const(term)) {
+            int64_t total = offset + (int64_t)nir_scalar_as_uint(term);
+            if (total < 0 || total > max_offset)
+               continue;
+            offset = total;
+            peeled = true;
+         } else if (!index.def &&
+                    apple9_match_scaled_index(term, &index, &shift, &is_signed)) {
+            peeled = true;
+         } else {
+            continue;
+         }
+         base = other;
+      }
+      if (!peeled)
+         break;
+   }
+   if (!index.def && !offset)
+      return false;
+
+   nir_def *index_def;
+   /* Next to its definition, the base can be shared between accesses and stay
+    * out of loops. */
+   b->cursor = nir_after_instr_and_phis(nir_def_instr(base.def));
+   nir_def *base_def = nir_channel(b, base.def, base.comp);
+   if (index.def) {
+      bool may_be_negative = false;
+      if (is_signed) {
+         struct hash_table *bounds = _mesa_pointer_hash_table_create(NULL);
+         may_be_negative = !bounds ||
+            nir_unsigned_upper_bound(b->shader, bounds, index) >
+               BITFIELD_MASK(index.def->bit_size - 1);
+         _mesa_hash_table_destroy(bounds, NULL);
+      }
+      /* sext(i) = zext(i ^ 2^31) - 2^31 */
+      if (may_be_negative)
+         base_def = nir_iadd_imm(b, base_def, -(int64_t)((uint64_t)1 << (31 + shift)));
+      nir_def *pair = nir_unpack_64_2x32(b, base_def);
+      b->cursor = nir_before_instr(&intr->instr);
+      index_def = nir_channel(b, index.def, index.comp);
+      index_def = is_signed ? nir_i2i32(b, index_def) : nir_u2u32(b, index_def);
+      if (may_be_negative)
+         index_def = nir_ixor(b, index_def, nir_imm_int(b, INT32_MIN));
+      base_def = pair;
+   } else {
+      base_def = nir_unpack_64_2x32(b, base_def);
+      b->cursor = nir_before_instr(&intr->instr);
+      index_def = nir_imm_int(b, 0);
+   }
+
+   if (load) {
+      nir_def *value = nir_load_global_index_2x32_agx(
+         b, components, bit_size, base_def, index_def, .base = offset,
+         .access = nir_intrinsic_access(intr), .align_mul = nir_intrinsic_align_mul(intr),
+         .align_offset = nir_intrinsic_align_offset(intr), .offset_shift = shift);
+      nir_def_rewrite_uses(&intr->def, value);
+   } else {
+      nir_store_global_index_2x32_agx(
+         b, intr->src[0].ssa, base_def, index_def, .base = offset,
+         .write_mask = nir_intrinsic_write_mask(intr),
+         .access = nir_intrinsic_access(intr), .align_mul = nir_intrinsic_align_mul(intr),
+         .align_offset = nir_intrinsic_align_offset(intr), .offset_shift = shift);
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 static bool
 apple9_lower_global_address_pair(nir_builder *b, nir_intrinsic_instr *intr,
                                 UNUSED void *data)
@@ -4575,6 +4724,9 @@ apple9_lower_global_address_pair(nir_builder *b, nir_intrinsic_instr *intr,
                  intr->intrinsic == nir_intrinsic_global_atomic_swap;
    if (!load && !store && !atomic)
       return false;
+   if (!atomic && debug_get_option_apple9_global_index() &&
+       apple9_lower_global_indexed(b, intr))
+      return true;
    b->cursor = nir_before_instr(&intr->instr);
    nir_intrinsic_op op = load ? nir_intrinsic_load_global_2x32
                              : nir_intrinsic_store_global_2x32;
@@ -5140,7 +5292,9 @@ apple9_prepare_dag(nir_shader *nir)
    nir_opt_cse(nir);
    nir_opt_dce(nir);
    const nir_load_store_vectorize_options vector_options = {
-      .modes = nir_var_mem_ubo | nir_var_mem_ssbo,
+      /* OpenCL: vloadN arrives as N scalar loads. */
+      .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_global |
+               nir_var_mem_constant,
       .callback = agx_mem_vectorize_cb,
    };
    nir_opt_load_store_vectorize(nir, &vector_options);
