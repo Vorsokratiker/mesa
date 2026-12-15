@@ -4642,6 +4642,9 @@ apple9_float_alu_width(const nir_instr *instr, void *data)
    case nir_op_ishr: case nir_op_ushr:
    case nir_op_idiv: case nir_op_udiv: case nir_op_irem: case nir_op_imod:
    case nir_op_umod:
+   /* The shift count wraps at the narrow width (rotate), the high product
+    * starts there. */
+   case nir_op_ishl: case nir_op_imul_high: case nir_op_umul_high:
       return alu->src[0].src.ssa->bit_size < 32 ? 32 : 0;
    default:
       break;
@@ -5076,6 +5079,8 @@ apple9_legalize_buffer_accesses(nir_shader *nir)
    memory_alu_options.lower_ufind_msb = false;
    memory_alu_options.lower_ifind_msb = true;
    memory_alu_options.lower_find_lsb = true;
+   memory_alu_options.lower_bitfield_extract = true;
+   memory_alu_options.has_bfe = false;
    memory_alu_options.lower_usub_sat = true;
    memory_alu_options.lower_pack_unorm_2x16 = false;
    memory_alu_options.lower_pack_unorm_4x8 = false;
@@ -6029,6 +6034,9 @@ apple9_lower_idiv(nir_shader *nir)
       alu_options.lower_extract_word = true;
       alu_options.lower_iabs = true;
       alu_options.has_fcanonicalize = false;
+      /* No bitfield instructions, see apple9_opt_algebraic. */
+      alu_options.lower_bitfield_extract = true;
+      alu_options.has_bfe = false;
       nir->options = &alu_options;
       nir_lower_alu(nir);
       apple9_opt_algebraic(nir);
