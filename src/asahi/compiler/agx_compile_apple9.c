@@ -5266,6 +5266,63 @@ apple9_legalize_buffer_accesses(nir_shader *nir)
    nir->options = saved_options;
 }
 
+/* OpenCL C indexes with 64-bit size_t, so the address of a __local access is
+ * i2i32(i + 1) << 2 with a 64-bit addition. The low half of these operations
+ * depends only on the low halves of the sources: truncate the sources instead,
+ * so that neighbouring accesses differ by a visible constant. */
+static bool
+apple9_narrow_truncation(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if ((alu->op != nir_op_i2i32 && alu->op != nir_op_u2u32) ||
+       alu->def.num_components != 1 || nir_src_bit_size(alu->src[0].src) != 64)
+      return false;
+
+   nir_scalar src = nir_scalar_chase_movs(nir_get_scalar(&alu->def, 0));
+   src = nir_scalar_chase_alu_src(src, 0);
+   src = nir_scalar_chase_movs(src);
+   if (!nir_scalar_is_alu(src))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(src);
+   unsigned sources = 2;
+   switch (op) {
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+      break;
+   case nir_op_ishl: {
+      nir_scalar shift = nir_scalar_chase_alu_src(src, 1);
+      if (!nir_scalar_is_const(shift) || (nir_scalar_as_uint(shift) & 63) >= 32)
+         return false;
+      sources = 1;
+      break;
+   }
+   case nir_op_i2i64:
+   case nir_op_u2u64: {
+      nir_scalar narrow = nir_scalar_chase_alu_src(src, 0);
+      if (narrow.def->bit_size != 32)
+         return false;
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def_replace(&alu->def, nir_mov_scalar(b, narrow));
+      return true;
+   }
+   default:
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *x[2];
+   for (unsigned i = 0; i < sources; i++)
+      x[i] = nir_u2u32(b, nir_mov_scalar(b, nir_scalar_chase_alu_src(src, i)));
+   if (op == nir_op_ishl)
+      x[1] = nir_imm_int(b, nir_scalar_as_uint(nir_scalar_chase_alu_src(src, 1)) & 63);
+   nir_def_replace(&alu->def, nir_build_alu2(b, op, x[0], x[1]));
+   return true;
+}
+
 static bool
 apple9_shared_vectorize_cb(unsigned align_mul, unsigned align_offset,
                            unsigned bit_size, unsigned num_components,
@@ -5299,6 +5356,15 @@ apple9_prepare_dag(nir_shader *nir)
    };
    nir_opt_load_store_vectorize(nir, &vector_options);
    if (agx_apple9_shared_vec_max() >= 2 || agx_apple9_shared_store_vec_max() >= 2) {
+      /* Each round moves the truncations one operation up. */
+      while (nir->info.shared_size &&
+             nir_shader_alu_pass(nir, apple9_narrow_truncation,
+                                 nir_metadata_control_flow, NULL)) {
+         nir_opt_copy_prop(nir);
+         nir_opt_constant_folding(nir);
+         nir_opt_cse(nir);
+         nir_opt_dce(nir);
+      }
       const nir_load_store_vectorize_options shared_options = {
          .modes = nir_var_mem_shared,
          .callback = apple9_shared_vectorize_cb,
