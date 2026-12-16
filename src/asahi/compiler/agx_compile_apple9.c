@@ -3883,13 +3883,15 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             if (subgroup_exec)
                scope = SCOPE_NONE;
             if ((scope != SCOPE_NONE && scope != SCOPE_WORKGROUP) ||
-                (modes & ~(nir_var_mem_shared | nir_var_mem_global | nir_var_mem_ssbo)) ||
-                (scope == SCOPE_NONE && (modes & nir_var_mem_shared) &&
-                 !subgroup_exec)) {
+                (modes & ~(nir_var_mem_shared | nir_var_mem_global | nir_var_mem_ssbo))) {
                lower->reason = "Apple9 barrier scope or memory class is unsupported";
                return false;
             }
-            if ((modes & (nir_var_mem_global | nir_var_mem_ssbo)) &&
+            /* A fence on shared memory alone (mem_fence) still has to keep the
+             * scheduler from moving accesses across it. */
+            const bool shared_fence = scope == SCOPE_NONE && !subgroup_exec &&
+                                      (modes & nir_var_mem_shared);
+            if (((modes & (nir_var_mem_global | nir_var_mem_ssbo)) || shared_fence) &&
                 !agx_apple9_vir_emit_side_effect(&lower->program,
                    AGX_APPLE9_VIR_DEVICE_FENCE,
                    AGX_APPLE9_ENC_DEVICE_FENCE, NULL, 0, 0))
