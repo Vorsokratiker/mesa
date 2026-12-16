@@ -100,6 +100,8 @@ apple9_schedule_resources(const agx_instr *I, uint32_t *reads, uint32_t *writes)
    case AGX_APPLE9_VIR_PRIVATE_LOAD:
    case AGX_APPLE9_VIR_SHARED_LOAD:
       *reads |= APPLE9_SCHED_MEMORY;
+      if (ins->memory_volatile)
+         *writes |= APPLE9_SCHED_MEMORY;
       return;
    case AGX_APPLE9_VIR_DEVICE_STORE:
    case AGX_APPLE9_VIR_PRIVATE_STORE:

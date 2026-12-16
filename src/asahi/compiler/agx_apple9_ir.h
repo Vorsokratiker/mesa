@@ -348,6 +348,8 @@ struct agx_apple9_vir_instr {
    uint8_t tile_sample_mask;
    enum agx_apple9_atomic_op atomic_op;
    bool atomic_discard;
+   /* A volatile load keeps its place among all other memory accesses. */
+   bool memory_volatile;
    uint8_t texture_index, sampler_index;
    uint32_t src[AGX_APPLE9_MAX_VIR_SRCS];
    uint8_t texture_dimension;
