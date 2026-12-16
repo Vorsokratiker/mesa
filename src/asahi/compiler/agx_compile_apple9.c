@@ -855,6 +855,8 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
              op == nir_intrinsic_store_scratch ||
              op == nir_intrinsic_load_shared ||
              op == nir_intrinsic_store_shared ||
+             op == nir_intrinsic_shared_atomic ||
+             op == nir_intrinsic_shared_atomic_swap ||
              op == nir_intrinsic_barrier ||
              op == nir_intrinsic_load_ssbo || op == nir_intrinsic_load_ubo ||
              op == nir_intrinsic_load_preamble ||
@@ -2380,6 +2382,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                lower->program.instructions[lower->program.instruction_count - 1];
             memory->memory_index_shift = load->index_shift;
             memory->memory_offset = load->byte_offset;
+            memory->memory_volatile =
+               nir_intrinsic_access(load->intr) & ACCESS_VOLATILE;
             if (address != AGX_APPLE9_VREG_INVALID &&
                 !agx_apple9_vir_set_load_address(&lower->program, base,
                                                  address))
@@ -2405,6 +2409,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             memory->memory_bits = load->bit_size;
             memory->memory_index_shift = load->index_shift;
             memory->memory_offset = load->byte_offset + load->component * (load->bit_size / 8);
+            memory->memory_volatile =
+               nir_intrinsic_access(load->intr) & ACCESS_VOLATILE;
          }
          uint8_t flags = apple9_current_load_flags(lower);
          if (value == AGX_APPLE9_VREG_INVALID ||
@@ -3199,11 +3205,6 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
              !apple9_is_buffer_atomic(intr->intrinsic))
             continue;
          const bool atomic = apple9_is_buffer_atomic(intr->intrinsic);
-         if (!atomic && (nir_intrinsic_access(intr) & ACCESS_VOLATILE)) {
-            *reason = "Apple9 SSBO compiler rejects volatile access";
-            return false;
-         }
-
          const bool indexed = intr->intrinsic == nir_intrinsic_load_global_index_2x32_agx ||
                               intr->intrinsic == nir_intrinsic_store_global_index_2x32_agx;
          const bool global = indexed ||
@@ -3430,6 +3431,55 @@ apple9_emit_buffer_store(struct apple9_dag_lower *lower,
    memory->memory_offset = store->byte_offset;
    return address == AGX_APPLE9_VREG_INVALID ||
           agx_apple9_vir_set_device_store_address(&lower->program, address);
+}
+
+static bool
+apple9_emit_shared_atomic(struct apple9_dag_lower *lower,
+                          nir_intrinsic_instr *intr)
+{
+   const bool swap = intr->intrinsic == nir_intrinsic_shared_atomic_swap;
+   enum agx_apple9_atomic_op op;
+   if (lower->shared_argument == UINT_MAX || intr->def.bit_size != 32 ||
+       intr->def.num_components != 1 ||
+       !apple9_atomic_op(nir_intrinsic_atomic_op(intr), &op)) {
+      lower->reason = "Apple9 supports scalar 32-bit shared atomics";
+      return false;
+   }
+
+   unsigned words;
+   uint32_t index = apple9_shared_index(lower, nir_get_scalar(intr->src[0].ssa, 0),
+                                        nir_intrinsic_base(intr), 8191, &words);
+   if (index == AGX_APPLE9_VREG_INVALID)
+      return false;
+   const struct agx_apple9_vir_instr *address =
+      agx_apple9_definition(&lower->program, index);
+   const bool constant = address && address->op == AGX_APPLE9_VIR_IMM &&
+                         address->immediate == 0;
+
+   /* Compare-exchange takes the adjacent pair [new value, compare value]. */
+   uint32_t sources[3];
+   const unsigned n = swap ? 2 : 1;
+   for (unsigned c = 0; c < n; ++c) {
+      sources[c] = apple9_lower_dag_scalar(lower,
+         nir_get_scalar(intr->src[swap ? 2 - c : 1].ssa, 0));
+      if (sources[c] == AGX_APPLE9_VREG_INVALID)
+         return false;
+   }
+   sources[n] = index;
+   uint32_t value = apple9_dag_emit(lower, AGX_APPLE9_VIR_SHARED_ATOMIC,
+      AGX_APPLE9_ENC_SHARED_ATOMIC, sources, constant ? n : n + 1,
+      lower->argument_base + lower->shared_argument);
+   if (value == AGX_APPLE9_VREG_INVALID)
+      return false;
+   struct agx_apple9_vir_instr *ins =
+      lower->program.instructions[lower->program.instruction_count - 1];
+   ins->memory_bits = 32;
+   ins->memory_components = n;
+   ins->memory_offset = words;
+   ins->atomic_op = op;
+   ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+   lower->ssa_to_vreg[intr->def.index * 4] = value;
+   return true;
 }
 
 static bool
@@ -4067,6 +4117,15 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                 !apple9_emit_buffer_store(lower, store)) {
                if (lower->reason == NULL)
                   lower->reason = "could not emit an Apple9 VIR device store";
+               return false;
+            }
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_shared_atomic ||
+             intr->intrinsic == nir_intrinsic_shared_atomic_swap) {
+            if (!apple9_emit_shared_atomic(lower, intr)) {
+               if (lower->reason == NULL)
+                  lower->reason = "could not emit an Apple9 shared atomic";
                return false;
             }
             continue;

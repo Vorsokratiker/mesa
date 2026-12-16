@@ -104,6 +104,7 @@ apple9_schedule_resources(const agx_instr *I, uint32_t *reads, uint32_t *writes)
    case AGX_APPLE9_VIR_DEVICE_STORE:
    case AGX_APPLE9_VIR_PRIVATE_STORE:
    case AGX_APPLE9_VIR_SHARED_STORE:
+   case AGX_APPLE9_VIR_SHARED_ATOMIC:
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
    case AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT:
    case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
@@ -151,6 +152,7 @@ apple9_dependency_delay(const struct agx_apple9_vir_instr *I)
    case AGX_APPLE9_VIR_PRIVATE_LOAD:
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
+   case AGX_APPLE9_VIR_SHARED_ATOMIC:
    case AGX_APPLE9_VIR_SPILL_LOAD:
       return 16;
    case AGX_APPLE9_VIR_FRCP:
@@ -188,7 +190,8 @@ apple9_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
 {
    if (ins->op == AGX_APPLE9_VIR_MATRIX_FMA)
       return 2;
-   if (ins->op == AGX_APPLE9_VIR_SHARED_STORE && source == 0)
+   if ((ins->op == AGX_APPLE9_VIR_SHARED_STORE ||
+        ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC) && source == 0)
       return MAX2(ins->memory_components, 1);
    if ((ins->op == AGX_APPLE9_VIR_DEVICE_STORE ||
         ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) && source == 0)
@@ -211,6 +214,9 @@ apple9_source_constraint(const struct agx_apple9_vir_instr *ins, unsigned source
          AGX_APPLE9_OPERAND_SRC2};
       return agx_apple9_find_operand(ins->encoding, roles[source / 2]);
    }
+   if (ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC)
+      return agx_apple9_find_operand(ins->encoding,
+         source ? AGX_APPLE9_OPERAND_INDEX : AGX_APPLE9_OPERAND_ATOMIC_DATA);
    if (ins->op == AGX_APPLE9_VIR_SHARED_STORE)
       return agx_apple9_find_operand(ins->encoding,
          source ? AGX_APPLE9_OPERAND_SRC1 : AGX_APPLE9_OPERAND_SRC0);
@@ -524,7 +530,8 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
          s += width;
       }
       bool pure = components && !pub && !ins->publication_handoff &&
-                  ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC;
+                  ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC &&
+                  ins->op != AGX_APPLE9_VIR_SHARED_ATOMIC;
       agx_instr *common =
          agx_alloc_instr(&b,
                          ins->op == AGX_APPLE9_VIR_COLLECT ? AGX_OPCODE_COLLECT
@@ -694,7 +701,8 @@ apple9_physical_selected(struct apple9_shared_ra *ra,
        * borrowed publication. Consume them into the reserved copy temporary. */
       ins.dest = COPY_REG;
    } else if (dead_dest) {
-      assert(ins.op == AGX_APPLE9_VIR_DEVICE_ATOMIC);
+      assert(ins.op == AGX_APPLE9_VIR_DEVICE_ATOMIC ||
+             ins.op == AGX_APPLE9_VIR_SHARED_ATOMIC);
       ins.atomic_discard = true;
       ins.dest_components = 0;
       ins.dest = AGX_APPLE9_VREG_INVALID;
@@ -796,6 +804,7 @@ apple9_async(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_SPILL_STORE:
       return true;
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
+   case AGX_APPLE9_VIR_SHARED_ATOMIC:
       return !ins->atomic_discard;
    default:
       return false;
@@ -978,8 +987,15 @@ apple9_pending_hazard(const struct agx_apple9_vir_instr *ins,
    if (ins->op == AGX_APPLE9_VIR_PRIVATE_STORE &&
        producer->op == AGX_APPLE9_VIR_PRIVATE_LOAD)
       return true;
-   if (ins->op == AGX_APPLE9_VIR_SHARED_STORE &&
+   if ((ins->op == AGX_APPLE9_VIR_SHARED_STORE ||
+        ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC) &&
        producer->op == AGX_APPLE9_VIR_SHARED_LOAD)
+      return true;
+   /* An atomic writes, so every later access waits for its result. */
+   if ((ins->op == AGX_APPLE9_VIR_SHARED_LOAD ||
+        ins->op == AGX_APPLE9_VIR_SHARED_STORE ||
+        ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC) &&
+       producer->op == AGX_APPLE9_VIR_SHARED_ATOMIC)
       return true;
    /* This compound encoding contains a fixed slot-1 publication and wait. */
    return ins->encoding == AGX_APPLE9_ENC_BLOCK_IMAGE_STORE &&

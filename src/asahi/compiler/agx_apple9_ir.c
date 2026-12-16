@@ -1762,6 +1762,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
 
       if (instruction->op == AGX_APPLE9_VIR_SHARED_STORE ||
           instruction->op == AGX_APPLE9_VIR_SHARED_LOAD ||
+          instruction->op == AGX_APPLE9_VIR_SHARED_ATOMIC ||
           instruction->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
           instruction->op == AGX_APPLE9_VIR_PRIVATE_STORE) {
          struct agx_apple9_packed_instruction packed;
@@ -2432,6 +2433,24 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
          continue;
       }
 
+      if (instruction->op == AGX_APPLE9_VIR_SHARED_ATOMIC) {
+         /* Data (compare-exchange: a pair), then the optional index. */
+         const unsigned n = instruction->memory_components;
+         if (n < 1 || n > 2 || instruction->nr_srcs < n ||
+             instruction->nr_srcs > n + 1)
+            goto invalid;
+         for (unsigned s = 0; s < instruction->nr_srcs; ++s) {
+            const uint32_t value = instruction->src[s];
+            if (value >= program->value_count)
+               goto invalid;
+            const uint8_t maximum = s < n ? 63 - (n - 1) + s : 63;
+            if (program->max_phys[value] == AGX_APPLE9_PHYS_INVALID ||
+                maximum < program->max_phys[value])
+               program->max_phys[value] = maximum;
+         }
+         continue;
+      }
+
       if (instruction->op == AGX_APPLE9_VIR_SHARED_STORE &&
           instruction->memory_components > 1) {
          /* Data tuple, then the index. */
@@ -2842,6 +2861,7 @@ agx_apple9_allocate_vir(struct agx_apple9_vir_program *program,
              instruction->op != AGX_APPLE9_VIR_SPILL_STORE &&
              instruction->op != AGX_APPLE9_VIR_DEVICE_ATOMIC &&
              instruction->op != AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT &&
+             instruction->op != AGX_APPLE9_VIR_SHARED_ATOMIC &&
              instruction->op != AGX_APPLE9_VIR_PHI_SRC &&
              !apple9_vir_is_control_side_effect(instruction->op) &&
              !apple9_vir_is_graphics_output(instruction->op)) {
@@ -3389,7 +3409,8 @@ apple9_vir_is_async(const struct agx_apple9_vir_instr *ins)
 {
    return apple9_vir_is_pending_load(ins->op) ||
           ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
-          (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !ins->atomic_discard);
+          ((ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC ||
+            ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC) && !ins->atomic_discard);
 }
 
 static bool
@@ -6128,6 +6149,36 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
             2, 9, ((offset & 3) << 6) | 3, (offset >> 2) & 0xff,
             0x60 | (offset >> 10)};
          packed_init(packed, bytes, sizeof(bytes));
+      }
+      return true;
+   }
+   case AGX_APPLE9_VIR_SHARED_ATOMIC: {
+      /* src: the data register (compare-exchange: new value, compare value),
+       * then the word index if the address is not constant. */
+      const unsigned n = instruction->memory_components;
+      const bool discard = instruction->atomic_discard;
+      const unsigned slot = instruction->producer_scoreboard_slot;
+      if (instruction->encoding != AGX_APPLE9_ENC_SHARED_ATOMIC ||
+          n != (instruction->atomic_op == AGX_APPLE9_ATOMIC_CMPXCHG ? 2 : 1) ||
+          (instruction->nr_srcs != n && instruction->nr_srcs != n + 1) ||
+          !apple9_atomic_op_valid(instruction->atomic_op) ||
+          instruction->memory_offset < 0 || instruction->memory_offset > 8191 ||
+          (n == 2 && phys[instruction->src[1]] != phys[instruction->src[0]] + 1) ||
+          (!discard && (slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
+                        slot > AGX_APPLE9_SCOREBOARD_SLOT_6)))
+         return false;
+      uint8_t bytes[12] = {0x67, 0x03, 0x54,
+         discard ? 0 : phys[instruction->dest], 0, phys[instruction->src[0]], 0, 0,
+         (n == 2 ? 0 : 0x20) | (discard ? 0 : slot << 1), 0, 0, 0};
+      packed_init(packed, bytes, sizeof(bytes));
+      set_bits(packed->bytes, 72, 13, instruction->memory_offset);
+      set_bits(packed->bytes, 86, 5, instruction->atomic_op);
+      if (instruction->nr_srcs == n + 1) {
+         /* Word index register; bits 91 and 94 select the indexed form
+          * (found by probing, Apple's samples only use constant addresses). */
+         set_bits(packed->bytes, 48, 6, phys[instruction->src[n]]);
+         set_bits(packed->bytes, 91, 1, 1);
+         set_bits(packed->bytes, 94, 1, 1);
       }
       return true;
    }
