@@ -224,12 +224,21 @@ u_printf_impl(FILE *out, const char *buffer, size_t buffer_size,
 
                /* remove the vector and precision stuff */
                memmove(&print_str[vec_pos - print_str], &print_str[spec_pos], 2);
+               spec_pos = vec_pos - print_str;
             }
 
             /* in fact vec3 are vec4 */
             int men_components = component_count == 3 ? 4 : component_count;
             size_t elmt_size = arg_size / men_components;
             bool is_float = strpbrk(print_str, "fFeEgGaA") != NULL;
+            bool is_signed = print_str[spec_pos] == 'd' || print_str[spec_pos] == 'i';
+
+            /* The length modifier went away with the vector part, which had at
+             * least three characters ("v2l"). */
+            if (vec_pos != NULL && elmt_size == 8 && !is_float) {
+               memmove(&print_str[spec_pos + 2], &print_str[spec_pos], 2);
+               print_str[spec_pos] = print_str[spec_pos + 1] = 'l';
+            }
 
             for (int i = 0; i < component_count; i++) {
                size_t elmt_buf_pos = buf_pos + i * elmt_size;
@@ -237,7 +246,7 @@ u_printf_impl(FILE *out, const char *buffer, size_t buffer_size,
                case 1: {
                   uint8_t v;
                   memcpy(&v, &buffer[elmt_buf_pos], elmt_size);
-                  fprintf(out, print_str, v);
+                  fprintf(out, print_str, is_signed ? (int8_t)v : v);
                   break;
                }
                case 2: {
@@ -246,7 +255,7 @@ u_printf_impl(FILE *out, const char *buffer, size_t buffer_size,
                   if (is_float) {
                      fprintf(out, print_str, _mesa_half_to_float(v));
                   } else {
-                     fprintf(out, print_str, v);
+                     fprintf(out, print_str, is_signed ? (int16_t)v : v);
                   }
                   break;
                }
