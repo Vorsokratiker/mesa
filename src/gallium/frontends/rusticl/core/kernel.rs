@@ -1764,21 +1764,32 @@ impl Kernel {
 
         self.optimize_local_size(dev, work_dim, &mut grid, &mut block);
 
+        let hw_max_grid = dev.max_grid_size();
+        let variant = if offsets == [0; 3]
+            && grid[0] <= hw_max_grid[0]
+            && grid[1] <= hw_max_grid[1]
+            && grid[2] <= hw_max_grid[2]
+            && (work_group_size_hint == [0; 3] || block == work_group_size_hint)
+        {
+            NirKernelVariant::Optimized
+        } else {
+            NirKernelVariant::Default
+        };
+
+        // The driver could not compile this kernel. Tell the application instead of dropping the
+        // launch.
+        if let KernelDevStateVariant::Cso(cso) = nir_kernel_builds[variant].nir_or_cso() {
+            if cso.cso_ptr.is_null() {
+                eprintln!(
+                    "rusticl: the driver refused kernel \"{}\", it cannot be launched",
+                    self.name.to_string_lossy()
+                );
+                return Err(CL_OUT_OF_RESOURCES);
+            }
+        }
+
         Ok(Box::new(move |cl_ctx, ctx| {
             let args = &kernel_info.args;
-            let hw_max_grid = ctx.dev.max_grid_size();
-
-            let variant = if offsets == [0; 3]
-                && grid[0] <= hw_max_grid[0]
-                && grid[1] <= hw_max_grid[1]
-                && grid[2] <= hw_max_grid[2]
-                && (work_group_size_hint == [0; 3] || block == work_group_size_hint)
-            {
-                NirKernelVariant::Optimized
-            } else {
-                NirKernelVariant::Default
-            };
-
             let nir_kernel_build = &nir_kernel_builds[variant];
             let mut exec_builder =
                 KernelExecBuilder::new(ctx.dev, nir_kernel_build.input_size, buffer_arcs.len() + 2);
