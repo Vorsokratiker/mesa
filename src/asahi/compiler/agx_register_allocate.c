@@ -893,12 +893,20 @@ relocate_in_use_range(struct ra_ctx *rctx, unsigned ssa)
    if (free_reg == ~0u)
       return false;
 
-   for (unsigned h = first; h <= last; h += n) {
-      if (!BITSET_TEST(rctx->used_regs[RA_GPR], h) ||
-          (rctx->pinned && BITSET_TEST_COUNT(rctx->pinned, h, n)))
+   /* reg_to_ssa is only valid at the first register of a live value. Inside a
+    * vector it can still name a dead scalar which was there before, so walk
+    * the live values instead of probing every register. */
+   unsigned width;
+   for (unsigned h = reserved_size(rctx->shader); h <= last; h += width) {
+      if (!BITSET_TEST(rctx->used_regs[RA_GPR], h)) {
+         width = 1;
          continue;
+      }
       unsigned owner = rctx->reg_to_ssa[h];
-      if (rctx->ssa_to_reg[owner] != h || rctx->ncomps[owner] != n ||
+      width = rctx->ncomps[owner];
+      assert(rctx->ssa_to_reg[owner] == h && width);
+      if (h < first || (h % n) || width != n ||
+          (rctx->pinned && BITSET_TEST_COUNT(rctx->pinned, h, n)) ||
           rctx->classes[owner] != RA_GPR || rctx->sizes[owner] != rctx->sizes[ssa])
          continue;
       struct agx_reg_constraint o = rctx->use_range[owner];
