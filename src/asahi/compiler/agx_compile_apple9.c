@@ -26,6 +26,7 @@
 
 /* Native one-instruction subgroup reductions and scans (32-bit, whole
  * subgroup). ASAHI_G15_NATIVE_REDUCE=0 keeps the unrolled broadcast form. */
+DEBUG_GET_ONCE_BOOL_OPTION(apple9_upper_half, "ASAHI_G15_UPPER_HALF", true)
 DEBUG_GET_ONCE_BOOL_OPTION(apple9_native_reduce, "ASAHI_G15_NATIVE_REDUCE", true)
 /* ASAHI_G15_GLOBAL_INDEX=0: compute the full 64-bit address of every global
  * access instead of using the instructions' index operand. */
@@ -2554,6 +2555,27 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                 half > 1) {
                lower->reason = "unsupported Apple9 float conversion width";
                return AGX_APPLE9_VREG_INVALID;
+            }
+            /* f2f32(u2u16(x >> 16)) reads the upper half of x in place. The
+             * shift costs more than the conversion itself. */
+            if (!narrow && half == 0 && source_scalar.def->bit_size == 16 &&
+                debug_get_option_apple9_upper_half()) {
+               nir_scalar word = apple9_chase_trivial(source_scalar);
+               if (nir_scalar_is_alu(word) &&
+                   (nir_scalar_alu_op(word) == nir_op_u2u16 ||
+                    nir_scalar_alu_op(word) == nir_op_i2i16)) {
+                  nir_scalar shift =
+                     apple9_chase_trivial(nir_scalar_chase_alu_src(word, 0));
+                  uint32_t amount;
+                  if (shift.def->bit_size == 32 && nir_scalar_is_alu(shift) &&
+                      (nir_scalar_alu_op(shift) == nir_op_ushr ||
+                       nir_scalar_alu_op(shift) == nir_op_ishr) &&
+                      apple9_const_u32(nir_scalar_chase_alu_src(shift, 1), &amount) &&
+                      amount == 16) {
+                     source_scalar = nir_scalar_chase_alu_src(shift, 0);
+                     half = 1;
+                  }
+               }
             }
             uint32_t source = apple9_lower_dag_scalar(lower, source_scalar);
             if (source != AGX_APPLE9_VREG_INVALID)
