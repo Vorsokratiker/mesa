@@ -8,6 +8,7 @@
 #include "agx_apple9_profile.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "util/hash_table.h"
 
 /* Apple9 selection keeps its machine operands and encoding contracts. The
  * shared IR carries their SSA dataflow, including genuine CFG phis, through
@@ -21,6 +22,16 @@ struct apple9_shared_ra {
    agx_index *vectors;
    agx_instr **phis;
    bool *publication;
+
+   /* Address pairs shared between memory instructions, see
+    * apple9_shared_pair. Indexed by VIR value. */
+   unsigned *alias;      /* the value an identity copy or a collect names */
+   agx_instr **def;      /* the defining shared instruction */
+   unsigned *def_block;
+   bool *other_use;      /* used by something else than an address */
+   unsigned *def_serial; /* order within the block, 0 for phis */
+   unsigned serial;
+   struct hash_table_u64 *pair_uses, *pairs;
 };
 
 static enum agx_schedule_class
@@ -359,6 +370,142 @@ apple9_early_kill_or_matrix_ok(const agx_instr *I)
           I->apple9 && I->apple9->op == AGX_APPLE9_VIR_MATRIX_FMA;
 }
 
+/* Selection collects the two halves of a 64-bit base for every memory
+ * access. While the base stays live, as in a loop of table lookups, that
+ * costs two moves per access. Equal pairs share one collect instead, placed
+ * right after the later half is defined, where it dominates every use. */
+static bool
+apple9_is_pair(const struct apple9_shared_ra *ra,
+               const struct agx_apple9_vir_instr *ins)
+{
+   return ins->op == AGX_APPLE9_VIR_COLLECT && ins->dest_components == 2 &&
+          ins->nr_srcs == 2 && !ra->publication[ins->dest] &&
+          !ra->publication[ins->src[0]] && !ra->publication[ins->src[1]];
+}
+
+static uint64_t
+apple9_pair_key(const struct apple9_shared_ra *ra,
+                const struct agx_apple9_vir_instr *ins)
+{
+   return ((uint64_t)ra->alias[ins->src[0]] << 32) |
+          (ra->alias[ins->src[1]] + 1ull);
+}
+
+static bool
+apple9_is_shared_pair(const struct apple9_shared_ra *ra,
+                      const struct agx_apple9_vir_instr *ins)
+{
+   return apple9_is_pair(ra, ins) && !ra->other_use[ins->dest] &&
+          !ra->other_use[ins->dest + 1] &&
+          (uintptr_t)_mesa_hash_table_u64_search(
+             ra->pair_uses, apple9_pair_key(ra, ins)) >= 2;
+}
+
+/* Copies name their source; shared pairs name their two halves. */
+static void
+apple9_resolve_aliases(struct apple9_shared_ra *ra, bool pairs)
+{
+   const struct agx_apple9_vir_program *p = ra->program;
+   for (unsigned i = 0; i < p->instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *ins = p->instructions[i];
+      unsigned n = apple9_identity(ins) && !ins->publication_handoff ? 1
+                   : pairs && apple9_is_shared_pair(ra, ins)         ? 2
+                                                                     : 0;
+      for (unsigned c = 0; c < n; ++c) {
+         ra->values[ins->dest + c] = ra->values[ins->src[c]];
+         ra->alias[ins->dest + c] = ra->alias[ins->src[c]];
+      }
+   }
+}
+
+static bool
+apple9_address_source(const struct agx_apple9_vir_instr *ins, unsigned source)
+{
+   if (ins->encoding == AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT)
+      return source == 1 || source == 2;
+   return (ins->encoding == AGX_APPLE9_ENC_DEVICE_STORE_INDIRECT ||
+           ins->encoding == AGX_APPLE9_ENC_DEVICE_ATOMIC_INDIRECT) &&
+          source > ins->memory_components;
+}
+
+static void
+apple9_find_shared_pairs(struct apple9_shared_ra *ra)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("ASAHI_G15_ADDRESS_PAIRS");
+      on = env ? atoi(env) : 1;
+   }
+   if (!on)
+      return;
+
+   const struct agx_apple9_vir_program *p = ra->program;
+   bool *defined = rzalloc_array(ra->ctx, bool, p->value_count);
+   for (unsigned i = 0; i < p->instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *ins = p->instructions[i];
+      for (unsigned c = 0; c < ins->dest_components; ++c)
+         defined[ins->dest + c] = ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT;
+   }
+   for (unsigned i = 0; i < p->instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *ins = p->instructions[i];
+      if (!apple9_is_pair(ra, ins) || !defined[ra->alias[ins->src[0]]] ||
+          !defined[ra->alias[ins->src[1]]])
+         continue;
+      uint64_t key = apple9_pair_key(ra, ins);
+      uintptr_t n = (uintptr_t)_mesa_hash_table_u64_search(ra->pair_uses, key);
+      _mesa_hash_table_u64_insert(ra->pair_uses, key, (void *)(n + 1));
+   }
+   /* Only pairs which are nothing but addresses: the matrix multiply-add
+    * accumulates in place, so its operands keep their own registers. */
+   for (unsigned i = 0; on == 1 && i < p->instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *ins = p->instructions[i];
+      for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+         if (!apple9_address_source(ins, s))
+            ra->other_use[ins->src[s]] = true;
+      }
+   }
+   apple9_resolve_aliases(ra, true);
+}
+
+static void
+apple9_record_def(struct apple9_shared_ra *ra, unsigned value, agx_instr *def,
+                  unsigned block, bool phi)
+{
+   ra->def[value] = def;
+   ra->def_block[value] = block;
+   ra->def_serial[value] = phi ? 0 : ++ra->serial;
+}
+
+static agx_index
+apple9_shared_pair(struct apple9_shared_ra *ra,
+                   const struct agx_apple9_vir_instr *ins)
+{
+   uint64_t key = apple9_pair_key(ra, ins);
+   agx_instr *collect = _mesa_hash_table_u64_search(ra->pairs, key);
+   if (collect)
+      return collect->dest[0];
+
+   unsigned a = ra->alias[ins->src[0]], b = ra->alias[ins->src[1]];
+   assert(ra->def[a] && ra->def[b]);
+   unsigned last = ra->def_block[a] != ra->def_block[b]
+                      ? (ra->def_block[a] > ra->def_block[b] ? a : b)
+                      : (ra->def_serial[a] > ra->def_serial[b] ? a : b);
+   agx_instr *after = ra->def[last];
+   if (after->op == AGX_OPCODE_PHI) {
+      agx_foreach_instr_in_block(ra->blocks[ra->def_block[last]], I) {
+         if (I->op != AGX_OPCODE_PHI)
+            break;
+         after = I;
+      }
+   }
+   agx_builder build = agx_init_builder(ra->ctx, agx_after_instr(after));
+   collect = agx_collect_to(&build, agx_vec_temp(ra->ctx, AGX_SIZE_32, 2), 2);
+   collect->src[0] = ra->values[a];
+   collect->src[1] = ra->values[b];
+   _mesa_hash_table_u64_insert(ra->pairs, key, collect);
+   return collect->dest[0];
+}
+
 static bool
 apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
                        const char **reason)
@@ -391,7 +538,16 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
    ra->vectors = rzalloc_array(ctx, agx_index, p->value_count);
    ra->phis = rzalloc_array(ctx, agx_instr *, p->value_count);
    ra->publication = rzalloc_array(ctx, bool, p->value_count);
-   if (!ra->blocks || !ra->values || !ra->vectors || !ra->phis || !ra->publication)
+   ra->alias = rzalloc_array(ctx, unsigned, p->value_count);
+   ra->def = rzalloc_array(ctx, agx_instr *, p->value_count);
+   ra->def_block = rzalloc_array(ctx, unsigned, p->value_count);
+   ra->other_use = rzalloc_array(ctx, bool, p->value_count);
+   ra->def_serial = rzalloc_array(ctx, unsigned, p->value_count);
+   ra->pair_uses = _mesa_hash_table_u64_create(ctx);
+   ra->pairs = _mesa_hash_table_u64_create(ctx);
+   if (!ra->blocks || !ra->values || !ra->vectors || !ra->phis || !ra->publication ||
+       !ra->alias || !ra->def || !ra->def_block || !ra->other_use || !ra->def_serial ||
+       !ra->pair_uses || !ra->pairs)
       return false;
 
    for (unsigned i = 0; i < p->instruction_count; ++i) {
@@ -405,11 +561,10 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       if (!ra->publication[v])
          ra->values[v] = agx_temp(ctx, AGX_SIZE_32);
    }
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *ins = p->instructions[i];
-      if (apple9_identity(ins) && !ins->publication_handoff)
-         ra->values[ins->dest] = ra->values[ins->src[0]];
-   }
+   for (unsigned v = 0; v < p->value_count; ++v)
+      ra->alias[v] = v;
+   apple9_resolve_aliases(ra, false);
+   apple9_find_shared_pairs(ra);
 
    for (struct agx_apple9_block *block = p->blocks; block;
         block = block->next) {
@@ -465,6 +620,8 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       agx_builder b = agx_init_builder(ctx, agx_after_block(block));
       ra->phis[ins->dest] =
          agx_phi_to(&b, ra->values[ins->dest], agx_num_predecessors(block));
+      apple9_record_def(ra, ins->dest, ra->phis[ins->dest],
+                        ins->phi_block->index, true);
    }
 
    for (unsigned i = 0; i < p->instruction_count; ++i) {
@@ -495,6 +652,10 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT ||
           (apple9_identity(ins) && !ins->publication_handoff))
          continue;
+      if (apple9_is_shared_pair(ra, ins)) {
+         ra->vectors[ins->dest] = apple9_shared_pair(ra, ins);
+         continue;
+      }
       agx_builder b = agx_init_builder(ctx, agx_after_block(block));
       unsigned components = ins->dest_components;
       bool pub = components && ra->publication[ins->dest];
@@ -505,7 +666,9 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       if (components > 1 && !pub)
          ra->vectors[ins->dest] = dest;
       if (ins->op == AGX_APPLE9_VIR_IMM) {
-         agx_mov_imm_to(&b, dest, ins->immediate);
+         agx_instr *mov = agx_mov_imm_to(&b, dest, ins->immediate);
+         if (components == 1 && !pub)
+            apple9_record_def(ra, ins->dest, mov, owner->index, false);
          continue;
       }
       agx_index sources[AGX_APPLE9_MAX_VIR_SRCS];
@@ -567,10 +730,14 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
          }
       }
       agx_builder_insert(&b.cursor, common);
+      if (components == 1 && !pub)
+         apple9_record_def(ra, ins->dest, common, owner->index, false);
       if (components > 1 && !pub) {
          agx_instr *split = agx_split(&b, components, dest);
-         for (unsigned c = 0; c < components; ++c)
+         for (unsigned c = 0; c < components; ++c) {
             split->dest[c] = ra->values[ins->dest + c];
+            apple9_record_def(ra, ins->dest + c, split, owner->index, false);
+         }
       }
    }
    agx_validate(ctx, "Apple9 shared allocation input");
@@ -1240,10 +1407,19 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
       }
       agx_foreach_instr_in_block(common, I) {
          switch (I->op) {
-         case AGX_OPCODE_MOV:
-            if (!apple9_physical_move(&out, I->dest[0], I->src[0]))
-               goto cleanup;
+         case AGX_OPCODE_MOV: {
+            /* A spilled or filled address pair moves both of its halves. */
+            agx_index dst = I->dest[0], src = I->src[0];
+            unsigned channels = src.type == AGX_INDEX_IMMEDIATE
+                                   ? 1 : MAX2(agx_channels(dst), agx_channels(src));
+            for (unsigned c = 0; c < channels; ++c) {
+               if (!apple9_physical_move(&out, dst, src))
+                  goto cleanup;
+               dst.value += 2;
+               src.value += src.type == AGX_INDEX_REGISTER ? 2 : 0;
+            }
             break;
+         }
          case AGX_OPCODE_MOV_IMM:
             if (!apple9_physical_immediate(&out, I->dest[0].value / 2, I->imm))
                goto cleanup;
