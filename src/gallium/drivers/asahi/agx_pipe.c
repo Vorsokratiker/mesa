@@ -714,8 +714,11 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
     * describe the initial use, not every legal future binding: GL can create
     * an array/copy buffer and later use the same storage for element indices.
     * Keep buffer resources addressable by the index fetcher from allocation.
+    * OpenCL memory is never an index buffer, and the aperture is too small for
+    * it (3.75 GiB on G15): it goes to the main heap.
     */
-   if (agx_apple9_direct_render_enabled(dev) && templ->target == PIPE_BUFFER)
+   if (agx_apple9_direct_render_enabled(dev) && templ->target == PIPE_BUFFER &&
+       !(bind & PIPE_BIND_GLOBAL))
       create_flags |= AGX_BO_LOW_VA;
 
    /* Default to write-combine resources, but use writeback if that is expected
