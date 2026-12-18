@@ -292,9 +292,10 @@ asahi_compute_restore(struct agx_context *ctx)
       pipe_resource_reference(&blitter->saved_image.resource, NULL);
    }
 
-   /* take_ownership=true so do not unreference */
+   /* set_constant_buffer takes its own reference. Keeping the saved one leaks
+    * an upload buffer every time the uploader moves on to a new one. */
    pctx->set_constant_buffer(pctx, MESA_SHADER_COMPUTE, 0, &blitter->saved_cb);
-   blitter->saved_cb.buffer = NULL;
+   pipe_resource_reference(&blitter->saved_cb.buffer, NULL);
 
    if (blitter->saved_sampler_view) {
       pctx->set_sampler_views(pctx, MESA_SHADER_COMPUTE, 0, 1, 0,
