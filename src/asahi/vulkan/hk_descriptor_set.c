@@ -234,6 +234,22 @@ write_buffer_view_desc(struct hk_descriptor_set *set,
                        uint32_t elem)
 {
    struct hk_storage_image_descriptor desc = {};
+   if (hk_is_apple9(&container_of(set->layout->vk.base.device, struct hk_device,
+                                  vk)->dev)) {
+      const struct hk_buffer_view *view = hk_buffer_view_from_handle(bufferView);
+      static_assert(sizeof(struct hk_apple9_storage_image) <= sizeof(desc) &&
+                       sizeof(struct hk_apple9_image_descriptor) <= sizeof(desc),
+                    "fits the descriptor");
+      if (set->layout->binding[binding].type ==
+          VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
+         const struct hk_apple9_image_descriptor texture = {.buffer = view};
+         memcpy(&desc, &texture, sizeof(texture));
+      } else if (view) {
+         memcpy(&desc, &view->apple9_storage, sizeof(view->apple9_storage));
+      }
+      write_desc(set, binding, elem, &desc, sizeof(desc));
+      return;
+   }
    if (bufferView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(hk_buffer_view, view, bufferView);
 

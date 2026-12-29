@@ -16,6 +16,7 @@
 
 struct agx_apple9_render_stage;
 struct agx_precompiled_shader;
+struct hk_buffer_view;
 struct hk_image_view;
 struct hk_buffer;
 struct hk_cmd_buffer;
@@ -40,6 +41,8 @@ struct vk_properties;
 struct hk_apple9_image_descriptor {
    const struct hk_image_view *view;
    const struct hk_sampler *sampler;
+   /* Instead of an image */
+   const struct hk_buffer_view *buffer;
 };
 
 /* Storage image descriptor, read by the shader. */

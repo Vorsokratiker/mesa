@@ -218,7 +218,7 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    const enum gl_access_qualifier access =
       nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE);
 
-   if (dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_MS ||
+   if (dim == GLSL_SAMPLER_DIM_MS ||
        (!size && !hk_apple9_is_storage_format(format)) ||
        (atomic && util_format_get_blocksize(format) != 4) ||
        (nir_intrinsic_infos[intr->intrinsic].has_dest &&
@@ -254,7 +254,7 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          layers = nir_udiv_imm(b, layers, 6);
       nir_def *out[4] = {nir_channel(b, extent, 0)};
       unsigned n = 1;
-      if (dim != GLSL_SAMPLER_DIM_1D)
+      if (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_BUF)
          out[n++] = nir_channel(b, extent, 1);
       if (array || dim == GLSL_SAMPLER_DIM_3D)
          out[n++] = layers;
@@ -267,7 +267,7 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *in = intr->src[1].ssa;
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *coord;
-   if (dim == GLSL_SAMPLER_DIM_1D)
+   if (dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_BUF)
       coord = nir_vec3(b, nir_channel(b, in, 0), zero,
                        array ? nir_channel(b, in, 1) : zero);
    else

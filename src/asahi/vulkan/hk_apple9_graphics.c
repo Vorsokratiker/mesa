@@ -14,6 +14,7 @@
 #include "agx_helpers.h"
 #include "hk_apple9.h"
 #include "hk_buffer.h"
+#include "hk_buffer_view.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
@@ -977,6 +978,7 @@ hk_apple9_get_compute(struct hk_device *dev, struct hk_shader *shader,
 /* Images and samplers of one stage. */
 struct stage_textures {
    const struct hk_image_view *views[16];
+   const struct hk_buffer_view *buffers[16];
    uint16_t inputs; /* views that are input attachments */
    const struct hk_sampler *samplers[16];
 };
@@ -1014,6 +1016,10 @@ read_descriptors(const struct hk_descriptor_state *desc,
          keys[slot].flags = flags;
          keys[slot].seamless_cube_map = true;
       } else {
+         if (d.buffer) {
+            out->buffers[slot] = d.buffer;
+            continue;
+         }
          if (!d.view)
             return "missing image";
          out->views[slot] = d.view;
@@ -1061,7 +1067,8 @@ bind_textures(struct hk_cmd_buffer *cmd, const struct agx_apple9_render_stage *r
    unsigned count = 0;
    u_foreach_bit(i, rs->texture_mask) {
       memcpy(table[count++],
-             textures->inputs & BITFIELD_BIT(i)
+             textures->buffers[i] ? textures->buffers[i]->apple9_texture
+             : textures->inputs & BITFIELD_BIT(i)
                 ? textures->views[i]->apple9_input
                 : textures->views[i]->apple9_texture,
              AGX_APPLE9_TEXTURE_TABLE_STRIDE);
@@ -1098,6 +1105,8 @@ upload_sysvals(struct hk_cmd_buffer *cmd, const struct stage_textures *textures)
    for (unsigned i = 0; i < ARRAY_SIZE(textures->views); ++i) {
       if (textures->views[i])
          out->textures[i] = textures->views[i]->apple9_info;
+      else if (textures->buffers[i])
+         out->textures[i].width = textures->buffers[i]->vk.elements;
       if (textures->samplers[i])
          out->sampler_bias[i] = textures->samplers[i]->apple9_key.lod_bias;
    }

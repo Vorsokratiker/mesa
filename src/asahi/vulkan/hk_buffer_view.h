@@ -7,6 +7,8 @@
 #pragma once
 
 #include "agx_pack.h"
+#include "asahi/lib/agx_apple9_descriptor.h"
+#include "hk_apple9.h"
 #include "hk_private.h"
 
 #include "vk_buffer_view.h"
@@ -21,6 +23,10 @@ struct hk_buffer_view {
    struct vk_buffer_view vk;
    struct agx_texture_packed tex;
    struct agx_pbe_packed pbe;
+
+   /* Apple9: the entry of the texture table, and what shaders read to store */
+   uint8_t apple9_texture[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
+   struct hk_apple9_storage_image apple9_storage;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_buffer_view, vk.base, VkBufferView,

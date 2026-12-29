@@ -101,11 +101,12 @@ agx_apple9_pack_texture(void *out, const struct agx_apple9_texture *t)
 
 void
 agx_apple9_pack_buffer_texture(void *out, const void *header, uint64_t address,
-                               uint32_t row_stride_B)
+                               uint32_t row_stride_B, bool srgb)
 {
    assert(!(address & 15) && row_stride_B >= 16);
    uint64_t word =
-      (address >> 4) | (((uint64_t)(row_stride_B >> 4) - 1) << 46);
+      (address >> 4) | (((uint64_t)(row_stride_B >> 4) - 1) << 46) |
+      ((uint64_t)srgb << 44);
 
    memset(out, 0, AGX_APPLE9_TEXTURE_TABLE_STRIDE);
    memcpy(out, header, 8);

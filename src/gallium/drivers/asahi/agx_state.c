@@ -6335,7 +6335,8 @@ agx_apple9_upload_textures(struct agx_batch *batch, struct agx_stage *shader,
          agx_pack_texture(&legacy, resource, format, &physical);
          agx_apple9_pack_buffer_texture(
             descriptor, &legacy, agx_map_gpu(resource) + physical.u.buf.offset,
-            AGX_TEXTURE_BUFFER_WIDTH * util_format_get_blocksize(format));
+            AGX_TEXTURE_BUFFER_WIDTH * util_format_get_blocksize(format),
+            util_format_is_srgb(format));
          continue;
       }
       struct pipe_sampler_view physical = view->base;

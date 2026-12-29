@@ -5,6 +5,7 @@
 
 #include "hk_apple9.h"
 
+#include "agx_nir_texture.h"
 #include "util/u_debug.h"
 #include "vk_device.h"
 #include "vk_extensions.h"
@@ -103,4 +104,11 @@ hk_apple9_limit_properties(struct vk_properties *p)
    p->timestampComputeAndGraphics = false;
    /* agx_apple9_compute_grid_supported */
    p->maxComputeWorkGroupCount[0] = 65535;
+   /* Texel buffers are linear textures. */
+   p->minTexelBufferOffsetAlignment = 16;
+   p->uniformTexelBufferOffsetAlignmentBytes = 16;
+   p->storageTexelBufferOffsetAlignmentBytes = 16;
+   p->uniformTexelBufferOffsetSingleTexelAlignment = false;
+   p->storageTexelBufferOffsetSingleTexelAlignment = false;
+   p->maxTexelBufferElements = AGX_TEXTURE_BUFFER_MAX_SIZE / 4;
 }

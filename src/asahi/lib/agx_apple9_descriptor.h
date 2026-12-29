@@ -98,7 +98,8 @@ struct agx_apple9_image {
 void agx_apple9_pack_sampler(void *out, const struct agx_apple9_sampler *s);
 void agx_apple9_pack_texture(void *out, const struct agx_apple9_texture *t);
 void agx_apple9_pack_buffer_texture(void *out, const void *header,
-                                    uint64_t address, uint32_t row_stride_B);
+                                    uint64_t address, uint32_t row_stride_B,
+                                    bool srgb);
 void agx_apple9_pack_image(void *out, const struct agx_apple9_image *image);
 
 #ifdef __cplusplus
