@@ -872,6 +872,10 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
              op == nir_intrinsic_exclusive_scan ||
              op == nir_intrinsic_reduce ||
              op == nir_intrinsic_read_invocation ||
+             op == nir_intrinsic_quad_broadcast ||
+             op == nir_intrinsic_quad_swap_horizontal ||
+             op == nir_intrinsic_quad_swap_vertical ||
+             op == nir_intrinsic_quad_swap_diagonal ||
              op == nir_intrinsic_simdgroup_matrix_fma_mesa ||
              op == nir_intrinsic_ballot ||
              op == nir_intrinsic_load_scratch ||
@@ -2183,12 +2187,13 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                ->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
          }
       } else if (intr && intr->intrinsic == nir_intrinsic_load_shared &&
-                 intr->def.num_components > 1 &&
-                 agx_apple9_shared_vec_max() >= intr->def.num_components) {
+                 (intr->def.num_components == 2 ||
+                  intr->def.num_components == 4) &&
+                 agx_apple9_shared_vec_max() >= intr->def.num_components &&
+                 /* Less aligned vectors are loaded word by word below. */
+                 nir_intrinsic_align(intr) >= 4 * intr->def.num_components) {
          const unsigned components = intr->def.num_components;
-         if (scalar.def->bit_size != 32 || (components != 2 && components != 4) ||
-             nir_intrinsic_align(intr) < 4 * components ||
-             lower->shared_argument == UINT_MAX)
+         if (scalar.def->bit_size != 32 || lower->shared_argument == UINT_MAX)
             return AGX_APPLE9_VREG_INVALID;
          unsigned words;
          uint32_t address = apple9_shared_load_index(lower, intr,
@@ -2277,6 +2282,27 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          };
          value = apple9_dag_emit(lower, AGX_APPLE9_VIR_SUBGROUP_BROADCAST,
             AGX_APPLE9_ENC_SUBGROUP_BROADCAST, sources, 2, 0);
+      } else if (intr && (intr->intrinsic == nir_intrinsic_quad_broadcast ||
+                          intr->intrinsic == nir_intrinsic_quad_swap_horizontal ||
+                          intr->intrinsic == nir_intrinsic_quad_swap_vertical ||
+                          intr->intrinsic == nir_intrinsic_quad_swap_diagonal)) {
+         if (scalar.def->bit_size != 32)
+            return AGX_APPLE9_VREG_INVALID;
+         uint32_t lane;
+         switch (intr->intrinsic) {
+         case nir_intrinsic_quad_swap_horizontal: lane = 4 | 1; break;
+         case nir_intrinsic_quad_swap_vertical: lane = 4 | 2; break;
+         case nir_intrinsic_quad_swap_diagonal: lane = 4 | 3; break;
+         default:
+            if (!nir_src_is_const(intr->src[1]))
+               return AGX_APPLE9_VREG_INVALID;
+            lane = nir_src_as_uint(intr->src[1]) & 3;
+            break;
+         }
+         uint32_t source = apple9_lower_dag_scalar(lower,
+            nir_get_scalar(intr->src[0].ssa, scalar.comp));
+         value = apple9_dag_emit(lower, AGX_APPLE9_VIR_QUAD_SHUFFLE,
+            AGX_APPLE9_ENC_QUAD_SHUFFLE, &source, 1, lane);
       } else if (intr && (intr->intrinsic == nir_intrinsic_ddx ||
                    intr->intrinsic == nir_intrinsic_ddy ||
                    intr->intrinsic == nir_intrinsic_ddx_coarse ||
@@ -3296,6 +3322,11 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
             *reason = instr->type == nir_instr_type_tex
                          ? "Apple9 texture operation is unsupported"
                          : "Apple9 buffer compiler encountered unsupported NIR";
+            if (getenv("ASAHI_G15_REJECT_DEBUG")) {
+               fprintf(stderr, "Apple9 rejected at: ");
+               nir_print_instr(instr, stderr);
+               fprintf(stderr, "\n");
+            }
             if (getenv("ASAHI_G15_REJECT_DEBUG")) {
                fprintf(stderr, "Apple9 unsupported: ");
                nir_print_instr(instr, stderr);
@@ -6502,6 +6533,22 @@ apple9_lower_compute_subgroups(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+static void
+apple9_lower_subgroups(nir_shader *nir)
+{
+   const nir_lower_subgroups_options subgroups = {
+      .subgroup_size = 32,
+      .ballot_bit_size = 32,
+      .ballot_components = 1,
+      .lower_to_scalar = true,
+      /* The lane is part of the instruction. */
+      .lower_quad_broadcast_dynamic = true,
+      .lower_quad_broadcast_dynamic_to_const = true,
+      .lower_quad_vote = true,
+   };
+   nir_lower_subgroups(nir, &subgroups);
+}
+
 static void apple9_lower_textures(nir_shader *nir);
 
 static bool apple9_shared_word_addresses(nir_shader *nir);
@@ -6517,16 +6564,7 @@ agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
     * one backedge, matching the Apple9 loop machine directly. */
    nir_lower_continue_constructs(nir);
 
-   const nir_lower_subgroups_options subgroups = {
-      .subgroup_size = 32,
-      .ballot_bit_size = 32,
-      .ballot_components = 1,
-      .lower_to_scalar = true,
-      /* A quad of a compute shader is four invocations in a row. */
-      .lower_quad = true,
-      .lower_quad_vote = true,
-   };
-   nir_lower_subgroups(nir, &subgroups);
+   apple9_lower_subgroups(nir);
    nir_shader_intrinsics_pass(nir, apple9_lower_compute_subgroups,
                               nir_metadata_control_flow, NULL);
 
@@ -9034,6 +9072,7 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
     * masked regions with one backedge before instruction selection. */
    nir_lower_continue_constructs(nir);
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      apple9_lower_subgroups(nir);
       /* Helper invocations run like the others. Discarded ones, too: this has
        * to see the discards before they are lowered. */
       if (nir->info.writes_memory)

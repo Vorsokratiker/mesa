@@ -6393,6 +6393,20 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
+   case AGX_APPLE9_VIR_QUAD_SHUFFLE: {
+      /* Immediate: the lane to read, or the mask that it differs in + 4. */
+      if (instruction->encoding != AGX_APPLE9_ENC_QUAD_SHUFFLE ||
+          instruction->nr_srcs != 1 || instruction->immediate >= 8 ||
+          phys[instruction->dest] >= 64 || phys[instruction->src[0]] >= 64)
+         return false;
+      /* The source stays valid (byte 8). */
+      const uint8_t bytes[] = {instruction->immediate & 4 ? 0xc7 : 0x47, 0x00,
+         0x54, phys[instruction->dest] << 1, 0x03,
+         phys[instruction->src[0]] << 2, (instruction->immediate & 3) << 1,
+         0x2c, 0x02, 0};
+      packed_init(packed, bytes, sizeof(bytes));
+      return true;
+   }
    case AGX_APPLE9_VIR_MATRIX_FMA: {
       if (instruction->encoding != AGX_APPLE9_ENC_MATRIX_FMA ||
           instruction->nr_srcs != 6 || instruction->dest_components != 2 ||

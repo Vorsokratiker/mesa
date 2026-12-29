@@ -340,10 +340,11 @@ hk_apple9_limit_properties(struct vk_properties *p)
    p->apiVersion = VK_MAKE_VERSION(1, MIN2(minor, 3), VK_HEADER_VERSION);
    p->conformanceVersion = (VkConformanceVersion){0};
    /* Not proven: how shaders treat denormals and signed zeros. Operations
-    * between invocations exist in compute shaders only. */
-   p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    * between invocations exist in compute and fragment shaders. */
+   p->subgroupSupportedStages =
+      VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
    p->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
-   p->subgroupQuadOperationsInAllStages = false;
+   p->subgroupQuadOperationsInAllStages = true;
    p->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
    p->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
    p->shaderSignedZeroInfNanPreserveFloat16 = false;

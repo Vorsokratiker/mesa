@@ -1476,6 +1476,16 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
    mesa_shader_stage sw_stage = nir->info.stage;
 
+   /* These run as other stages, for which the declarations are not valid. The
+    * I/O is lowered: nothing refers to them. */
+   if (hk_is_apple9(&dev->dev) && (sw_stage == MESA_SHADER_TESS_CTRL ||
+                                   sw_stage == MESA_SHADER_TESS_EVAL ||
+                                   sw_stage == MESA_SHADER_GEOMETRY)) {
+      nir_foreach_variable_with_modes_safe(
+         var, nir, nir_var_shader_in | nir_var_shader_out)
+         exec_node_remove(&var->node);
+   }
+
    union hk_key key_tmp, *key = NULL;
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       hk_populate_fs_key(&key_tmp.fs, state);
