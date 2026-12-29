@@ -1,7 +1,20 @@
 # Copyright 2019 Broadcom
 # SPDX-License-Identifier: MIT
 
-dep_python_embed = dependency('python3-embed')
+dep_python_embed = dependency('python3-embed', required : false)
+
+shared_library(
+  'asahi_g15_noop_drm_shim',
+  'asahi_g15_noop.c',
+  include_directories: [inc_include, inc_src, inc_asahi],
+  dependencies: [dep_drm_shim, idep_nir_headers, idep_agx_pack],
+  gnu_symbol_visibility : 'hidden',
+  install : true,
+)
+
+if not dep_python_embed.found()
+  subdir_done()
+endif
 
 libasahi_noop_drm_shim = shared_library(
   'asahi_noop_drm_shim',
