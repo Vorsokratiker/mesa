@@ -25,6 +25,7 @@
 #include "nir_builder.h"
 #include "nir_serialize.h"
 #include "util/blob.h"
+#include "vk_blend.h"
 #include "vk_graphics_state.h"
 
 /* Uniform buffer with the first vertex (base vertex of an indexed draw), the
@@ -478,7 +479,8 @@ prepare_tile_program(struct hk_cmd_buffer *cmd, enum internal_program program,
       return 0;
    }
    pipeline.samples = 1;
-   pipeline.color_formats[0] = format;
+   /* sRGB targets are converted in the shader. */
+   pipeline.color_formats[0] = util_format_linear(format);
 
    struct agx_apple9_uniform_draw record;
    init_record(&record, 0, 0, cr->width, cr->height, 0, 1);
@@ -570,7 +572,9 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
    const enum pipe_format format = hk_format_to_pipe_format(view->vk.format);
    const bool linear = layout->tiling == AIL_TILING_LINEAR;
    const bool rgba8 = format == PIPE_FORMAT_R8G8B8A8_UNORM ||
-                      format == PIPE_FORMAT_B8G8R8A8_UNORM;
+                      format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                      format == PIPE_FORMAT_R8G8B8A8_SRGB ||
+                      format == PIPE_FORMAT_B8G8R8A8_SRGB;
 
    if (!plain_view(view, width, height) ||
        !agx_g15_graphics_target_supported(
@@ -684,17 +688,42 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
       return "number of viewports";
    if (dyn->ds.depth.bounds_test.enable)
       return "depth bounds test";
-   if (dyn->cb.logic_op_enable ||
-       (dyn->cb.attachment_count && dyn->cb.attachments[0].blend_enable))
-      return "blending";
-   if (!dyn->cb.attachment_count || dyn->cb.attachments[0].write_mask != 0xf ||
-       !(dyn->cb.color_write_enables & 1) || dyn->cal.color_map[0] != 0)
-      return "colour write mask";
+   if (dyn->cal.color_map[0] != 0)
+      return "colour attachment map";
    if (gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE)
       return "occlusion query";
    if (gfx->xfb_enabled)
       return "transform feedback";
    return NULL;
+}
+
+static void
+fill_blend(const struct vk_dynamic_graphics_state *dyn,
+           struct agx_apple9_blend *blend, unsigned rt, enum pipe_format format)
+{
+   const struct vk_color_blend_attachment_state *cb = &dyn->cb.attachments[rt];
+
+   blend->format = format;
+   blend->samples = 1;
+   blend->rgb_func = blend->alpha_func = PIPE_BLEND_ADD;
+   blend->rgb_src = blend->alpha_src = PIPE_BLENDFACTOR_ONE;
+   blend->rgb_dst = blend->alpha_dst = PIPE_BLENDFACTOR_ZERO;
+   if (rt >= dyn->cb.attachment_count ||
+       !(dyn->cb.color_write_enables & BITFIELD_BIT(rt)))
+      return;
+
+   blend->colormask = cb->write_mask;
+   if (dyn->cb.logic_op_enable) {
+      blend->logicop_enable = true;
+      blend->logicop_func = vk_logic_op_to_pipe(dyn->cb.logic_op);
+   } else if (cb->blend_enable) {
+      blend->rgb_func = vk_blend_op_to_pipe(cb->color_blend_op);
+      blend->rgb_src = vk_blend_factor_to_pipe(cb->src_color_blend_factor);
+      blend->rgb_dst = vk_blend_factor_to_pipe(cb->dst_color_blend_factor);
+      blend->alpha_func = vk_blend_op_to_pipe(cb->alpha_blend_op);
+      blend->alpha_src = vk_blend_factor_to_pipe(cb->src_alpha_blend_factor);
+      blend->alpha_dst = vk_blend_factor_to_pipe(cb->dst_alpha_blend_factor);
+   }
 }
 
 static const char *
@@ -1088,11 +1117,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    VkResult result = get_variant(dev, vs, &vs_key, NULL, &vertex);
    if (result == VK_SUCCESS) {
       fs_key.varyings = vertex->varyings;
-      fs_key.blend.format = format;
-      fs_key.blend.samples = 1;
-      fs_key.blend.colormask = 0xf;
-      fs_key.blend.rgb_src = fs_key.blend.alpha_src = PIPE_BLENDFACTOR_ONE;
-      fs_key.blend.rgb_dst = fs_key.blend.alpha_dst = PIPE_BLENDFACTOR_ZERO;
+      fill_blend(dyn, &fs_key.blend, 0, format);
       result = get_variant(dev, fs, NULL, &fs_key, &fragment);
    }
    if (result != VK_SUCCESS) {
@@ -1122,7 +1147,10 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    struct agx_apple9_uniform_draw record;
    set_viewport(cmd, cs, &record);
    set_raster_state(cmd, cs, &record);
-   record.reads_tile = fragment->reads_tile;
+   /* An opaque draw removes what is behind it, so it has to write the whole
+    * pixel. */
+   record.reads_tile = fragment->reads_tile ||
+                       fs_key.blend.colormask != 0xf || !fs->info.fs_color;
    record.uses_discard = fragment->uses_discard;
    record.writes_depth = fragment->writes_depth;
    record.disable_tri_merging = fragment->disable_tri_merging;
@@ -1134,7 +1162,8 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    bind_textures(cmd, fragment, &fs_textures, 1, &record);
 
    pipeline.samples = 1;
-   pipeline.color_formats[0] = format;
+   /* sRGB targets are converted in the shader. */
+   pipeline.color_formats[0] = util_format_linear(format);
    pipeline.color_targets[0] = hk_image_base_address(
       view_image(gfx->render.color_att[0].iview), 0);
    pipeline.flatshade_first = true;

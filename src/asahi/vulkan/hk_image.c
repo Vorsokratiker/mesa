@@ -52,7 +52,7 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    if (p_format == PIPE_FORMAT_NONE)
       return 0;
 
-   /* Proven as render targets so far. TODO: blending, blits */
+   /* Proven as render targets so far. TODO: blits */
    if (hk_is_apple9(&pdev->dev)) {
       const VkFormatFeatureFlags2 sampled =
          VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
@@ -60,11 +60,11 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
          VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
          VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
       if (p_format == PIPE_FORMAT_R8G8B8A8_UNORM ||
-          p_format == PIPE_FORMAT_B8G8R8A8_UNORM)
-         return VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | sampled;
-      if (p_format == PIPE_FORMAT_R8G8B8A8_SRGB ||
+          p_format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+          p_format == PIPE_FORMAT_R8G8B8A8_SRGB ||
           p_format == PIPE_FORMAT_B8G8R8A8_SRGB)
-         return sampled;
+         return VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT | sampled;
       if ((p_format == PIPE_FORMAT_Z32_FLOAT ||
            p_format == PIPE_FORMAT_Z16_UNORM) &&
           tiling == VK_IMAGE_TILING_OPTIMAL)

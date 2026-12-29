@@ -52,6 +52,7 @@ hk_apple9_limit_features(struct vk_features *features)
    KEEP(robustBufferAccess);
    KEEP(shaderUniformBufferArrayDynamicIndexing);
    KEEP(shaderStorageBufferArrayDynamicIndexing);
+   KEEP(logicOp);
 #undef KEEP
 }
 

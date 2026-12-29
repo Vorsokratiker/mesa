@@ -328,6 +328,9 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
                        "supported on G15 yet");
    }
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      shader->info.fs_color =
+         nir->info.outputs_written &
+         (BITFIELD64_BIT(FRAG_RESULT_DATA0) | BITFIELD64_BIT(FRAG_RESULT_COLOR));
       shader->info.fs_linear = nir->info.linear_varyings;
       shader->info.fs_flat = nir->info.inputs_read &
                              ~nir->info.linear_varyings &

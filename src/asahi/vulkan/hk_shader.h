@@ -135,6 +135,7 @@ struct hk_shader_info {
     * (Apple9).
     */
    uint64_t fs_flat, fs_linear;
+   bool fs_color; /* writes colour output 0 */
 
    struct hk_apple9_bindings bindings;
 
