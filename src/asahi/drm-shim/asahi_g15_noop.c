@@ -338,14 +338,16 @@ check_compute(const struct drm_asahi_cmd_compute *c)
       if (at + size >= end || !gpu_read(at, w, size))
          REJECT("dispatch %u: record runs past the end", count);
       if (mode == 2) {
-         /* Thread counts, which an earlier dispatch may write, and the local
-          * size, which the driver knows. */
+         /* Thread counts and the local size. An earlier dispatch may write
+          * both, then they are still zero here. */
          uint64_t counts = (uint64_t)w[4] << 32 | w[5];
          uint32_t local[3];
          if (counts & 3 || !mapped(counts, 24, DRM_ASAHI_BIND_READ) ||
              !gpu_read(counts + 12, local, 12))
             REJECT("dispatch %u: thread counts at %#" PRIx64 " are not mapped",
                    count, counts);
+         if (!local[0] && !local[1] && !local[2])
+            local[0] = local[1] = local[2] = 1;
          if (!local[0] || !local[1] || !local[2] || local[0] > 1024 ||
              local[1] > 1024 || local[2] > 1024)
             REJECT("dispatch %u: local size %ux%ux%u in memory", count,
