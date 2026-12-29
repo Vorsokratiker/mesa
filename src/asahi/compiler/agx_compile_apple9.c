@@ -8291,6 +8291,8 @@ agx_apple9_vertex_format_supported(enum pipe_format format)
 {
    if (format == PIPE_FORMAT_NONE)
       return false;
+   if (format == PIPE_FORMAT_R11G11B10_FLOAT)
+      return true;
    const struct util_format_description *desc = util_format_description(format);
    if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
        desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
@@ -8514,8 +8516,27 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       offset = nir_bcsel(b, outside, nir_imm_int(b, 0), offset);
    }
    nir_def *components[4];
+   nir_def *rgb = NULL;
+   if (lower->layout->format[attribute] == PIPE_FORMAT_R11G11B10_FLOAT) {
+      if (lower->layout->stride[attribute] % 4 ||
+          lower->layout->offset[attribute] % 4) {
+         lower->valid = false;
+         return false;
+      }
+      nir_def *word = nir_load_ubo(b, 1, 32,
+         nir_imm_int(b, 32 + lower->layout->buffer[attribute]), offset,
+         .align_mul = 4, .range = ~0u);
+      if (outside)
+         word = nir_bcsel(b, outside, nir_imm_int(b, 0), word);
+      rgb = nir_format_unpack_11f11f10f(b, word);
+   }
    for (unsigned c = 0; c < intr->num_components; ++c) {
       unsigned component = nir_intrinsic_component(intr) + c;
+      if (rgb) {
+         components[c] = component < 3 ? nir_channel(b, rgb, component)
+                                       : nir_imm_float(b, 1.0);
+         continue;
+      }
       unsigned swizzle = desc->swizzle[component];
       if (swizzle >= PIPE_SWIZZLE_0) {
          unsigned value = swizzle == PIPE_SWIZZLE_1;
