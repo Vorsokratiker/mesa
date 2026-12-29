@@ -1139,8 +1139,6 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
    }
    if (gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE)
       return "occlusion query";
-   if (gfx->xfb_enabled)
-      return "transform feedback";
    return NULL;
 }
 
@@ -2008,6 +2006,10 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       if (!agx_is_indirect(draw.b) && (!draw.b.count[0] || !draw.b.count[1]))
          return;
       if (vk_command_buffer_get_record_result(&cmd->vk) != VK_SUCCESS)
+         return;
+      /* The compute shaders had all other side effects. Transform feedback is
+       * written by the hardware vertex shader. */
+      if (dyn->rs.rasterizer_discard_enable && !vs->info.writes_memory)
          return;
    }
    const bool indirect = agx_is_indirect(draw.b);

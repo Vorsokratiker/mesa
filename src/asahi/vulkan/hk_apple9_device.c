@@ -144,6 +144,7 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(KHR_robustness2);
    KEEP(EXT_custom_border_color);
    KEEP(EXT_provoking_vertex);
+   KEEP(EXT_transform_feedback);
    KEEP(EXT_shader_viewport_index_layer);
    KEEP(EXT_scalar_block_layout);
    KEEP(EXT_vertex_attribute_divisor);
@@ -227,6 +228,8 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(shaderCullDistance);
    KEEP(largePoints);
    KEEP(geometryShader);
+   KEEP(transformFeedback);
+   KEEP(geometryStreams);
    KEEP(tessellationShader);
    KEEP(shaderTessellationAndGeometryPointSize);
    KEEP(shaderRelaxedExtendedInstruction);

@@ -3269,7 +3269,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
 
-   if (!IS_SHADER_DIRTY(VERTEX) && !IS_SHADER_DIRTY(GEOMETRY))
+   /* On Apple9 it depends on more than the shaders. */
+   if (!hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev) &&
+       !IS_SHADER_DIRTY(VERTEX) && !IS_SHADER_DIRTY(GEOMETRY))
       return;
 
    /* If there's an application geometry shader, there's nothing to un/bind */
@@ -3324,8 +3326,12 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       key->output_components[i] = num_comps ?: 4;
 
       /* We don't care about VS varying types in AGX, just set everything to
-       * uint32 to improve cache hits. */
-      key->output_types[i] = nir_type_uint32;
+       * uint32 to improve cache hits. What the hardware interprets stays float:
+       * the Apple9 compiler checks it.
+       */
+      key->output_types[i] = i == VARYING_SLOT_POS || i == VARYING_SLOT_PSIZ
+                                ? nir_type_float32
+                                : nir_type_uint32;
    }
 
    if (xfb_outputs) {
@@ -4022,7 +4028,23 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
                                VkDeviceSize counterBufferOffset,
                                uint32_t counterOffset, uint32_t vertexStride)
 {
-   UNREACHABLE("TODO");
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_buffer, buffer, counterBuffer);
+
+   perf_debug(cmd, "Draw indirect byte count");
+
+   struct agx_ptr draw =
+      hk_pool_alloc(cmd, sizeof(VkDrawIndirectCommand), 4);
+   if (!draw.gpu)
+      return;
+
+   libagx_draw_byte_count(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                          draw.gpu,
+                          hk_buffer_address_ro(buffer, counterBufferOffset),
+                          counterOffset, vertexStride, instanceCount,
+                          firstInstance);
+
+   hk_draw_indirect_inner(commandBuffer, draw.gpu, 1, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4071,7 +4093,8 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       }
    }
 
-   for (unsigned i = 0; i < counterBufferCount; ++i) {
+   /* The array is optional whatever the count */
+   for (unsigned i = 0; pCounterBuffers && i < counterBufferCount; ++i) {
       if (pCounterBuffers[i] == VK_NULL_HANDLE)
          continue;
 
