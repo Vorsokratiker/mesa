@@ -75,6 +75,8 @@ struct fragment_key {
    unsigned nr_targets;
    struct agx_apple9_blend blend[HK_MAX_RTS];
    struct agx_apple9_sampler_key samplers[32];
+   /* Depth and stencil tests after the shader, see reads_written_zs(). */
+   bool late_zs;
 };
 
 struct compute_key {
@@ -162,6 +164,26 @@ find_variant(struct hk_apple9_variant *list, const void *key, size_t key_size)
    return NULL;
 }
 
+/* A discard that never happens. The hardware tests after such a shader. */
+static void
+force_late_zs(nir_shader *nir)
+{
+   /* uses_discard may be left from a discard that was optimized away. */
+   if (nir->info.fs.early_fragment_tests ||
+       (nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                     BITFIELD64_BIT(FRAG_RESULT_STENCIL))))
+      return;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   /* NIR knows that it is not negative. */
+   nir_demote_if(&b, nir_fgt_imm(&b, x, 100000.0));
+   nir->info.fs.uses_discard = true;
+   BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 /* Takes ownership of nir. */
 static VkResult
 compile_variant(struct hk_device *dev, nir_shader *nir,
@@ -176,6 +198,8 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
    struct agx_shader_part part = {0};
    struct agx_apple9_texture_mapping mapping;
    const char *reason = NULL;
+   if (fs && fs->late_zs)
+      force_late_zs(nir);
    bool ok = agx_nir_lower_apple9_sampler_state(
       nir,
       fs   ? fs->samplers
@@ -1101,6 +1125,25 @@ bind_textures(struct hk_cmd_buffer *cmd, const struct agx_apple9_render_stage *r
       upload_table(cmd, stage, 1, table, count * AGX_APPLE9_SAMPLER_TABLE_STRIDE);
 }
 
+/* Whether a draw writes the depth or stencil image that its shader reads as an
+ * input attachment. The hardware stores a tile's depth once its tests are done,
+ * so with early tests a slow shader reads what its own draw wrote. */
+static bool
+reads_written_zs(const struct hk_graphics_state *gfx,
+                 const struct vk_dynamic_graphics_state *dyn,
+                 const struct stage_textures *textures)
+{
+   const struct hk_image_view *z = gfx->render.depth_att.iview;
+   const struct hk_image_view *s = gfx->render.stencil_att.iview;
+   u_foreach_bit(i, textures->inputs) {
+      const struct vk_image *image = textures->views[i]->vk.image;
+      if ((z && z->vk.image == image && dyn->ds.depth.write_enable) ||
+          (s && s->vk.image == image && dyn->ds.stencil.test_enable))
+         return true;
+   }
+   return false;
+}
+
 static uint64_t
 upload_sysvals(struct hk_cmd_buffer *cmd, const struct stage_textures *textures)
 {
@@ -1433,6 +1476,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    if (result == VK_SUCCESS) {
       vertex = &v->stage;
       fs_key.varyings = vertex->varyings;
+      fs_key.late_zs = fs && reads_written_zs(gfx, dyn, &fs_textures);
       fs_key.nr_targets = MAX2(gfx->render.color_att_count, 1);
       for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt)
          fill_blend(dyn, &fs_key.blend[rt], rt, target_format(gfx, rt),
