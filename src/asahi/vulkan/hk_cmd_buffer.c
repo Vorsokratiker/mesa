@@ -4,6 +4,7 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "hk_apple9.h"
 #include "hk_cmd_buffer.h"
 
 #include "agx_abi.h"
@@ -69,6 +70,11 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    }
 
    util_dynarray_clear(&cmd->large_bos);
+
+   if (cmd->apple9_pool.dev) {
+      agx_pool_cleanup(&cmd->apple9_pool);
+      cmd->apple9_pool.dev = NULL;
+   }
 }
 
 static void
@@ -307,7 +313,15 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
+   if (hk_is_apple9(&dev->dev)) {
+      /* Streams cannot be linked. Drop those that got no dispatch. */
+      list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+         if (cs->type == HK_CS_CDM && !cs->stats.cmds) {
+            list_del(&cs->node);
+            hk_cs_destroy(cs);
+         }
+      }
+   } else if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
       merge_control_streams(cmd);
    }
 
@@ -763,6 +777,12 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    struct hk_cs **target = (barrier & AGX_POSTGFX)  ? &cmd->current_cs.post_gfx
                            : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
                                                     : &cmd->current_cs.cs;
+
+   if (hk_is_apple9(&dev->dev)) {
+      hk_apple9_dispatch_precomp(cmd, target, prog, grid,
+                                 hk_pool_upload(cmd, data, data_size, 8));
+      return;
+   }
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs_general(cmd, target, true);
    if (!cs)

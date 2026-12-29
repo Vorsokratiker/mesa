@@ -1,0 +1,231 @@
+/*
+ * Copyright 2026 The Asahi Linux Contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "asahi/compiler/agx_compile_apple9.h"
+#include "asahi/compiler/agx_nir.h"
+#include "agx_bo.h"
+#include "agx_g15_compute.h"
+#include "hk_apple9.h"
+#include "hk_cmd_buffer.h"
+#include "hk_device.h"
+#include "hk_shader.h"
+
+#include "nir_builder.h"
+
+/*
+ * Descriptors on Apple9
+ * ---------------------
+ *
+ * Older generations push the address of the root table and of each descriptor
+ * set into uniform registers. An Apple9 launch instead publishes a table of
+ * buffer addresses, which the compiler indexes by binding. So:
+ *
+ *  - The root table is uniform buffer 0 of the launch, the only entry of the
+ *    address table besides threadgroup memory. Push constants, dynamic buffer
+ *    addresses, base workgroup and descriptor set addresses are loaded from it.
+ *  - Descriptor sets are read through their 64-bit address (load_global).
+ *  - Uniform and storage buffers are reached through the 64-bit address in
+ *    their descriptor, like the global buffers of an OpenCL kernel.
+ *
+ * Any number of buffers thus uses one entry of the address table.
+ */
+#define HK_APPLE9_ROOT_BINDING 0
+
+static nir_def *
+load_root_ubo(nir_builder *b, unsigned comps, unsigned bits, nir_def *offset,
+              unsigned align)
+{
+   return nir_load_ubo(b, comps, bits, nir_imm_int(b, HK_APPLE9_ROOT_BINDING),
+                       offset, .align_mul = align, .range_base = 0,
+                       .range = sizeof(struct hk_root_descriptor_table),
+                       .access = ACCESS_CAN_SPECULATE | ACCESS_CAN_REORDER |
+                                 ACCESS_NON_WRITEABLE);
+}
+
+static bool
+is_root(nir_scalar s)
+{
+   return nir_scalar_is_intrinsic(s) &&
+          nir_scalar_intrinsic_op(s) == nir_intrinsic_load_root_agx;
+}
+
+/* root + zext(offset) as a 32-bit offset, or NULL. */
+static nir_def *
+root_offset(nir_builder *b, nir_def *address)
+{
+   nir_scalar s = nir_scalar_resolved(address, 0);
+   if (is_root(s))
+      return nir_imm_int(b, 0);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
+      return NULL;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!is_root(nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i))))
+         continue;
+
+      nir_scalar o = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+      if (nir_scalar_is_const(o)) {
+         uint64_t value = nir_scalar_as_uint(o);
+         return value < sizeof(struct hk_root_descriptor_table)
+                   ? nir_imm_int(b, value)
+                   : NULL;
+      }
+      if (nir_scalar_is_alu(o) && nir_scalar_alu_op(o) == nir_op_u2u64) {
+         nir_scalar narrow = nir_scalar_chase_alu_src(o, 0);
+         if (narrow.def->bit_size == 32)
+            return nir_mov_scalar(b, narrow);
+      }
+   }
+   return NULL;
+}
+
+static bool
+lower_root_load(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global_constant)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *offset = root_offset(b, intr->src[0].ssa);
+   if (!offset)
+      return false;
+
+   nir_def_replace(&intr->def,
+                   load_root_ubo(b, intr->def.num_components,
+                                 intr->def.bit_size, offset,
+                                 nir_intrinsic_align(intr)));
+   return true;
+}
+
+/* The address of the root table is its own first member. */
+static bool
+lower_root_address(nir_builder *b, nir_intrinsic_instr *intr,
+                   UNUSED void *data)
+{
+   unsigned offset;
+   if (intr->intrinsic == nir_intrinsic_load_root_agx)
+      offset = hk_root_descriptor_offset(root_desc_addr);
+   else if (intr->intrinsic == nir_intrinsic_load_descriptor_set_agx)
+      offset = hk_root_descriptor_offset(sets) +
+               nir_intrinsic_desc_set(intr) * sizeof(uint64_t);
+   else
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   load_root_ubo(b, 1, 64, nir_imm_int(b, offset), 8));
+   return true;
+}
+
+void
+hk_apple9_preprocess_nir(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+            nir_var_function_temp, 16);
+   NIR_PASS(_, nir, nir_split_var_copies);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_opt_dce);
+
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_frexp);
+   NIR_PASS(_, nir, nir_lower_alu);
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
+   NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
+      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      NIR_PASS(progress, nir, nir_opt_cse);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_undef);
+      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+   } while (progress);
+
+   NIR_PASS(_, nir, nir_opt_deref);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   nir->info.io_lowered = true;
+}
+
+VkResult
+hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
+                          struct hk_shader *shader)
+{
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_root_load,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_root_address,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_opt_cse);
+   NIR_PASS(_, nir, nir_opt_dce);
+
+   struct agx_apple9_compute_profile *profile = &shader->info.apple9.profile;
+   const char *reason = NULL;
+   if (!agx_compile_apple9_tiny(nir, &shader->b, profile, &reason)) {
+      if (reason && strstr(reason, "requires at least one SSBO store")) {
+         /* Nothing it computes is visible; dispatches do nothing. */
+         shader->info.apple9.empty = true;
+         return VK_SUCCESS;
+      }
+      if (debug_get_bool_option("HK_G15_PRINT_FAILED", false)) {
+         nir_print_shader(nir, stderr);
+         fprintf(stderr, "Apple9 compile failed: %s\n",
+                 reason ?: "unknown reason");
+      }
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Apple9 compute compile failed: %s",
+                       reason ?: "unknown reason");
+   }
+
+   bool textures = shader->b.info.apple9_texture_mask ||
+                   shader->b.info.apple9_sampler_mask ||
+                   shader->b.info.apple9_image_mask;
+   bool interface = profile->resource_binding_count > 0;
+   for (unsigned i = 0; i < profile->resource_binding_count; ++i) {
+      if (profile->resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_SHARED)
+         continue;
+      interface &=
+         profile->resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_UBO &&
+         profile->resource_binding[i] == HK_APPLE9_ROOT_BINDING;
+   }
+
+   if (textures || !interface || !agx_g15_compute_shader_supported(profile)) {
+      free(shader->b.binary);
+      shader->b.binary = NULL;
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "Apple9 compute shader needs a launch that is not "
+                       "supported yet (%s)",
+                       textures     ? "textures"
+                       : !interface ? "resource interface"
+                                    : "profile");
+   }
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_apple9_upload_shader(struct hk_device *dev, struct hk_shader *shader)
+{
+   if (shader->info.apple9.empty)
+      return VK_SUCCESS;
+
+   size_t size = shader->b.info.binary_size;
+   shader->bo =
+      agx_bo_create(&dev->dev, size, 0,
+                    AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK,
+                    "Apple9 shader");
+   if (!shader->bo)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   memcpy(agx_bo_map(shader->bo), shader->b.binary, size);
+   agx_bo_note_cpu_write(shader->bo, 0, size);
+   return VK_SUCCESS;
+}

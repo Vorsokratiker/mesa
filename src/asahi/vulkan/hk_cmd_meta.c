@@ -10,6 +10,7 @@
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
 #include "agx_pack.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -1359,6 +1360,16 @@ hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 }
 
+/* Apple9 dispatches have at most 65535 groups per axis, so split long copies
+ * and fills there. Whole groups per piece.
+ */
+static unsigned
+hk_max_linear_threads(struct hk_cmd_buffer *cmd, unsigned local_size)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   return hk_is_apple9(&dev->dev) ? 65535 * local_size : UINT32_MAX;
+}
+
 static void
 hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
 {
@@ -1366,9 +1377,9 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
     * that dst, src, and size are all properly aligned. Failing to check for
     * alignment on the buffers causes subtle and hard-to-debug issues!
     */
-   if (size >= 16 && (dst & 0xf) == 0 && (src & 0xf) == 0) {
-      unsigned uint4s = size / 16;
-      unsigned bytes = uint4s * 16;
+   while (size >= 16 && (dst & 0xf) == 0 && (src & 0xf) == 0) {
+      unsigned uint4s = MIN2(size / 16, hk_max_linear_threads(cmd, 32));
+      size_t bytes = (size_t)uint4s * 16;
 
       libagx_copy_uint4(cmd, agx_1d(uint4s), AGX_BARRIER_ALL, dst, src);
 
@@ -1377,8 +1388,13 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
       size -= bytes;
    }
 
-   if (size) {
-      libagx_copy_uchar(cmd, agx_1d(size), AGX_BARRIER_ALL, dst, src);
+   while (size) {
+      unsigned bytes = MIN2(size, hk_max_linear_threads(cmd, 16));
+      libagx_copy_uchar(cmd, agx_1d(bytes), AGX_BARRIER_ALL, dst, src);
+
+      dst += bytes;
+      src += bytes;
+      size -= bytes;
    }
 }
 
@@ -1493,11 +1509,21 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    uint64_t addr =
       vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
 
-   if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
-      libagx_fill_uint4(cmd, agx_2d(range / 16, 1), AGX_BARRIER_ALL,
-                        addr, 0, data, data, data, data);
-   } else {
-      libagx_fill(cmd, agx_1d(range / 4), AGX_BARRIER_ALL, addr, data);
+   bool vectorized = util_is_aligned(addr, 16) && util_is_aligned(range, 16);
+   unsigned element = vectorized ? 16 : 4;
+
+   for (size_t left = range / element; left;) {
+      unsigned count = MIN2(left, hk_max_linear_threads(cmd, 32));
+
+      if (vectorized) {
+         libagx_fill_uint4(cmd, agx_2d(count, 1), AGX_BARRIER_ALL, addr, 0,
+                           data, data, data, data);
+      } else {
+         libagx_fill(cmd, agx_1d(count), AGX_BARRIER_ALL, addr, data);
+      }
+
+      addr += (uint64_t)count * element;
+      left -= count;
    }
 }
 

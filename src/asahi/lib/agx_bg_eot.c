@@ -299,7 +299,10 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
    struct agx_precompiled_shader *p =
       rzalloc(cache->ht, struct agx_precompiled_shader);
 
-   if (cache->dev->chip == AGX_CHIP_G16G) {
+   /* The scratch helper of the older generations has no Apple9 counterpart:
+    * launch records carry the scratch size. */
+   if (cache->dev->chip == AGX_CHIP_G16G ||
+       (agx_g15_runs_compute(cache->dev) && program != LIBAGX_HELPER)) {
       agx_compile_apple9_precompiled(cache, p, program);
       p_atomic_set(&cache->precomp[program], p);
       return p;

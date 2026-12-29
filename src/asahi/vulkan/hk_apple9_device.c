@@ -1,0 +1,66 @@
+/*
+ * Copyright 2026 The Asahi Linux Contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "hk_apple9.h"
+
+#include "util/u_debug.h"
+#include "vk_device.h"
+#include "vk_extensions.h"
+#include "vk_physical_device.h"
+
+bool
+hk_apple9_device_allowed(const struct agx_device *dev)
+{
+   return dev->g15_graphics && agx_g15_runs_compute(dev) &&
+          debug_get_bool_option("HK_G15", false);
+}
+
+/* Each entry below is either plain runtime code or backed by a test. */
+
+void
+hk_apple9_limit_extensions(struct vk_device_extension_table *ext)
+{
+   const struct vk_device_extension_table all = *ext;
+   *ext = (struct vk_device_extension_table){0};
+
+#define KEEP(name) ext->name = all.name
+   KEEP(KHR_bind_memory2);
+   KEEP(KHR_copy_commands2);
+   KEEP(KHR_dedicated_allocation);
+   KEEP(KHR_descriptor_update_template);
+   KEEP(KHR_driver_properties);
+   KEEP(KHR_get_memory_requirements2);
+   KEEP(KHR_maintenance1);
+   KEEP(KHR_maintenance3);
+   KEEP(KHR_relaxed_block_layout);
+   KEEP(KHR_storage_buffer_storage_class);
+   KEEP(EXT_physical_device_drm);
+#undef KEEP
+}
+
+void
+hk_apple9_limit_features(struct vk_features *features)
+{
+   const struct vk_features all = *features;
+   *features = (struct vk_features){0};
+
+#define KEEP(name) features->name = all.name
+   /* The only feature Vulkan 1.0 requires. */
+   KEEP(robustBufferAccess);
+   KEEP(shaderUniformBufferArrayDynamicIndexing);
+   KEEP(shaderStorageBufferArrayDynamicIndexing);
+#undef KEEP
+}
+
+void
+hk_apple9_limit_properties(struct vk_properties *p)
+{
+   p->apiVersion = VK_MAKE_VERSION(1, 0, VK_HEADER_VERSION);
+   p->conformanceVersion = (VkConformanceVersion){0};
+   /* The kernel takes no timestamps on G15. */
+   p->timestampComputeAndGraphics = false;
+   /* agx_apple9_compute_grid_supported */
+   p->maxComputeWorkGroupCount[0] = 65535;
+}

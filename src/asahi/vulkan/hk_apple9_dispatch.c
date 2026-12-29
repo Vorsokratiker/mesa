@@ -1,0 +1,122 @@
+/*
+ * Copyright 2026 The Asahi Linux Contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "agx_apple9.h"
+#include "agx_bg_eot.h"
+#include "hk_apple9.h"
+#include "hk_cmd_buffer.h"
+#include "hk_device.h"
+#include "hk_shader.h"
+
+/* The kernel takes one contiguous stream of up to 64 KiB, so a full stream is
+ * followed by a second submission rather than by a stream link. */
+struct hk_cs *
+hk_apple9_get_cdm(struct hk_cmd_buffer *cmd, struct hk_cs **ptr)
+{
+   struct hk_cs *old = *ptr;
+   const size_t needed = AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE +
+                         AGX_CDM_STREAM_TERMINATE_LENGTH;
+
+   if (!old || (uint8_t *)old->end - (uint8_t *)old->current >= needed)
+      return hk_cmd_buffer_get_cs_general(cmd, ptr, true);
+
+   *ptr = NULL;
+   struct hk_cs *cs = hk_cmd_buffer_get_cs_general(cmd, ptr, true);
+   if (!cs) {
+      *ptr = old;
+      return NULL;
+   }
+
+   /* Directly after the full stream, whose place in the order it takes. Writes
+    * queued for the end of the stream move along. */
+   list_del(&cs->node);
+   list_add(&cs->node, &old->node);
+   cs->imm_writes = old->imm_writes;
+   old->imm_writes = (struct util_dynarray){0};
+   return cs;
+}
+
+static void
+dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
+         const struct agx_apple9_compute_profile *profile, uint64_t root,
+         struct agx_grid grid, struct agx_workgroup local)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (grid.mode != AGX_CDM_MODE_DIRECT) {
+      vk_command_buffer_set_error(
+         &cmd->vk, vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                             "indirect dispatch is not supported on G15 yet"));
+      return;
+   }
+   if (!grid.count[0] || !grid.count[1] || !grid.count[2])
+      return;
+
+   struct hk_cs *cs = hk_apple9_get_cdm(cmd, ptr);
+   if (!cs || !root) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   if (!cmd->apple9_pool.dev) {
+      agx_pool_init(&cmd->apple9_pool, &dev->dev, "Apple9 launch records",
+                    AGX_BO_LOW_VA | AGX_BO_WRITEBACK, false);
+   }
+
+   uint64_t addresses[AGX_APPLE9_COMPUTE_MAX_RESOURCES];
+   for (unsigned i = 0; i < profile->resource_binding_count; ++i) {
+      addresses[i] =
+         profile->resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_SHARED
+            ? AGX_APPLE9_COMPUTE_SHARED_ROOT
+            : root;
+   }
+
+   struct agx_apple9_compute_geometry geometry = {
+      .mode = AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT,
+      .threads = {grid.count[0], grid.count[1], grid.count[2]},
+      .local = {local.x, local.y, local.z},
+   };
+   uint64_t launch;
+   size_t size = 0;
+   if (agx_apple9_prepare_compute_dispatch(
+          &dev->dev, &cmd->apple9_pool, bo, profile, addresses,
+          profile->resource_binding_count, 0, 0, &geometry,
+          profile->preamble_size ? bo->va->addr + profile->preamble_offset : 0,
+          &launch))
+      size = agx_apple9_emit_dispatch(cs->current, launch, &geometry, 0, false,
+                                      profile);
+   if (!size) {
+      vk_command_buffer_set_error(
+         &cmd->vk, vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "Apple9 dispatch state could not be encoded"));
+      return;
+   }
+
+   /* The record ends in a full barrier. */
+   cs->current = (uint8_t *)cs->current + size;
+   cs->stats.cmds++;
+}
+
+void
+hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
+                   struct hk_shader *s, struct agx_grid grid,
+                   struct agx_workgroup local)
+{
+   if (s->info.apple9.empty)
+      return;
+
+   dispatch(cmd, ptr, s->bo, &s->info.apple9.profile,
+            hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE),
+            grid, local);
+}
+
+void
+hk_apple9_dispatch_precomp(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
+                           const struct agx_precompiled_shader *prog,
+                           struct agx_grid grid, uint64_t data)
+{
+   dispatch(cmd, ptr, prog->bo, &prog->apple9_profile, data, grid,
+            prog->b.workgroup);
+}

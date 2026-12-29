@@ -6,6 +6,7 @@
  * Copyright 2018 Intel Corporation
  * SPDX-License-Identifier: MIT
  */
+#include "hk_apple9.h"
 #include "hk_shader.h"
 
 #include "poly/nir/poly_nir.h"
@@ -175,7 +176,10 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
    /* Optimize but allow copies because we haven't lowered them yet */
-   agx_preprocess_nir(nir);
+   if (hk_is_apple9(&container_of(vk_pdev, struct hk_physical_device, vk)->dev))
+      hk_apple9_preprocess_nir(nir);
+   else
+      agx_preprocess_nir(nir);
 
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_lower_var_copies);
@@ -878,7 +882,10 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(progress, nir, nir_opt_sink, opts);
    NIR_PASS(progress, nir, nir_opt_move, opts);
 
-   bool soft_fault = agx_has_soft_fault(&dev->dev);
+   /* The G15 kernel reports soft faults, but a load past the end still counts
+    * as a GPU fault there. Bounded loads read the zero page instead. */
+   const bool apple9 = hk_is_apple9(&dev->dev);
+   bool soft_fault = agx_has_soft_fault(&dev->dev) && !apple9;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
             lower_load_global_constant_offset_instr, nir_metadata_none,
             &soft_fault);
@@ -921,6 +928,11 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_viewport_fs,
                nir_metadata_control_flow, NULL);
+   }
+
+   if (apple9) {
+      hk_apple9_preprocess_nir(nir);
+      return;
    }
 
    NIR_PASS(_, nir, agx_nir_lower_texture);
@@ -1070,6 +1082,27 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                struct hk_shader *shader, mesa_shader_stage sw_stage, bool hw,
                nir_xfb_info *xfb_info, unsigned set_count)
 {
+   if (hk_is_apple9(&dev->dev)) {
+      VkResult result =
+         sw_stage == MESA_SHADER_COMPUTE
+            ? hk_apple9_compile_compute(dev, nir, shader)
+            : vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                        "%s shaders are not supported on G15 yet",
+                        _mesa_shader_stage_to_abbrev(sw_stage));
+      ralloc_free(nir);
+      if (result != VK_SUCCESS)
+         return result;
+
+      shader->code_ptr = shader->b.binary;
+      shader->code_size = shader->b.info.binary_size;
+      shader->info.stage = sw_stage;
+      shader->info.set_count = set_count;
+      result = hk_init_link_ht(shader, sw_stage);
+      if (result != VK_SUCCESS)
+         return vk_error(dev, result);
+      return hk_apple9_upload_shader(dev, shader);
+   }
+
    unsigned nr_vbos = 0;
    bool kill_psiz = false;
 
@@ -1632,6 +1665,9 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    shader->b.binary = (void *)shader->code_ptr;
+   if (hk_is_apple9(&dev->dev))
+      return hk_apple9_upload_shader(dev, shader);
+
    hk_upload_shader(dev, shader);
    return VK_SUCCESS;
 }

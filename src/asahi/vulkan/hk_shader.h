@@ -109,6 +109,12 @@ struct hk_shader_info {
    uint8_t cull_distance_array_size;
    uint8_t set_count;
 
+   /* Launch state of an Apple9 compute shader. empty: no visible effect. */
+   struct {
+      struct agx_apple9_compute_profile profile;
+      bool empty;
+   } apple9;
+
    /* XXX: is there a less goofy way to do this? I really don't want dynamic
     * allocation here.
     */

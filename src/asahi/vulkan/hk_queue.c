@@ -12,6 +12,7 @@
  * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
  */
+#include "hk_apple9.h"
 #include "hk_queue.h"
 #include "hk_buffer.h"
 
@@ -81,6 +82,11 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
                        struct drm_asahi_cmd_compute *cmd)
 {
    size_t len = cs->stream_linked ? 65536 /* XXX */ : (cs->current - cs->start);
+
+   /* The G15 bound is just past the first word of the terminator, as in the GL
+    * driver. */
+   if (hk_is_apple9(&dev->dev))
+      len -= AGX_CDM_STREAM_TERMINATE_LENGTH - sizeof(uint32_t);
 
    *cmd = (struct drm_asahi_cmd_compute){
       .cdm_ctrl_stream_base = cs->addr,
@@ -277,7 +283,7 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
    /* XXX: don't trap */
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_SUBMIT failed: %m\n");
-      assert(0);
+      return VK_ERROR_DEVICE_LOST;
    }
 
    return VK_SUCCESS;
@@ -838,6 +844,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             asahi_fill_cdm_command(dev, cs, &cmd);
             util_dynarray_append(&payload, cmd);
             nr_cdm++;
+         } else if (hk_is_apple9(&dev->dev)) {
+            util_dynarray_fini(&payload);
+            return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                             "renders are not supported on G15 yet");
          } else {
             assert(cs->type == HK_CS_VDM);
             perf_debug(cmdbuf, "%u: Submitting VDM with %u API draws, %u draws",

@@ -4,6 +4,7 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "hk_apple9.h"
 #include "hk_device.h"
 
 #include "agx_bg_eot.h"
@@ -414,6 +415,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * null fragment shaders. We do this at device-time to make binds cheap.
     * Regardless, compiling this shader should be fast.
     */
+   if (hk_is_apple9(&dev->dev)) /* TODO: with the Apple9 fragment shaders */
+      goto done;
+
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   &agx_nir_options, "empty FS");
    struct vk_shader_compile_info info = {
@@ -427,6 +431,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_meta;
    }
 
+done:
    *pDevice = hk_device_to_handle(dev);
 
    simple_mtx_init(&dev->scratch.lock, mtx_plain);

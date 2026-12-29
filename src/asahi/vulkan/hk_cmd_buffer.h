@@ -512,6 +512,9 @@ struct hk_cmd_buffer {
 
    /* Owned large BOs */
    struct util_dynarray large_bos;
+
+   /* Apple9 launch and resource records. Set up by the first dispatch. */
+   struct agx_pool apple9_pool;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,
