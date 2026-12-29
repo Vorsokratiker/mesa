@@ -175,7 +175,8 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
       /* reported below */
    } else if (fs) {
       const nir_lower_single_sampled_options options = {0};
-      NIR_PASS(_, nir, nir_lower_single_sampled, &options);
+      if (fs->blend[0].samples <= 1)
+         NIR_PASS(_, nir, nir_lower_single_sampled, &options);
       ok = agx_compile_apple9_fragment_mrt(nir, &fs->varyings, fs->blend,
                                            fs->nr_targets, &part, &reason);
    } else {
@@ -307,7 +308,7 @@ get_internal(struct hk_device *dev, enum internal_program program,
       for (unsigned rt = 0; rt < tile->count; ++rt) {
          struct agx_apple9_blend *blend = &key.fs.blend[rt];
          blend->format = tile->formats[rt];
-         blend->samples = 1;
+         blend->samples = tile->samples;
          blend->colormask = tile->mask & BITFIELD_BIT(rt) ? 0xf : 0;
          blend->rgb_src = blend->alpha_src = PIPE_BLENDFACTOR_ONE;
          blend->rgb_dst = blend->alpha_dst = PIPE_BLENDFACTOR_ZERO;
@@ -492,7 +493,7 @@ prepare_tile_program(struct hk_cmd_buffer *cmd,
       unsupported(cmd, "Apple9 tile %s program does not link", name);
       return 0;
    }
-   pipeline.samples = 1;
+   pipeline.samples = tile->samples;
    /* sRGB targets are converted in the shader. */
    for (unsigned rt = 0; rt < tile->count; ++rt)
       pipeline.color_formats[rt] = tile_format(tile->formats[rt]);
@@ -548,12 +549,12 @@ view_image(const struct hk_image_view *view)
 /* One layer of one level of the given size. */
 static bool
 target_view(const struct hk_image_view *view, unsigned plane, unsigned width,
-            unsigned height)
+            unsigned height, unsigned samples)
 {
    const struct vk_image *image = view->vk.image;
    const struct ail_layout *layout = &view_image(view)->planes[plane].layout;
    const unsigned level = view->vk.base_mip_level;
-   return image->samples == 1 && view->vk.layer_count == 1 &&
+   return image->samples == samples && view->vk.layer_count == 1 &&
           !layout->compressed &&
           (layout->tiling == AIL_TILING_GPU ||
            (image->mip_levels == 1 && image->array_layers == 1)) &&
@@ -571,10 +572,10 @@ stencil_plane(const struct hk_image_view *view)
 
 static bool
 zs_view(const struct hk_image_view *view, unsigned plane, unsigned width,
-        unsigned height)
+        unsigned height, unsigned samples)
 {
    const struct ail_layout *layout = &view_image(view)->planes[plane].layout;
-   return target_view(view, plane, width, height) &&
+   return target_view(view, plane, width, height, samples) &&
           view->vk.base_mip_level == 0 && layout->tiling == AIL_TILING_GPU;
 }
 
@@ -602,8 +603,9 @@ set_tile_layout(struct agx_tilebuffer_layout *tib,
       bytes += 4 * agx_apple9_color_words(formats[rt]);
    }
    tib->sample_size_B = ALIGN_POT(bytes, 8);
-   tib->tile_size = 32 * 32;
-   return bytes <= agx_g15_max_tile_bytes(1);
+   tib->tile_size = tib->nr_samples == 4 ? 32 * 16 : 32 * 32;
+   return tib->sample_size_B * tib->nr_samples <=
+          agx_g15_max_tile_bytes(tib->nr_samples);
 }
 
 bool
@@ -615,10 +617,14 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
    const unsigned count = MAX2(render->color_att_count, 1);
    const unsigned width = render->cr.width, height = render->cr.height;
 
+   /* Without attachments, only a sample count of 1 is supported. */
+   const unsigned samples = MAX2(render->tilebuffer.nr_samples, 1);
+   render->tilebuffer.nr_samples = samples;
+
    hk_apple9_init_pools(cmd);
 
    if (!agx_g15_graphics_target_supported(
-          width, height, 1, 1, 0, 0, 0, 0,
+          width, height, 1, samples, 0, 0, 0, 0,
           agx_g15_graphics_target_stride(width) * height, true, false)) {
       unsupported(cmd, "%ux%u render is not supported on G15 yet", width,
                   height);
@@ -635,7 +641,7 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
 
    struct agx_apple9_tile_key tile;
    memset(&tile, 0, sizeof(tile));
-   tile.samples = 1;
+   tile.samples = samples;
    tile.count = count;
    struct agx_apple9_tile_constants constants;
    memset(&constants, 0, sizeof(constants));
@@ -647,17 +653,13 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       struct hk_image_view *view = render->color_att[rt].iview;
       if (!view)
          continue;
-      if (render->color_att[rt].resolve_mode) {
-         unsupported(cmd, "resolves are not supported on G15 yet");
-         return false;
-      }
-
       const struct ail_layout *layout = &view_image(view)->planes[0].layout;
       const enum pipe_format format = hk_format_to_pipe_format(view->vk.format);
       const bool linear = layout->tiling == AIL_TILING_LINEAR;
-      if (view->plane_count != 1 || !target_view(view, 0, width, height) ||
+      if (view->plane_count != 1 || !target_view(view, 0, width, height, samples) ||
           !agx_g15_graphics_target_supported(
-             width, height, 1, 1, 0, 0, 0, linear ? layout->linear_stride_B : 0,
+             width, height, 1, samples, 0, 0, 0,
+             linear ? layout->linear_stride_B : 0,
              layout->size_B, hk_apple9_is_target_format(format, linear),
              linear)) {
          unsupported(cmd, "%ux%u %s image cannot be a G15 colour target yet",
@@ -682,7 +684,7 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
                     ail_get_layer_offset_B(layout, view->vk.base_array_layer),
          .linear_stride_B = linear ? layout->linear_stride_B : 0,
          .page_aligned_layers = layout->page_aligned_layers,
-         .samples = 1,
+         .samples = samples,
          .mipmapped = layout->levels > 1,
          .last_level = layout->levels - 1,
       };
@@ -714,14 +716,14 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
    const struct hk_image_view *stencil = render->stencil_att.iview;
    if (z) {
       const enum pipe_format format = view_image(z)->planes[0].layout.format;
-      if (render->depth_att.resolve_mode || !zs_view(z, 0, width, height) ||
+      if (!zs_view(z, 0, width, height, samples) ||
           (format != PIPE_FORMAT_Z32_FLOAT && format != PIPE_FORMAT_Z16_UNORM)) {
          unsupported(cmd, "depth buffer cannot be used on G15 yet");
          return false;
       }
    }
-   if (stencil && (render->stencil_att.resolve_mode ||
-                   !zs_view(stencil, stencil_plane(stencil), width, height))) {
+   if (stencil &&
+       !zs_view(stencil, stencil_plane(stencil), width, height, samples)) {
       unsupported(cmd, "stencil buffer cannot be used on G15 yet");
       return false;
    }
@@ -810,9 +812,13 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
       return "triangle fan with flat inputs";
    if (dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
       return "polygon mode";
-   if (dyn->ms.rasterization_samples > 1 || dyn->ms.alpha_to_coverage_enable ||
-       dyn->ms.alpha_to_one_enable || !(dyn->ms.sample_mask & 1))
-      return "multisample state";
+   if (MAX2(dyn->ms.rasterization_samples, 1) !=
+       gfx->render.tilebuffer.nr_samples)
+      return "sample count other than that of the targets";
+   if (gfx->render.tilebuffer.nr_samples == 1 &&
+       (dyn->ms.alpha_to_coverage_enable || dyn->ms.alpha_to_one_enable ||
+        !(dyn->ms.sample_mask & 1)))
+      return "single-sampled multisample state";
    if (dyn->vp.viewport_count > 1 ||
        (!dyn->vp.viewport_count && !dyn->rs.rasterizer_discard_enable))
       return "number of viewports";
@@ -838,12 +844,19 @@ target_format(const struct hk_graphics_state *gfx, unsigned rt)
 
 static void
 fill_blend(const struct vk_dynamic_graphics_state *dyn,
-           struct agx_apple9_blend *blend, unsigned rt, enum pipe_format format)
+           struct agx_apple9_blend *blend, unsigned rt, enum pipe_format format,
+           unsigned samples)
 {
    const struct vk_color_blend_attachment_state *cb = &dyn->cb.attachments[rt];
 
    blend->format = format;
-   blend->samples = 1;
+   blend->samples = samples;
+   if (samples > 1) {
+      blend->disabled_samples = ~dyn->ms.sample_mask & BITFIELD_MASK(samples);
+      blend->alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
+      blend->alpha_to_one = dyn->ms.alpha_to_one_enable &&
+                            !util_format_is_pure_integer(format);
+   }
    blend->rgb_func = blend->alpha_func = PIPE_BLEND_ADD;
    blend->rgb_src = blend->alpha_src = PIPE_BLENDFACTOR_ONE;
    blend->rgb_dst = blend->alpha_dst = PIPE_BLENDFACTOR_ZERO;
@@ -1282,14 +1295,15 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       fs_key.varyings = vertex->varyings;
       fs_key.nr_targets = MAX2(gfx->render.color_att_count, 1);
       for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt)
-         fill_blend(dyn, &fs_key.blend[rt], rt, target_format(gfx, rt));
+         fill_blend(dyn, &fs_key.blend[rt], rt, target_format(gfx, rt),
+                    gfx->render.tilebuffer.nr_samples);
       if (fs) {
          result = get_variant(dev, fs, NULL, &fs_key, &fragment);
       } else {
          /* A tile program without targets is an empty shader. */
          struct agx_apple9_tile_key empty;
          memset(&empty, 0, sizeof(empty));
-         empty.samples = 1;
+         empty.samples = gfx->render.tilebuffer.nr_samples;
          empty.count = fs_key.nr_targets;
          for (unsigned rt = 0; rt < empty.count; ++rt)
             empty.formats[rt] = fs_key.blend[rt].format;
@@ -1342,7 +1356,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    bind_textures(cmd, vertex, &vs_textures, 0, &record);
    bind_textures(cmd, fragment, &fs_textures, 1, &record);
 
-   pipeline.samples = 1;
+   pipeline.samples = gfx->render.tilebuffer.nr_samples;
    /* sRGB targets are converted in the shader. */
    for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt) {
       const struct hk_image_view *view = gfx->render.color_att[rt].iview;
@@ -1455,9 +1469,9 @@ hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(c->zls_ctrl));
 
    agx_tilebuffer_set_drm_cmd(c, &cs->tib);
-   c->samples = 1;
+   c->samples = cs->tib.nr_samples;
    c->sample_size_B = cs->tib.sample_size_B;
-   c->ppp_multisamplectl = cs->ppp_multisamplectl;
+   c->ppp_multisamplectl = hk_default_sample_positions(c->samples);
 
    const float tan_60 = 1.732051f;
    c->isp_merge_upper_x = fui(tan_60 / cs->cr.width);
