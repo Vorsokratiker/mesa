@@ -137,6 +137,7 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(EXT_attachment_feedback_loop_layout);
    KEEP(EXT_host_image_copy);
    KEEP(EXT_robustness2);
+   KEEP(KHR_shader_float_controls2);
    KEEP(EXT_shader_object);
    KEEP(EXT_pipeline_robustness);
    KEEP(EXT_non_seamless_cube_map);
@@ -343,6 +344,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(runtimeDescriptorArray);
    KEEP(mutableDescriptorType);
    KEEP(robustBufferAccess2);
+   KEEP(shaderFloatControls2);
    KEEP(shaderObject);
    KEEP(pipelineRobustness);
    KEEP(image2DViewOf3D);
@@ -388,20 +390,13 @@ hk_apple9_limit_properties(struct vk_properties *p)
    const unsigned minor = debug_get_num_option("HK_G15_TEST_API_MINOR", 3);
    p->apiVersion = VK_MAKE_VERSION(1, MIN2(minor, 3), VK_HEADER_VERSION);
    p->conformanceVersion = (VkConformanceVersion){0};
-   /* Not proven: how shaders treat denormals and signed zeros. Operations
-    * between invocations exist in compute and fragment shaders. */
+   /* Minimum, maximum, sign changes and moves keep denormals. */
+   p->shaderDenormFlushToZeroFloat32 = false;
+   /* Operations between invocations exist in compute and fragment shaders. */
    p->subgroupSupportedStages =
       VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
    p->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
    p->subgroupQuadOperationsInAllStages = true;
-   p->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
-   p->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
-   p->shaderSignedZeroInfNanPreserveFloat16 = false;
-   p->shaderSignedZeroInfNanPreserveFloat32 = false;
-   p->shaderDenormPreserveFloat16 = false;
-   p->shaderDenormFlushToZeroFloat32 = false;
-   p->shaderRoundingModeRTEFloat16 = false;
-   p->shaderRoundingModeRTEFloat32 = false;
    /* The largest render the kernel takes. */
    p->maxFramebufferWidth = p->maxFramebufferHeight = 8192;
    p->maxViewportDimensions[0] = p->maxViewportDimensions[1] = 8192;
