@@ -569,6 +569,17 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    hk_merge_render_iview(
       render, render->depth_att.iview ?: render->stencil_att.iview, true);
 
+   /* On Apple9 the render is as large as the depth buffer: that size is the
+    * only one that is known to work. The render area is inside of all
+    * attachments, and tiles leave the rest of a larger colour target alone.
+    */
+   const unsigned full_width = render->cr.width;
+   const unsigned full_height = render->cr.height;
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev) && render->cr.zls_width) {
+      render->cr.width = render->cr.zls_width;
+      render->cr.height = render->cr.zls_height;
+   }
+
    /* Infer for attachmentless. samples is inferred at draw-time. */
    render->cr.width =
       MAX2(render->cr.width, render->area.offset.x + render->area.extent.width);
@@ -611,8 +622,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     */
    bool incomplete_render_area =
       render->area.offset.x > 0 || render->area.offset.y > 0 ||
-      render->area.extent.width < render->cr.width ||
-      render->area.extent.height < render->cr.height ||
+      render->area.extent.width < MAX2(render->cr.width, full_width) ||
+      render->area.extent.height < MAX2(render->cr.height, full_height) ||
       (render->view_mask &&
        render->view_mask != BITFIELD64_MASK(render->cr.layers));
 

@@ -1034,10 +1034,8 @@ target_view(const struct hk_image_view *view, unsigned plane, unsigned width,
           !layout->compressed &&
           (layout->tiling == AIL_TILING_GPU ||
            (image->mip_levels == 1 && image->array_layers == 1)) &&
-          (layout->tiling == AIL_TILING_GPU
-              ? (u_minify(layout->width_px, level) <= width &&
-                 u_minify(layout->height_px, level) <= height)
-              : (layout->width_px == width && layout->height_px == height)) &&
+          (layout->tiling == AIL_TILING_GPU ||
+           (layout->width_px == width && layout->height_px == height)) &&
           !view_image(view)->planes[plane].sparse_map;
 }
 
