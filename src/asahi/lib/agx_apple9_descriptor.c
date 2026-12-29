@@ -15,8 +15,9 @@ void
 agx_apple9_pack_sampler(void *out, const struct agx_apple9_sampler *s)
 {
    assert(s->mip_filter <= AGX_MIP_FILTER_LINEAR);
-   assert(s->wrap_s <= AGX_WRAP_CLAMP_GL && s->wrap_t <= AGX_WRAP_CLAMP_GL &&
-          s->wrap_r <= AGX_WRAP_CLAMP_GL);
+   assert(s->wrap_s <= AGX_WRAP_MIRRORED_CLAMP_TO_EDGE &&
+          s->wrap_t <= AGX_WRAP_MIRRORED_CLAMP_TO_EDGE &&
+          s->wrap_r <= AGX_WRAP_MIRRORED_CLAMP_TO_EDGE);
 
    unsigned anisotropy = util_logbase2(
       util_next_power_of_two(CLAMP(s->max_anisotropy, 1, 16)));

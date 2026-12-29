@@ -657,12 +657,12 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
                   height);
       return false;
    }
-   if (render->view_mask || render->layer_count != 1 ||
-       (render->flags &
-        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))) {
-      unsupported(cmd, "layered, multiview and suspended renders are not "
-                       "supported on G15 yet (%u layers, flags %#x)",
-                  render->layer_count, (unsigned)render->flags);
+   /* A resumed render gets its first control stream from the first draw, and
+    * that one loads all targets. */
+   if (render->view_mask || render->layer_count != 1) {
+      unsupported(cmd, "layered and multiview renders are not supported on "
+                       "G15 yet (%u layers)",
+                  render->layer_count);
       return false;
    }
 
@@ -1500,7 +1500,19 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    if (!agx_apple9_prepare_draw(
           &dev->dev, &cmd->apple9_pool, &cmd->apple9_context_pool, &pipeline,
           &record, cmd->apple9_has_previous ? &cmd->apple9_previous : NULL)) {
-      unsupported(cmd, "draw state outside what is proven on G15");
+      const struct agx_apple9_render_stage *refused =
+         !agx_g15_graphics_stage_allowed(vertex, false)     ? vertex
+         : !agx_g15_graphics_stage_allowed(fragment, true) ? fragment
+                                                            : NULL;
+      if (refused)
+         unsupported(cmd,
+                     "%s shader outside what is proven on G15 (%u bytes of "
+                     "scratch, %u of preamble, %u resources, stores %#x)",
+                     refused == vertex ? "vertex" : "fragment",
+                     refused->scratch_size, refused->preamble_size,
+                     refused->resource_count, refused->resource_write_mask);
+      else
+         unsupported(cmd, "draw state outside what is proven on G15");
       return;
    }
    cmd->apple9_previous = record;

@@ -28,16 +28,33 @@ hk_apple9_limit_extensions(struct vk_device_extension_table *ext)
 #define KEEP(name) ext->name = all.name
    KEEP(KHR_bind_memory2);
    KEEP(KHR_copy_commands2);
+   KEEP(KHR_create_renderpass2);
    KEEP(KHR_dedicated_allocation);
    KEEP(KHR_descriptor_update_template);
    KEEP(KHR_driver_properties);
+   KEEP(KHR_dynamic_rendering);
+   KEEP(KHR_format_feature_flags2);
    KEEP(KHR_get_memory_requirements2);
+   KEEP(KHR_image_format_list);
+   KEEP(KHR_imageless_framebuffer);
    KEEP(KHR_maintenance1);
+   KEEP(KHR_maintenance2);
    KEEP(KHR_maintenance3);
+   KEEP(KHR_push_descriptor);
    KEEP(KHR_relaxed_block_layout);
+   KEEP(KHR_sampler_mirror_clamp_to_edge);
+   KEEP(KHR_separate_depth_stencil_layouts);
    KEEP(KHR_storage_buffer_storage_class);
    KEEP(KHR_swapchain);
+   KEEP(KHR_synchronization2);
+   KEEP(KHR_timeline_semaphore);
+   KEEP(KHR_uniform_buffer_standard_layout);
+   KEEP(KHR_vertex_attribute_divisor);
+   KEEP(EXT_extended_dynamic_state);
+   KEEP(EXT_extended_dynamic_state2);
    KEEP(EXT_physical_device_drm);
+   KEEP(EXT_scalar_block_layout);
+   KEEP(EXT_vertex_attribute_divisor);
 #undef KEEP
 }
 
@@ -58,6 +75,22 @@ hk_apple9_limit_features(struct vk_features *features)
    KEEP(shaderStorageImageExtendedFormats);
    KEEP(shaderStorageImageArrayDynamicIndexing);
    KEEP(textureCompressionBC);
+   KEEP(depthBiasClamp);
+   KEEP(depthClamp);
+   KEEP(fullDrawIndexUint32);
+   KEEP(independentBlend);
+   KEEP(samplerAnisotropy);
+   KEEP(dynamicRendering);
+   KEEP(extendedDynamicState);
+   KEEP(extendedDynamicState2);
+   KEEP(imagelessFramebuffer);
+   KEEP(samplerMirrorClampToEdge);
+   KEEP(scalarBlockLayout);
+   KEEP(separateDepthStencilLayouts);
+   KEEP(synchronization2);
+   KEEP(timelineSemaphore);
+   KEEP(uniformBufferStandardLayout);
+   KEEP(vertexAttributeInstanceRateDivisor);
 #undef KEEP
 }
 
