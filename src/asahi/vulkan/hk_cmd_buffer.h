@@ -426,6 +426,10 @@ struct hk_cs {
    struct drm_asahi_attachment apple9_color[HK_MAX_RTS], apple9_depth,
       apple9_stencil;
    uint64_t apple9_prims;
+   /* A draw of this render has a fragment shader that stores. Each pixel has
+    * one fragment waiting for its shader. An opaque draw replaces it, others
+    * shade it first: so no draw after it is opaque. */
+   bool apple9_keep_hidden;
    bool apple9_writes_memory; /* a vertex or fragment shader stores */
 };
 

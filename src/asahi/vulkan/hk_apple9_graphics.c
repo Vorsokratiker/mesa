@@ -373,6 +373,8 @@ count_samples(nir_shader *nir, const struct fragment_key *key)
    nir_lower_returns(nir);
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    struct query_state state = {.key = key};
+   /* Then the tests, and the count, are before the shader. */
+   const bool early = nir->info.fs.early_fragment_tests;
 
    if (key->query_only) {
       state.dead =
@@ -396,7 +398,7 @@ count_samples(nir_shader *nir, const struct fragment_key *key)
    const unsigned samples = MAX2(key->blend[0].samples, 1);
    nir_def *mask = nir_iand_imm(&b, nir_load_sample_mask_in(&b),
                                 key->query_samples & BITFIELD_MASK(samples));
-   if (state.dead)
+   if (state.dead && !early)
       mask = nir_iand(&b, mask, nir_inot(&b, nir_load_var(&b, state.dead)));
 
    nir_push_if(&b, nir_ine_imm(&b, mask, 0));
@@ -1068,7 +1070,7 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
    const unsigned width = render->cr.width, height = render->cr.height;
    const unsigned layers = render->cr.layers;
 
-   /* Without attachments, only a sample count of 1 is supported. */
+   /* Without attachments, draws decide: see set_free_samples(). */
    const unsigned samples = MAX2(render->tilebuffer.nr_samples, 1);
    render->tilebuffer.nr_samples = samples;
 
@@ -2028,6 +2030,32 @@ vertex_stages_store(struct hk_graphics_state *gfx)
    return false;
 }
 
+/* Without attachments, the pipelines choose the number of samples. */
+static void
+set_free_samples(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const unsigned samples = MAX2(dyn->ms.rasterization_samples, 1);
+
+   if (dyn->rs.rasterizer_discard_enable ||
+       samples == render->tilebuffer.nr_samples || render->depth_att.iview ||
+       render->stencil_att.iview)
+      return;
+   for (unsigned rt = 0; rt < render->color_att_count; ++rt) {
+      if (render->color_att[rt].iview)
+         return;
+   }
+
+   /* The number is that of a whole render. */
+   if (cmd->current_cs.gfx)
+      hk_cmd_buffer_end_graphics(cmd);
+   const VkRenderingInfo nothing = {0};
+   render->tilebuffer.nr_samples = samples;
+   hk_apple9_begin_rendering(cmd, &nothing, false);
+}
+
 struct draw_pass {
    const struct agx_apple9_render_stage *fragment;
    struct agx_apple9_render_pipeline pipeline;
@@ -2074,7 +2102,9 @@ emit_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t draw_id,
     * pixel. */
    record.reads_tile = fragment->reads_tile;
    /* It must not remove fragments whose shader stores, either. */
-   record.reads_tile |= (fs && fs->info.writes_memory) || pass->key.query;
+   const bool stores = (fs && fs->info.writes_memory) || pass->key.query;
+   record.reads_tile |= stores || cs->apple9_keep_hidden;
+   cs->apple9_keep_hidden |= stores;
    if (pass->query_only) {
       /* The draw after this one writes depth and stencil. */
       for (unsigned face = 0; face < 2; ++face) {
@@ -2235,6 +2265,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       unsupported(cmd, "pipeline without a vertex shader on G15");
       return;
    }
+   set_free_samples(cmd);
    const bool prerast = hk_apple9_needs_prerast(cmd, draw);
    const enum mesa_prim prim = hk_rast_prim(cmd);
    struct hk_shader *vs = hk_bound_hw_vs(gfx);
@@ -2307,7 +2338,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       split = fs_key.blend[0].disabled_samples ||
               fs_key.blend[0].alpha_to_coverage ||
               (fs && (fs->info.fs_kills || fs->info.writes_memory));
-      if (fs && fs->info.fs_writes_zs) {
+      if (fs && fs->info.fs_writes_zs && !fs->info.fs_early_tests) {
          unsupported(cmd, "occlusion query of a shader that writes depth or "
                           "stencil: not supported on G15 yet");
          return;
