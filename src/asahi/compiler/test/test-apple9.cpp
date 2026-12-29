@@ -5142,20 +5142,16 @@ TEST(Apple9Compiler, IntegerAndFloatDoNotDependOnInputCount)
    }
 }
 
-TEST(Apple9Compiler, CoherentAccessAndVolatileRestriction)
+TEST(Apple9Compiler, CoherentAndVolatileAccessCompile)
 {
    for (enum gl_access_qualifier access : {ACCESS_VOLATILE, ACCESS_COHERENT}) {
+      SCOPED_TRACE(access == ACCESS_VOLATILE ? "volatile" : "coherent");
       nir_shader *nir = apple9_ssbo_reduce_shader(2, false, access);
       struct agx_shader_part compiled = {};
       const char *reason = nullptr;
-      bool ok = agx_compile_apple9_tiny(nir, &compiled, nullptr, &reason);
-      if (access == ACCESS_COHERENT) {
-         EXPECT_TRUE(ok) << (reason ? reason : "no diagnostic");
-         free(compiled.binary);
-      } else {
-         EXPECT_FALSE(ok);
-         EXPECT_NE(reason, nullptr);
-      }
+      EXPECT_TRUE(agx_compile_apple9_tiny(nir, &compiled, nullptr, &reason))
+         << (reason ? reason : "no diagnostic");
+      free(compiled.binary);
       ralloc_free(nir);
    }
 }

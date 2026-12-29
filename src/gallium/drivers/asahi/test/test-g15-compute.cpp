@@ -134,7 +134,7 @@ TEST(G15Compute, EntryConversionPreservesCompactAndRejectsWithoutWriting)
    }
 }
 
-TEST(G15Compute, FirstProfileRejectsUnqualifiedResourceAndHelperClasses)
+TEST(G15Compute, AdmitsQualifiedShadersAndRejectsTheRest)
 {
    agx_apple9_compute_profile p = {};
    p.abi = AGX_APPLE9_COMPUTE_ABI_DIRECT_BUFFERS;
@@ -149,22 +149,41 @@ TEST(G15Compute, FirstProfileRejectsUnqualifiedResourceAndHelperClasses)
    p.resource_read_mask = 1;
    EXPECT_TRUE(agx_g15_compute_shader_supported(&p));
    auto good = p;
-   for (unsigned field = 0; field < 13; ++field) {
+
+   /* Qualified one after the other since the first profile. */
+   for (unsigned field = 0; field < 12; ++field) {
+      SCOPED_TRACE(field);
+      p = good;
+      switch (field) {
+      case 0: p.resource_binding_count = 2; break;
+      case 1: p.resource_binding[0] = 1; break;
+      case 2: p.resource_kind[0] = AGX_APPLE9_COMPUTE_RESOURCE_UBO; break;
+      case 3: p.resource_read_mask = 2; break;
+      case 4: p.resource_write_mask = 0; break;
+      case 5: p.variable_local_size = true; break;
+      case 6: p.local_size[0] = 1024; break;
+      case 7: p.required_threadgroup_memory_bytes = 128; break;
+      case 8: p.scratch_size = 16; break;
+      case 9: p.preamble_size = 2; break;
+      case 10: p.atomic_frame_size = 4; break;
+      case 11: p.writes_global = true; break;
+      }
+      EXPECT_TRUE(agx_g15_compute_shader_supported(&p));
+   }
+
+   EXPECT_FALSE(agx_g15_compute_shader_supported(nullptr));
+   for (unsigned field = 0; field < 5; ++field) {
+      SCOPED_TRACE(field);
       p = good;
       switch (field) {
       case 0: p.abi = AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES; break;
-      case 1: p.resource_binding_count = 2; break;
-      case 2: p.resource_binding[0] = 1; break;
-      case 3: p.resource_kind[0] = AGX_APPLE9_COMPUTE_RESOURCE_UBO; break;
-      case 4: p.resource_read_mask = 2; break;
-      case 5: p.resource_write_mask = 0; break;
-      case 6: p.variable_local_size = true; break;
-      case 7: p.local_size[0] = 2; break;
-      case 8: p.required_threadgroup_memory_bytes = 128; break;
-      case 9: p.scratch_size = 16; break;
-      case 10: p.preamble_size = 2; break;
-      case 11: p.atomic_frame_size = 4; break;
-      case 12: p.writes_global = true; break;
+      case 1: p.resource_binding_count = 0; break;
+      case 2: p.resource_binding_count = AGX_APPLE9_COMPUTE_MAX_RESOURCES + 1; break;
+      case 3:
+         p.resource_kind[0] = (enum agx_apple9_compute_resource_kind)(
+            AGX_APPLE9_COMPUTE_RESOURCE_SHARED + 1);
+         break;
+      case 4: p.local_size[0] = 1025; break;
       }
       EXPECT_FALSE(agx_g15_compute_shader_supported(&p));
    }
@@ -232,7 +251,7 @@ TEST(G15Graphics, RejectsBadContextAndInheritedComputeContracts)
    }
 }
 
-TEST(G15Graphics, LinearRgba8TargetsUpTo256AreAdmitted)
+TEST(G15Graphics, TargetLimits)
 {
    auto check = [](unsigned w, unsigned h, unsigned layers, unsigned samples,
                    unsigned level, unsigned first, unsigned last, uint64_t stride,
@@ -246,8 +265,10 @@ TEST(G15Graphics, LinearRgba8TargetsUpTo256AreAdmitted)
    EXPECT_TRUE(check(200,120,1,1,0,0,0,896,107520,true,true));
    EXPECT_TRUE(check(1,1,1,1,0,0,0,128,128,true,true));
    EXPECT_FALSE(check(200,120,1,1,0,0,0,800,96000,true,true));
-   EXPECT_FALSE(check(257,128,1,1,0,0,0,1152,147456,true,true));
-   EXPECT_FALSE(check(128,257,1,1,0,0,0,512,131584,true,true));
+   EXPECT_TRUE(check(257,128,1,1,0,0,0,1152,147456,true,true));
+   EXPECT_TRUE(check(8192,8192,1,1,0,0,0,32768,0x10000000,true,true));
+   EXPECT_FALSE(check(8193,128,1,1,0,0,0,32896,4210688,true,true));
+   EXPECT_FALSE(check(128,8193,1,1,0,0,0,512,4194816,true,true));
    EXPECT_FALSE(check(0,128,1,1,0,0,0,0,0,true,true));
    EXPECT_FALSE(check(128,128,2,1,0,0,0,512,65536,true,true));
    EXPECT_FALSE(check(128,128,1,2,0,0,0,512,65536,true,true));
@@ -258,5 +279,9 @@ TEST(G15Graphics, LinearRgba8TargetsUpTo256AreAdmitted)
    EXPECT_FALSE(check(128,128,1,1,0,0,0,1024,65536,true,true));
    EXPECT_FALSE(check(128,128,1,1,0,0,0,512,65535,true,true));
    EXPECT_FALSE(check(128,128,1,1,0,0,0,512,65536,false,true));
-   EXPECT_FALSE(check(128,128,1,1,0,0,0,512,65536,true,false));
+   /* GPU-tiled targets carry no linear stride; 2x and 4x only there. */
+   EXPECT_TRUE(check(128,128,1,1,0,0,0,512,65536,true,false));
+   EXPECT_TRUE(check(128,128,1,4,0,0,0,0,262144,true,false));
+   EXPECT_FALSE(check(128,128,1,8,0,0,0,0,524288,true,false));
+   EXPECT_FALSE(check(128,128,1,1,0,0,0,0,0x10000001,true,false));
 }
