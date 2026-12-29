@@ -419,7 +419,7 @@ struct hk_cs {
    uint32_t restart_index;
 
    /* Apple9: memory of the targets and the primitives drawn so far */
-   struct drm_asahi_attachment apple9_color, apple9_depth;
+   struct drm_asahi_attachment apple9_color[HK_MAX_RTS], apple9_depth;
    uint64_t apple9_prims;
 };
 

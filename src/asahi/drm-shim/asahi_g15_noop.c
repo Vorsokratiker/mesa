@@ -510,8 +510,9 @@ check_render(const struct drm_asahi_cmd_render *c,
        c->utile_height_px == 32) ||
       (c->samples == 4 && c->utile_width_px == 32 && c->utile_height_px == 16);
    if (!tile_ok || c->sample_size_B < 8 || c->sample_size_B > 32 ||
-       !util_is_power_of_two_nonzero(c->sample_size_B) ||
-       c->sample_size_B * c->utile_width_px * c->utile_height_px *
+       c->sample_size_B % 8 ||
+       /* The kernel rounds the sample size up. */
+       util_next_power_of_two(c->sample_size_B) * c->utile_width_px * c->utile_height_px *
              MAX2(c->samples, 1) > 16 * 2048)
       REJECT("tiles of %ux%u with %u samples of %u bytes", c->utile_width_px,
              c->utile_height_px, c->samples, c->sample_size_B);

@@ -36,6 +36,9 @@ struct agx_apple9_tile_key {
    unsigned samples, mask, count;
    bool store, layered;
    unsigned array_mask;
+   /* Reload only: targets of mask that get a constant instead of the image,
+    * see agx_apple9_tile_constants. */
+   unsigned clear_mask;
 };
 
 struct agx_apple9_tile_params {
@@ -43,6 +46,17 @@ struct agx_apple9_tile_params {
    /* Used by targets in array_mask. */
    uint32_t first_layer;
 };
+
+/* Uniform buffer 0 when clear_mask is not 0. */
+struct agx_apple9_tile_constants {
+   struct agx_apple9_tile_params params[8];
+   /* A pixel of each target as it is in the tile memory. */
+   uint32_t clear[8][4];
+};
+
+/* color: 4 floats, or 4 integers for an integer format. */
+void agx_apple9_pack_tile_clear(uint32_t out[4], enum pipe_format format,
+                                const void *color);
 
 struct nir_shader *
 agx_apple9_tile_vertex_shader(const struct nir_shader_compiler_options *options);

@@ -98,6 +98,7 @@ void hk_apple9_bind_index_buffer(struct hk_cmd_buffer *cmd,
 
 /* Sets the background and end-of-tile programs. False: the command buffer has
  * failed. incomplete: the render area is not the whole target. */
+bool hk_apple9_is_target_format(enum pipe_format format, bool linear);
 bool hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *info, bool incomplete);
 void hk_apple9_set_attachments(struct hk_cs *cs,
@@ -106,5 +107,5 @@ void hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
                     struct agx_draw draw);
 void hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
                            struct drm_asahi_cmd_render *c,
-                           struct drm_asahi_attachment att[2],
+                           struct drm_asahi_attachment att[HK_MAX_RTS + 1],
                            unsigned *att_count);

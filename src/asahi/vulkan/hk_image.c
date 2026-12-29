@@ -15,6 +15,7 @@
 #include "vulkan/vulkan_core.h"
 
 #include "agx_bo.h"
+#include "agx_apple9.h"
 #include "agx_g15_graphics.h"
 #include "hk_apple9.h"
 #include "hk_buffer.h"
@@ -54,17 +55,6 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
 
    /* Proven as render targets so far. TODO: blits */
    if (hk_is_apple9(&pdev->dev)) {
-      const VkFormatFeatureFlags2 sampled =
-         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
-         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-         VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
-         VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
-      if (p_format == PIPE_FORMAT_R8G8B8A8_UNORM ||
-          p_format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-          p_format == PIPE_FORMAT_R8G8B8A8_SRGB ||
-          p_format == PIPE_FORMAT_B8G8R8A8_SRGB)
-         return VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
-                VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT | sampled;
       if ((p_format == PIPE_FORMAT_Z32_FLOAT ||
            p_format == PIPE_FORMAT_Z16_UNORM) &&
           tiling == VK_IMAGE_TILING_OPTIMAL)
@@ -73,7 +63,25 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT |
                 VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
                 VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
-      return 0;
+      if (util_format_is_depth_or_stencil(p_format) ||
+          !util_is_power_of_two_nonzero(util_format_get_blocksize(p_format)) ||
+          !ail_pixel_format[p_format].texturable ||
+          !agx_apple9_texture_format_supported(p_format))
+         return 0;
+
+      VkFormatFeatureFlags2 features = VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                                       VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                                       VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+      const struct util_format_channel_description *channel =
+         &util_format_description(p_format)->channel[0];
+      if (!channel->pure_integer &&
+          !(channel->type == UTIL_FORMAT_TYPE_FLOAT && channel->size == 32))
+         features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+      if (hk_apple9_is_target_format(p_format,
+                                     tiling == VK_IMAGE_TILING_LINEAR))
+         features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                     VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
+      return features;
    }
 
    /* NPOT formats only supported for texel buffers */

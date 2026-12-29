@@ -9,6 +9,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_format_convert.h"
 #include "util/format/u_format.h"
+#include "util/format_srgb.h"
 
 nir_shader *
 agx_apple9_tile_vertex_shader(const nir_shader_compiler_options *options)
@@ -25,6 +26,32 @@ agx_apple9_tile_vertex_shader(const nir_shader_compiler_options *options)
       .io_semantics = {.location = VARYING_SLOT_POS}, .write_mask = 15);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
+}
+
+/* The format in which the reload shader writes a target's pixels. */
+static enum pipe_format
+reload_format(enum pipe_format format)
+{
+   format = util_format_linear(agx_apple9_color_tile_format(format));
+   return format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                format == PIPE_FORMAT_B8G8R8X8_UNORM
+             ? PIPE_FORMAT_R8G8B8A8_UNORM
+             : format;
+}
+
+void
+agx_apple9_pack_tile_clear(uint32_t out[4], enum pipe_format format,
+                           const void *color)
+{
+   float converted[4];
+   if (util_format_is_srgb(format)) {
+      memcpy(converted, color, sizeof(converted));
+      for (unsigned c = 0; c < 3; ++c)
+         converted[c] = util_format_linear_to_srgb_float(converted[c]);
+      color = converted;
+   }
+   memset(out, 0, 16);
+   util_format_pack_rgba(reload_format(format), out, color, 1);
 }
 
 nir_shader *
@@ -65,7 +92,18 @@ agx_apple9_tile_fragment_shader(const nir_shader_compiler_options *options,
       unsigned offset = 0;
       for (unsigned rt = 0; rt < key->count; ++rt) {
          unsigned words = agx_apple9_color_words(key->formats[rt]);
-         if (key->mask & BITFIELD_BIT(rt)) {
+         if (key->mask & key->clear_mask & BITFIELD_BIT(rt)) {
+            nir_def *pixel = nir_load_ubo(&b, words, 32, nir_imm_int(&b, 0),
+               nir_imm_int(&b, offsetof(struct agx_apple9_tile_constants,
+                                        clear[rt])),
+               .align_mul = 16,
+               .range = sizeof(struct agx_apple9_tile_constants));
+            nir_store_local_pixel_agx(
+               &b, pixel, nir_imm_intN_t(&b, BITFIELD_MASK(key->samples), 16),
+               nir_undef(&b, 2, 16), .base = offset,
+               .format = agx_apple9_color_raw_format(words),
+               .write_mask = BITFIELD_MASK(words));
+         } else if (key->mask & BITFIELD_BIT(rt)) {
             bool array = key->array_mask & BITFIELD_BIT(rt);
             nir_def *params = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
                nir_imm_int(&b, rt * 8), .align_mul = 4, .range = 64);
@@ -81,10 +119,7 @@ agx_apple9_tile_fragment_shader(const nir_shader_compiler_options *options,
             nir_alu_type type = util_format_is_pure_uint(format) ? nir_type_uint32 :
                                 util_format_is_pure_sint(format) ? nir_type_int32 :
                                                                   nir_type_float32;
-            enum pipe_format tile_format = util_format_linear(agx_apple9_color_tile_format(format));
-            if (tile_format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-                tile_format == PIPE_FORMAT_B8G8R8X8_UNORM)
-               tile_format = PIPE_FORMAT_R8G8B8A8_UNORM;
+            enum pipe_format tile_format = reload_format(format);
             for (unsigned sample = 0; sample < key->samples; ++sample) {
                nir_def *color;
                if (key->samples > 1) {

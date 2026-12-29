@@ -70,20 +70,20 @@ struct vertex_key {
 
 struct fragment_key {
    struct agx_apple9_varying_layout varyings;
-   struct agx_apple9_blend blend;
+   unsigned nr_targets;
+   struct agx_apple9_blend blend[HK_MAX_RTS];
    struct agx_apple9_sampler_key samplers[32];
 };
 
 /* Programs of the driver itself, kept by the device. */
 enum internal_program {
    PROGRAM_TILE_VS,
-   PROGRAM_CLEAR,
-   PROGRAM_RELOAD,
-   PROGRAM_STORE,
+   PROGRAM_TILE_FS,
 };
 
 struct internal_key {
    enum internal_program program;
+   struct agx_apple9_tile_key tile;
    struct fragment_key fs;
 };
 
@@ -149,8 +149,8 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
    } else if (fs) {
       const nir_lower_single_sampled_options options = {0};
       NIR_PASS(_, nir, nir_lower_single_sampled, &options);
-      ok = agx_compile_apple9_fragment_mrt(nir, &fs->varyings, &fs->blend, 1,
-                                           &part, &reason);
+      ok = agx_compile_apple9_fragment_mrt(nir, &fs->varyings, fs->blend,
+                                           fs->nr_targets, &part, &reason);
    } else {
       ok = agx_compile_apple9_vertex_inputs(nir, &vs->layout, &part, &reason);
    }
@@ -208,7 +208,7 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
    if (fs) {
       v->stage.reads_point_coord = info->apple9_reads_point_coord;
       v->stage.reads_primitive_id = info->apple9_reads_primitive_id;
-      v->stage.render_targets = 1;
+      v->stage.render_targets = fs->nr_targets;
       v->stage.uses_discard = info->apple9_uses_discard;
       v->stage.actual_discard = info->apple9_actual_discard;
       v->stage.writes_depth =
@@ -264,27 +264,9 @@ get_variant(struct hk_device *dev, struct hk_shader *shader,
    return result;
 }
 
-/* The colour is uniform buffer 0. */
-static nir_shader *
-build_clear_shader(void)
-{
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, hk_apple9_graphics_nir_options(), "color clear");
-   b.shader->info.num_ubos = 1;
-   nir_def *color = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
-                                 nir_imm_int(&b, 0), .align_mul = 16,
-                                 .range = 16);
-   nir_store_output(&b, color, nir_imm_int(&b, 0), .write_mask = 0xf,
-                    .src_type = nir_type_float32,
-                    .io_semantics = {.location = FRAG_RESULT_DATA0,
-                                     .num_slots = 1});
-   nir_shader_gather_info(b.shader, b.impl);
-   return b.shader;
-}
-
 static VkResult
 get_internal(struct hk_device *dev, enum internal_program program,
-             enum pipe_format format,
+             const struct agx_apple9_tile_key *tile,
              const struct agx_apple9_varying_layout *varyings,
              const struct agx_apple9_render_stage **out)
 {
@@ -293,11 +275,16 @@ get_internal(struct hk_device *dev, enum internal_program program,
    key.program = program;
    if (program != PROGRAM_TILE_VS) {
       key.fs.varyings = *varyings;
-      key.fs.blend.format = format;
-      key.fs.blend.samples = 1;
-      key.fs.blend.colormask = 0xf;
-      key.fs.blend.rgb_src = key.fs.blend.alpha_src = PIPE_BLENDFACTOR_ONE;
-      key.fs.blend.rgb_dst = key.fs.blend.alpha_dst = PIPE_BLENDFACTOR_ZERO;
+      key.tile = *tile;
+      key.fs.nr_targets = tile->count;
+      for (unsigned rt = 0; rt < tile->count; ++rt) {
+         struct agx_apple9_blend *blend = &key.fs.blend[rt];
+         blend->format = tile->formats[rt];
+         blend->samples = 1;
+         blend->colormask = tile->mask & BITFIELD_BIT(rt) ? 0xf : 0;
+         blend->rgb_src = blend->alpha_src = PIPE_BLENDFACTOR_ONE;
+         blend->rgb_dst = blend->alpha_dst = PIPE_BLENDFACTOR_ZERO;
+      }
    }
 
    VkResult result = VK_SUCCESS;
@@ -309,17 +296,8 @@ get_internal(struct hk_device *dev, enum internal_program program,
       nir_shader *nir;
       if (program == PROGRAM_TILE_VS) {
          nir = agx_apple9_tile_vertex_shader(options);
-      } else if (program == PROGRAM_CLEAR) {
-         nir = build_clear_shader();
       } else {
-         const struct agx_apple9_tile_key tile = {
-            .formats = {format},
-            .samples = 1,
-            .mask = 1,
-            .count = 1,
-            .store = program == PROGRAM_STORE,
-         };
-         nir = agx_apple9_tile_fragment_shader(options, &tile);
+         nir = agx_apple9_tile_fragment_shader(options, tile);
       }
 
       struct vertex_key vs;
@@ -454,17 +432,18 @@ static const struct agx_apple9_sampler fetch_sampler = {
 /* Fragment launch of a background or end-of-tile program. The hardware starts
  * it once per tile; its triangle is not drawn. */
 static uint32_t
-prepare_tile_program(struct hk_cmd_buffer *cmd, enum internal_program program,
-                     enum pipe_format format, uint64_t params,
-                     const void *image)
+prepare_tile_program(struct hk_cmd_buffer *cmd,
+                     const struct agx_apple9_tile_key *tile, uint64_t params,
+                     uint8_t images[][AGX_APPLE9_TEXTURE_TABLE_STRIDE])
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_render_registers *cr = &cmd->state.gfx.render.cr;
    const struct agx_apple9_render_stage *vs, *fs = NULL;
+   const char *name = tile->store ? "store" : "reload";
 
-   VkResult result = get_internal(dev, PROGRAM_TILE_VS, 0, NULL, &vs);
+   VkResult result = get_internal(dev, PROGRAM_TILE_VS, NULL, NULL, &vs);
    if (result == VK_SUCCESS)
-      result = get_internal(dev, program, format, &vs->varyings, &fs);
+      result = get_internal(dev, PROGRAM_TILE_FS, tile, &vs->varyings, &fs);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return 0;
@@ -473,23 +452,30 @@ prepare_tile_program(struct hk_cmd_buffer *cmd, enum internal_program program,
    struct agx_apple9_render_pipeline pipeline;
    if (!agx_apple9_link_render_pipeline(&pipeline, *vs, *fs) ||
        fs->sampler_mask ||
-       util_bitcount(fs->texture_mask) + util_bitcount(fs->image_mask) !=
-          (image ? 1 : 0)) {
-      unsupported(cmd, "Apple9 tile program %u does not link", program);
+       fs->texture_mask != (tile->store ? 0 : tile->mask & ~tile->clear_mask) ||
+       fs->image_mask != (tile->store ? tile->mask : 0)) {
+      unsupported(cmd, "Apple9 tile %s program does not link", name);
       return 0;
    }
    pipeline.samples = 1;
    /* sRGB targets are converted in the shader. */
-   pipeline.color_formats[0] = util_format_linear(format);
+   for (unsigned rt = 0; rt < tile->count; ++rt)
+      pipeline.color_formats[rt] = util_format_linear(tile->formats[rt]);
 
    struct agx_apple9_uniform_draw record;
    init_record(&record, 0, 0, cr->width, cr->height, 0, 1);
    record.scissor_max[0] = cr->width;
    record.scissor_max[1] = cr->height;
 
-   if (image) {
-      record.texture_table[1] = hk_pool_upload(
-         cmd, image, AGX_APPLE9_TEXTURE_TABLE_STRIDE, 64);
+   /* The shader counts only the textures and images it uses. */
+   const unsigned used = fs->texture_mask | fs->image_mask;
+   if (used) {
+      uint8_t table[HK_MAX_RTS][AGX_APPLE9_TEXTURE_TABLE_STRIDE];
+      unsigned count = 0;
+      u_foreach_bit(rt, used)
+         memcpy(table[count++], images[rt], sizeof(table[0]));
+      record.texture_table[1] =
+         hk_pool_upload(cmd, table, count * sizeof(table[0]), 64);
    }
    if (fs->uses_texel_fetch) {
       uint8_t sampler[AGX_APPLE9_SAMPLER_TABLE_STRIDE];
@@ -500,7 +486,7 @@ prepare_tile_program(struct hk_cmd_buffer *cmd, enum internal_program program,
    record.buffer_count[1] = fs->resource_count;
    for (unsigned i = 0; i < fs->resource_count; ++i) {
       if (fs->resource_binding[i] != 0 || !params) {
-         unsupported(cmd, "Apple9 tile program %u needs buffer %u", program,
+         unsupported(cmd, "Apple9 tile %s program needs buffer %u", name,
                      fs->resource_binding[i]);
          return 0;
       }
@@ -512,7 +498,7 @@ prepare_tile_program(struct hk_cmd_buffer *cmd, enum internal_program program,
        !agx_apple9_prepare_draw(&dev->dev, &cmd->apple9_pool,
                                 &cmd->apple9_context_pool, &pipeline, &record,
                                 NULL)) {
-      unsupported(cmd, "Apple9 tile program %u was refused", program);
+      unsupported(cmd, "Apple9 tile %s program was refused", name);
       return 0;
    }
    return record.launch[1];
@@ -536,18 +522,46 @@ plain_view(const struct hk_image_view *view, unsigned width, unsigned height)
           !view_image(view)->planes[0].sparse_map;
 }
 
+/* Colour formats that are proven as targets, besides RGBA8: those of the
+ * OpenGL driver. */
+bool
+hk_apple9_is_target_format(enum pipe_format format, bool linear)
+{
+   format = util_format_linear(format);
+   return format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+          format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+          (agx_g15_extra_rt_format(format) &&
+           (!linear || util_format_get_blocksize(format) == 4));
+}
+
+/* The tile layout of the Apple9 programs: whole words, in API order. */
+static bool
+set_tile_layout(struct agx_tilebuffer_layout *tib,
+                const enum pipe_format *formats, unsigned count)
+{
+   unsigned bytes = 0;
+   for (unsigned rt = 0; rt < count; ++rt) {
+      tib->_offset_B[rt] = bytes;
+      tib->spilled[rt] = false;
+      bytes += 4 * agx_apple9_color_words(formats[rt]);
+   }
+   tib->sample_size_B = ALIGN_POT(bytes, 8);
+   tib->tile_size = 32 * 32;
+   return bytes <= agx_g15_max_tile_bytes(1);
+}
+
 bool
 hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
                           const VkRenderingInfo *info, bool incomplete)
 {
    struct hk_rendering_state *render = &cmd->state.gfx.render;
-   struct hk_image_view *view =
-      render->color_att_count ? render->color_att[0].iview : NULL;
+   const unsigned count = render->color_att_count;
+   const unsigned width = render->cr.width, height = render->cr.height;
 
    hk_apple9_init_pools(cmd);
 
-   if (render->color_att_count != 1 || !view) {
-      unsupported(cmd, "G15 renders need exactly one colour target for now");
+   if (!count || !render->color_att[0].iview) {
+      unsupported(cmd, "G15 renders need a first colour target for now");
       return false;
    }
    if (render->view_mask || render->layer_count != 1 ||
@@ -562,35 +576,81 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       unsupported(cmd, "stencil is not supported on G15 yet");
       return false;
    }
-   if (render->color_att[0].resolve_mode || render->depth_att.resolve_mode) {
-      unsupported(cmd, "resolves are not supported on G15 yet");
+
+   struct agx_apple9_tile_key tile;
+   memset(&tile, 0, sizeof(tile));
+   tile.samples = 1;
+   tile.count = count;
+   struct agx_apple9_tile_constants constants;
+   memset(&constants, 0, sizeof(constants));
+   uint8_t source[HK_MAX_RTS][AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
+   uint8_t destination[HK_MAX_RTS][AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
+   unsigned clear_mask = 0;
+
+   for (unsigned rt = 0; rt < count; ++rt) {
+      struct hk_image_view *view = render->color_att[rt].iview;
+      if (!view)
+         continue;
+      if (render->color_att[rt].resolve_mode) {
+         unsupported(cmd, "resolves are not supported on G15 yet");
+         return false;
+      }
+
+      const struct ail_layout *layout = &view_image(view)->planes[0].layout;
+      const enum pipe_format format = hk_format_to_pipe_format(view->vk.format);
+      const bool linear = layout->tiling == AIL_TILING_LINEAR;
+      if (!plain_view(view, width, height) ||
+          !agx_g15_graphics_target_supported(
+             width, height, 1, 1, 0, 0, 0, linear ? layout->linear_stride_B : 0,
+             layout->size_B, hk_apple9_is_target_format(format, linear),
+             linear)) {
+         unsupported(cmd, "%ux%u %s image cannot be a G15 colour target yet",
+                     width, height, util_format_short_name(format));
+         return false;
+      }
+
+      const VkRenderingAttachmentInfo *color = &info->pColorAttachments[rt];
+      tile.formats[rt] = format;
+      tile.mask |= BITFIELD_BIT(rt);
+      if (color->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         clear_mask |= BITFIELD_BIT(rt);
+         agx_apple9_pack_tile_clear(constants.clear[rt], format,
+                                    &color->clearValue.color);
+      }
+
+      const struct agx_apple9_texture texture = {
+         .header = &view->planes[0].background,
+         .address = hk_image_base_address(view_image(view), 0),
+         .linear_stride_B = linear ? layout->linear_stride_B : 0,
+         .page_aligned_layers = layout->page_aligned_layers,
+         .samples = 1,
+      };
+      const struct agx_apple9_image image = {
+         .header = &view->planes[0].eot,
+         .address = texture.address,
+         .width = width,
+         .height = height,
+         .linear_stride_B = texture.linear_stride_B,
+         .layers = 1,
+         .page_aligned_layers = layout->page_aligned_layers,
+         .packed_tile_format =
+            agx_apple9_color_is_packed(agx_apple9_color_tile_format(format)),
+      };
+      agx_apple9_pack_texture(source[rt], &texture);
+      agx_apple9_pack_image(destination[rt], &image);
+   }
+   if (!set_tile_layout(&render->tilebuffer, tile.formats, count)) {
+      unsupported(cmd, "%u bytes per pixel in all colour targets are not "
+                       "supported on G15 yet",
+                  render->tilebuffer.sample_size_B);
       return false;
    }
 
-   const unsigned width = render->cr.width, height = render->cr.height;
-   const struct ail_layout *layout = &view_image(view)->planes[0].layout;
-   const enum pipe_format format = hk_format_to_pipe_format(view->vk.format);
-   const bool linear = layout->tiling == AIL_TILING_LINEAR;
-   const bool rgba8 = format == PIPE_FORMAT_R8G8B8A8_UNORM ||
-                      format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-                      format == PIPE_FORMAT_R8G8B8A8_SRGB ||
-                      format == PIPE_FORMAT_B8G8R8A8_SRGB;
-
-   if (!plain_view(view, width, height) ||
-       !agx_g15_graphics_target_supported(
-          width, height, 1, 1, 0, 0, 0, linear ? layout->linear_stride_B : 0,
-          layout->size_B, rgba8, linear)) {
-      unsupported(cmd, "%ux%u %s image cannot be a G15 colour target yet",
-                  width, height, util_format_short_name(format));
-      return false;
-   }
-
-   const VkRenderingAttachmentInfo *color = &info->pColorAttachments[0];
-   const bool clear = color->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
    if (render->depth_att.iview) {
       struct hk_image_view *z = render->depth_att.iview;
       const struct ail_layout *zl = &view_image(z)->planes[0].layout;
-      if (!plain_view(z, width, height) || zl->tiling != AIL_TILING_GPU ||
+      if (render->depth_att.resolve_mode || !plain_view(z, width, height) ||
+          zl->tiling != AIL_TILING_GPU ||
           (zl->format != PIPE_FORMAT_Z32_FLOAT &&
            zl->format != PIPE_FORMAT_Z16_UNORM)) {
          unsupported(cmd, "depth buffer cannot be used on G15 yet");
@@ -598,54 +658,28 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       }
    }
    if (incomplete &&
-       (clear || (render->depth_att.iview && info->pDepthAttachment->loadOp ==
-                                                VK_ATTACHMENT_LOAD_OP_CLEAR))) {
+       (clear_mask ||
+        (render->depth_att.iview && info->pDepthAttachment->loadOp ==
+                                       VK_ATTACHMENT_LOAD_OP_CLEAR))) {
       unsupported(cmd, "clearing a part of the target is not supported on G15 "
                        "yet");
       return false;
    }
 
-   struct agx_apple9_texture texture = {
-      .header = &view->planes[0].background,
-      .address = hk_image_base_address(view_image(view), 0),
-      .linear_stride_B = linear ? layout->linear_stride_B : 0,
-      .page_aligned_layers = layout->page_aligned_layers,
-      .samples = 1,
-   };
-   struct agx_apple9_image image = {
-      .header = &view->planes[0].eot,
-      .address = texture.address,
-      .width = width,
-      .height = height,
-      .linear_stride_B = texture.linear_stride_B,
-      .layers = 1,
-      .page_aligned_layers = layout->page_aligned_layers,
-      .packed_tile_format =
-         agx_apple9_color_is_packed(agx_apple9_color_tile_format(format)),
-   };
-   uint8_t source[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
-   uint8_t destination[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
-   agx_apple9_pack_texture(source, &texture);
-   agx_apple9_pack_image(destination, &image);
-
-   struct agx_apple9_tile_params level[8] = {0};
-   uint64_t params = hk_pool_upload(cmd, level, sizeof(level), 64);
+   const uint64_t params = hk_pool_upload(cmd, &constants, sizeof(constants), 64);
    struct hk_render_registers *cr = &render->cr;
-   cr->bg.partial.usc =
-      prepare_tile_program(cmd, PROGRAM_RELOAD, format, params, source);
-   cr->eot.partial.usc =
-      prepare_tile_program(cmd, PROGRAM_STORE, format, 0, destination);
-   cr->eot.main.usc = cr->eot.partial.usc;
 
-   if (clear) {
-      uint64_t value =
-         hk_pool_upload(cmd, &color->clearValue.color,
-                        sizeof(color->clearValue.color), 64);
-      cr->bg.main.usc =
-         prepare_tile_program(cmd, PROGRAM_CLEAR, format, value, NULL);
+   cr->bg.partial.usc = prepare_tile_program(cmd, &tile, params, source);
+   if (clear_mask) {
+      tile.clear_mask = clear_mask;
+      cr->bg.main.usc = prepare_tile_program(cmd, &tile, params, source);
+      tile.clear_mask = 0;
    } else {
       cr->bg.main.usc = cr->bg.partial.usc;
    }
+   tile.store = true;
+   cr->eot.partial.usc = prepare_tile_program(cmd, &tile, 0, destination);
+   cr->eot.main.usc = cr->eot.partial.usc;
    return cr->bg.main.usc && cr->bg.partial.usc && cr->eot.main.usc;
 }
 
@@ -688,13 +722,22 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
       return "number of viewports";
    if (dyn->ds.depth.bounds_test.enable)
       return "depth bounds test";
-   if (dyn->cal.color_map[0] != 0)
-      return "colour attachment map";
+   for (unsigned rt = 0; rt < gfx->render.color_att_count; ++rt) {
+      if (dyn->cal.color_map[rt] != rt)
+         return "colour attachment map";
+   }
    if (gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE)
       return "occlusion query";
    if (gfx->xfb_enabled)
       return "transform feedback";
    return NULL;
+}
+
+static enum pipe_format
+target_format(const struct hk_graphics_state *gfx, unsigned rt)
+{
+   const struct hk_image_view *view = gfx->render.color_att[rt].iview;
+   return view ? hk_format_to_pipe_format(view->vk.format) : PIPE_FORMAT_NONE;
 }
 
 static void
@@ -708,7 +751,7 @@ fill_blend(const struct vk_dynamic_graphics_state *dyn,
    blend->rgb_func = blend->alpha_func = PIPE_BLEND_ADD;
    blend->rgb_src = blend->alpha_src = PIPE_BLENDFACTOR_ONE;
    blend->rgb_dst = blend->alpha_dst = PIPE_BLENDFACTOR_ZERO;
-   if (rt >= dyn->cb.attachment_count ||
+   if (format == PIPE_FORMAT_NONE || rt >= dyn->cb.attachment_count ||
        !(dyn->cb.color_write_enables & BITFIELD_BIT(rt)))
       return;
 
@@ -1097,9 +1140,6 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    struct hk_shader *vs = &gfx->shaders[MESA_SHADER_VERTEX]
                               ->variants[HK_VS_VARIANT_HW];
    struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
-   const enum pipe_format format =
-      hk_format_to_pipe_format(gfx->render.color_att[0].vk_format);
-
    struct vertex_key vs_key;
    struct stage_textures vs_textures = {0}, fs_textures = {0};
    struct fragment_key fs_key;
@@ -1117,7 +1157,9 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    VkResult result = get_variant(dev, vs, &vs_key, NULL, &vertex);
    if (result == VK_SUCCESS) {
       fs_key.varyings = vertex->varyings;
-      fill_blend(dyn, &fs_key.blend, 0, format);
+      fs_key.nr_targets = gfx->render.color_att_count;
+      for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt)
+         fill_blend(dyn, &fs_key.blend[rt], rt, target_format(gfx, rt));
       result = get_variant(dev, fs, NULL, &fs_key, &fragment);
    }
    if (result != VK_SUCCESS) {
@@ -1149,8 +1191,11 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    set_raster_state(cmd, cs, &record);
    /* An opaque draw removes what is behind it, so it has to write the whole
     * pixel. */
-   record.reads_tile = fragment->reads_tile ||
-                       fs_key.blend.colormask != 0xf || !fs->info.fs_color;
+   record.reads_tile = fragment->reads_tile;
+   for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt) {
+      record.reads_tile |= fs_key.blend[rt].colormask != 0xf ||
+                           !(fs->info.fs_colors & BITFIELD_BIT(rt));
+   }
    record.uses_discard = fragment->uses_discard;
    record.writes_depth = fragment->writes_depth;
    record.disable_tri_merging = fragment->disable_tri_merging;
@@ -1163,9 +1208,12 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
 
    pipeline.samples = 1;
    /* sRGB targets are converted in the shader. */
-   pipeline.color_formats[0] = util_format_linear(format);
-   pipeline.color_targets[0] = hk_image_base_address(
-      view_image(gfx->render.color_att[0].iview), 0);
+   for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt) {
+      const struct hk_image_view *view = gfx->render.color_att[rt].iview;
+      pipeline.color_formats[rt] = util_format_linear(target_format(gfx, rt));
+      if (view)
+         pipeline.color_targets[rt] = hk_image_base_address(view_image(view), 0);
+   }
    pipeline.flatshade_first = true;
    pipeline.primitive =
       dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
@@ -1232,7 +1280,8 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
 void
 hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
                       struct drm_asahi_cmd_render *c,
-                      struct drm_asahi_attachment att[2], unsigned *att_count)
+                      struct drm_asahi_attachment att[HK_MAX_RTS + 1],
+                      unsigned *att_count)
 {
    memset(c, 0, sizeof(*c));
    c->vdm_ctrl_stream_base = cs->addr;
@@ -1243,7 +1292,10 @@ hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
    c->isp_bgobjvals = cs->cr.isp_bgobjvals;
 
    *att_count = 0;
-   att[(*att_count)++] = cs->apple9_color;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(cs->apple9_color); ++rt) {
+      if (cs->apple9_color[rt].size)
+         att[(*att_count)++] = cs->apple9_color[rt];
+   }
    if (cs->cr.depth.buffer) {
       c->isp_bgobjdepth = cs->cr.isp_bgobjdepth;
       agx_pack(&c->isp_zls_pixels, CR_ISP_ZLS_PIXELS, cfg) {
@@ -1300,6 +1352,7 @@ void
 hk_apple9_set_attachments(struct hk_cs *cs,
                           const struct hk_rendering_state *render)
 {
-   cs->apple9_color = attachment(render->color_att[0].iview);
+   for (unsigned rt = 0; rt < render->color_att_count; ++rt)
+      cs->apple9_color[rt] = attachment(render->color_att[rt].iview);
    cs->apple9_depth = attachment(render->depth_att.iview);
 }
