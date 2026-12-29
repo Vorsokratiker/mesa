@@ -964,17 +964,11 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
        gfx->shaders[MESA_SHADER_FRAGMENT] &&
        hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])->info.fs_flat)
       return "triangle fan with flat inputs";
-   if (dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
-      return "polygon mode";
    /* Without rasterization, pipelines leave this out. */
    const bool discard = dyn->rs.rasterizer_discard_enable;
    if (!discard && MAX2(dyn->ms.rasterization_samples, 1) !=
                       gfx->render.tilebuffer.nr_samples)
       return "sample count other than that of the targets";
-   if (!discard && gfx->render.tilebuffer.nr_samples == 1 &&
-       (dyn->ms.alpha_to_coverage_enable || dyn->ms.alpha_to_one_enable ||
-        !(dyn->ms.sample_mask & 1)))
-      return "single-sampled multisample state";
    if (dyn->vp.viewport_count > 1 ||
        (!dyn->vp.viewport_count && !dyn->rs.rasterizer_discard_enable))
       return "number of viewports";
@@ -1008,12 +1002,10 @@ fill_blend(const struct vk_dynamic_graphics_state *dyn,
    blend->format = format;
    blend->samples = samples;
    blend->single_sample_mask = true;
-   if (samples > 1) {
-      blend->disabled_samples = ~dyn->ms.sample_mask & BITFIELD_MASK(samples);
-      blend->alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
-      blend->alpha_to_one = dyn->ms.alpha_to_one_enable &&
-                            !util_format_is_pure_integer(format);
-   }
+   blend->disabled_samples = ~dyn->ms.sample_mask & BITFIELD_MASK(samples);
+   blend->alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
+   blend->alpha_to_one = dyn->ms.alpha_to_one_enable &&
+                         !util_format_is_pure_integer(format);
    blend->rgb_func = blend->alpha_func = PIPE_BLEND_ADD;
    blend->rgb_src = blend->alpha_src = PIPE_BLENDFACTOR_ONE;
    blend->rgb_dst = blend->alpha_dst = PIPE_BLENDFACTOR_ZERO;
@@ -1047,7 +1039,8 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
    layout->draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING;
    layout->clip_distance_enable = 0xff;
    layout->ignore_point_size =
-      dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+      dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
+      dyn->rs.polygon_mode != VK_POLYGON_MODE_POINT;
    if (fs) {
       layout->outputs_flat = fs->info.fs_flat;
       layout->outputs_linear = fs->info.fs_linear;
@@ -1532,6 +1525,9 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       record->depth_face[face] =
          (agx_pack_line_width(dyn->rs.line.width) << 8) | (func << 24) |
+         /* Vulkan and the hardware number the modes alike. */
+         (object_type(dyn->ia.primitive_topology) == AGX_OBJECT_TYPE_TRIANGLE
+             ? dyn->rs.polygon_mode << 18 : 0) |
          (z_test && dyn->ds.depth.write_enable ? 0 : 1u << 21) |
          (s_test ? f->reference & 0xff : 0);
       memcpy(&record->stencil[face], &stencil, 4);

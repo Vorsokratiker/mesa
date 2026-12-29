@@ -100,6 +100,26 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(EXT_extended_dynamic_state);
    KEEP(EXT_extended_dynamic_state2);
    KEEP(EXT_physical_device_drm);
+   KEEP(EXT_extended_dynamic_state3);
+   KEEP(EXT_color_write_enable);
+   KEEP(KHR_8bit_storage);
+   KEEP(KHR_16bit_storage);
+   KEEP(KHR_shader_float16_int8);
+   KEEP(EXT_separate_stencil_usage);
+   KEEP(GOOGLE_decorate_string);
+   KEEP(GOOGLE_hlsl_functionality1);
+   KEEP(GOOGLE_user_type);
+   KEEP(KHR_shader_expect_assume);
+   KEEP(KHR_shader_maximal_reconvergence);
+   KEEP(KHR_shader_subgroup_extended_types);
+   KEEP(KHR_shader_subgroup_rotate);
+   KEEP(KHR_shader_subgroup_uniform_control_flow);
+   KEEP(EXT_shader_subgroup_ballot);
+   KEEP(EXT_shader_subgroup_vote);
+   KEEP(EXT_subgroup_size_control);
+   KEEP(KHR_workgroup_memory_explicit_layout);
+   KEEP(KHR_swapchain_mutable_format);
+   KEEP(EXT_image_robustness);
    KEEP(EXT_scalar_block_layout);
    KEEP(EXT_vertex_attribute_divisor);
    /* A view is a layer. Older kernels take renders with one layer. */
@@ -183,6 +203,44 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(largePoints);
    KEEP(shaderRelaxedExtendedInstruction);
    KEEP(shaderReplicatedComposites);
+   KEEP(fillModeNonSolid);
+   KEEP(wideLines);
+   KEEP(alphaToOne);
+   KEEP(storageBuffer16BitAccess);
+   KEEP(uniformAndStorageBuffer16BitAccess);
+   KEEP(storagePushConstant16);
+   KEEP(storageBuffer8BitAccess);
+   KEEP(uniformAndStorageBuffer8BitAccess);
+   KEEP(storagePushConstant8);
+   KEEP(shaderFloat16);
+   KEEP(shaderInt8);
+   KEEP(shaderExpectAssume);
+   KEEP(shaderMaximalReconvergence);
+   KEEP(shaderSubgroupExtendedTypes);
+   KEEP(subgroupBroadcastDynamicId);
+   KEEP(subgroupSizeControl);
+   KEEP(computeFullSubgroups);
+   KEEP(shaderSubgroupRotate);
+   KEEP(shaderSubgroupRotateClustered);
+   KEEP(shaderSubgroupUniformControlFlow);
+   KEEP(workgroupMemoryExplicitLayout);
+   KEEP(workgroupMemoryExplicitLayoutScalarBlockLayout);
+   KEEP(workgroupMemoryExplicitLayout8BitAccess);
+   KEEP(workgroupMemoryExplicitLayout16BitAccess);
+   KEEP(robustImageAccess);
+   KEEP(colorWriteEnable);
+   KEEP(extendedDynamicState2LogicOp);
+   KEEP(extendedDynamicState3DepthClampEnable);
+   KEEP(extendedDynamicState3PolygonMode);
+   KEEP(extendedDynamicState3RasterizationSamples);
+   KEEP(extendedDynamicState3SampleMask);
+   KEEP(extendedDynamicState3AlphaToCoverageEnable);
+   KEEP(extendedDynamicState3AlphaToOneEnable);
+   KEEP(extendedDynamicState3LogicOpEnable);
+   KEEP(extendedDynamicState3ColorBlendEnable);
+   KEEP(extendedDynamicState3ColorBlendEquation);
+   KEEP(extendedDynamicState3ColorWriteMask);
+   KEEP(extendedDynamicState3DepthClipEnable);
    if (dev->params.render_max_layers > 1)
       KEEP(multiview);
 #undef KEEP
@@ -196,10 +254,10 @@ hk_apple9_limit_properties(struct vk_properties *p)
    const unsigned minor = debug_get_num_option("HK_G15_TEST_API_MINOR", 0);
    p->apiVersion = VK_MAKE_VERSION(1, MIN2(minor, 3), VK_HEADER_VERSION);
    p->conformanceVersion = (VkConformanceVersion){0};
-   /* Not proven: how shaders treat denormals and signed zeros, and the
-    * operations between invocations. */
+   /* Not proven: how shaders treat denormals and signed zeros. Operations
+    * between invocations exist in compute shaders only. */
    p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
-   p->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+   p->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
    p->subgroupQuadOperationsInAllStages = false;
    p->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
    p->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;

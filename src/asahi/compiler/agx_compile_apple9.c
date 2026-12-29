@@ -6461,6 +6461,9 @@ agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
       .ballot_bit_size = 32,
       .ballot_components = 1,
       .lower_to_scalar = true,
+      /* A quad of a compute shader is four invocations in a row. */
+      .lower_quad = true,
+      .lower_quad_vote = true,
    };
    nir_lower_subgroups(nir, &subgroups);
    nir_shader_intrinsics_pass(nir, apple9_lower_compute_subgroups,
