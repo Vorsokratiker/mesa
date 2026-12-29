@@ -261,6 +261,28 @@ sample_lod(nir_builder *b, const struct offset_sample *s)
                      nir_imm_float(b, s->state->max_lod));
 }
 
+/* The sample instruction takes normalized coordinates only. */
+bool
+agx_nir_lower_apple9_unnormalized(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct agx_apple9_sampler_key *key = data;
+   int index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (index < 0 || !nir_tex_instr_need_sampler(tex) ||
+       tex->sampler_index >= 32 || !key[tex->sampler_index].unnormalized)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *coord = tex->src[index].src.ssa;
+   nir_def *out[4];
+   for (unsigned c = 0; c < coord->num_components; ++c) {
+      out[c] = nir_fdiv(b, nir_channel(b, coord, c),
+                        nir_u2f32(b, texture_info(b, tex->texture_index, c)));
+   }
+   nir_src_rewrite(&tex->src[index].src,
+                   nir_vec(b, out, coord->num_components));
+   return true;
+}
+
 bool
 agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
                                      const struct agx_apple9_sampler_key key[32],

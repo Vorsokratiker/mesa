@@ -30,7 +30,6 @@ struct hk_sampler {
    /* Apple9 */
    struct agx_apple9_sampler_key apple9_key;
    uint8_t apple9_record[AGX_APPLE9_SAMPLER_TABLE_STRIDE];
-   bool apple9_unsupported;
 
    struct {
       struct hk_rc_sampler *hw;

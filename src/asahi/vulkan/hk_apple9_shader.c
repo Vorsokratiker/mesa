@@ -367,6 +367,12 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
             nir_metadata_control_flow, NULL);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   if (debug_get_bool_option("HK_G15_PRINT_FAILED", false) &&
+       (shader->info.bindings.unsupported || nir->info.writes_memory)) {
+      nir_print_shader(nir, stderr);
+      fprintf(stderr, "Apple9 refused: %s\n",
+              nir->info.writes_memory ? "stores" : "bindings");
+   }
    if (shader->info.bindings.unsupported) {
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                        "G15: more than 16 textures or samplers, a dynamic "

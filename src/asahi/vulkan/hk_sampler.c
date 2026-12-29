@@ -214,6 +214,7 @@ init_apple9_sampler(struct hk_sampler *sampler,
       .max_lod = info->maxLod,
       .lod_bias = CLAMP(info->mipLodBias, -16.0f, 16.0f),
       .max_anisotropy = util_next_power_of_two(MAX2(anisotropy, 1)),
+      .unnormalized = info->unnormalizedCoordinates,
    };
 
    const struct agx_apple9_sampler record = {
@@ -240,9 +241,6 @@ init_apple9_sampler(struct hk_sampler *sampler,
    static_assert((unsigned)AGX_BORDER_COLOUR_OPAQUE_WHITE ==
                     AGX_APPLE9_BORDER_OPAQUE_WHITE, "same numbers");
    agx_apple9_pack_sampler(sampler->apple9_record, &record);
-
-   /* TODO: divide by the texture size in the shader */
-   sampler->apple9_unsupported = info->unnormalizedCoordinates;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

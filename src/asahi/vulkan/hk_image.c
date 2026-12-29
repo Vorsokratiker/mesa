@@ -713,7 +713,13 @@ hk_GetPhysicalDeviceSparseImageFormatProperties2(
    const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
    uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
 {
+   VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
    VkResult result;
+
+   if (!pdev->vk.supported_features.sparseResidencyImage2D) {
+      *pPropertyCount = 0;
+      return;
+   }
 
    /* Check if the given format info is valid first before returning sparse
     * props.  The easiest way to do this is to just call

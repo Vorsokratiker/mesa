@@ -246,10 +246,15 @@ struct agx_apple9_sampler_key {
    float border[4];
    uint8_t wrap[3];
    uint8_t min_filter, mag_filter, mip_filter, compare_func, seamless_cube_map;
+   /* Coordinates in texels of level 0, without mipmaps. */
+   uint32_t unnormalized;
    float min_lod, max_lod, lod_bias;
    unsigned max_anisotropy;
 };
 
+struct nir_builder;
+bool agx_nir_lower_apple9_unnormalized(struct nir_builder *b,
+                                       nir_tex_instr *tex, void *key);
 bool agx_nir_lower_apple9_texture_offsets(
    nir_shader *nir, const struct agx_apple9_sampler_key key[32],
    const char **reason);

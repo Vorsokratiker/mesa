@@ -7237,6 +7237,8 @@ agx_nir_lower_apple9_sampler_state(
       .lower_txp = ~0u, .lower_1d = true,
       .lower_rect = true, .lower_rect_offset = true,
    };
+   nir_shader_tex_pass(nir, agx_nir_lower_apple9_unnormalized,
+                       nir_metadata_control_flow, (void *)key);
    nir_lower_tex(nir, &options);
    nir_shader_instructions_pass(nir, apple9_lower_texture_lod_query,
                                 nir_metadata_control_flow, (void *)key);

@@ -204,6 +204,9 @@ static inline bool
 agx_apple9_more_rt_format(enum pipe_format format)
 {
    switch (format) {
+   /* Kept as half floats in the tile. */
+   case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
    case PIPE_FORMAT_R16_FLOAT:
    case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R32_FLOAT:

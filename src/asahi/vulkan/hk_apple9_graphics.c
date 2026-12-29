@@ -606,7 +606,7 @@ zs_view(const struct hk_image_view *view, unsigned plane, unsigned width,
    /* The hardware counts the distance of the layers in pages. */
    return target_view(view, plane, width, height, layers, samples) &&
           (layers == 1 || layout->page_aligned_layers) &&
-          view->vk.base_mip_level == 0 && layout->tiling == AIL_TILING_GPU;
+          layout->tiling == AIL_TILING_GPU;
 }
 
 /* Colour formats that are proven as targets. */
@@ -1017,14 +1017,15 @@ read_descriptors(const struct hk_descriptor_state *desc,
       struct hk_apple9_image_descriptor d;
       memcpy(&d, data + offset, sizeof(d));
       if (is_sampler) {
-         if (!d.sampler || d.sampler->apple9_unsupported)
-            return "missing sampler or unnormalized coordinates";
+         if (!d.sampler)
+            return "missing sampler";
          out->samplers[slot] = d.sampler;
          const uint32_t flags = keys[slot].flags;
          if (bindings->uses_sampler_state)
             keys[slot] = d.sampler->apple9_key;
          keys[slot].flags = flags;
          keys[slot].seamless_cube_map = true;
+         keys[slot].unnormalized = d.sampler->apple9_key.unnormalized;
       } else {
          if (d.buffer) {
             out->buffers[slot] = d.buffer;
@@ -1385,6 +1386,12 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    struct hk_descriptor_state *desc = &gfx->descriptors;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
+
+   /* Nothing of it is visible: no stage stores, and transform feedback and
+    * queries are refused where they begin. */
+   if (dyn->rs.rasterizer_discard_enable && !cmd->state.gfx.xfb_enabled &&
+       gfx->occlusion.mode == AGX_VISIBILITY_MODE_NONE)
+      return;
 
    const char *reason = unsupported_state(cmd, &draw);
    if (reason) {
