@@ -3306,7 +3306,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    *key = (struct poly_passthrough_gs_key){
       .prim = u_decomposed_prim(hk_gs_in_prim(cmd)),
-      .outputs = last_sw->b.info.outputs,
+      /* The patch ID is for geometry shaders of applications. */
+      .outputs = last_sw->b.info.outputs &
+                 ~BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID),
       .clip_distance_array_size = last_sw->info.clip_distance_array_size,
       .cull_distance_array_size = last_sw->info.cull_distance_array_size,
    };

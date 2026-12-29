@@ -1241,6 +1241,77 @@ optimize_static_topology(struct poly_gs_info *info, nir_shader *gs)
 }
 
 bool
+poly_nir_store_patch_id(nir_shader *tes)
+{
+   assert(tes->info.stage == MESA_SHADER_TESS_EVAL);
+   nir_builder b =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(tes)));
+
+   nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                    .src_type = nir_type_uint32,
+                    .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                    .io_semantics.num_slots = 1);
+   tes->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID);
+   return nir_progress(true, b.impl, nir_metadata_control_flow);
+}
+
+static bool
+lower_patch_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_def *id = data;
+   /* Not the one that is part of the new number */
+   if (intr->intrinsic != nir_intrinsic_load_primitive_id ||
+       intr->instr.pass_flags)
+      return false;
+
+   nir_def_replace(&intr->def, id);
+   return true;
+}
+
+bool
+poly_nir_load_patch_id(nir_shader *gs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(gs);
+   bool used = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         instr->pass_flags = 0;
+         used |= instr->type == nir_instr_type_intrinsic &&
+                 nir_instr_as_intrinsic(instr)->intrinsic ==
+                    nir_intrinsic_load_primitive_id;
+      }
+   }
+   if (!used)
+      return false;
+
+   /* Whether tessellation comes before is known when drawing. */
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *mask =
+      poly_vertex_outputs(&b, nir_load_vertex_param_buffer_poly(&b));
+   nir_def *patch, *primitive;
+   nir_push_if(&b, nir_i2b(&b, nir_iand_imm(&b, mask, BITFIELD64_BIT(
+                                                 VARYING_SLOT_PRIMITIVE_ID))));
+   {
+      patch = nir_load_per_vertex_input(
+         &b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+         .dest_type = nir_type_uint32,
+         .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+         .io_semantics.num_slots = 1);
+   }
+   nir_push_else(&b, NULL);
+   {
+      primitive = nir_load_primitive_id(&b);
+      nir_def_instr(primitive)->pass_flags = 1;
+   }
+   nir_pop_if(&b, NULL);
+   nir_def *id = nir_if_phi(&b, patch, primitive);
+
+   nir_shader_intrinsics_pass(gs, lower_patch_id, nir_metadata_control_flow,
+                              id);
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
+bool
 poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
                   nir_shader **pre_gs, struct poly_gs_info *info)
 {

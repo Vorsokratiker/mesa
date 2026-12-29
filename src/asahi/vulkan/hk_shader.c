@@ -1134,6 +1134,8 @@ hk_compile_apple9_vgt(struct hk_device *dev, nir_shader *nir,
                       struct hk_shader *shader, mesa_shader_stage sw_stage,
                       bool hw, const nir_xfb_info *xfb_info, bool *prerast)
 {
+   if (sw_stage == MESA_SHADER_TESS_EVAL && !hw)
+      NIR_PASS(_, nir, poly_nir_store_patch_id);
    const uint64_t outputs = nir->info.outputs_written;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
@@ -1507,6 +1509,8 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
       nir_shader *count = NULL, *rast = NULL, *pre_gs = NULL;
 
+      if (hk_is_apple9(&dev->dev))
+         NIR_PASS(_, nir, poly_nir_load_patch_id);
       NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre_gs,
                &count_variant->info.gs);
 
