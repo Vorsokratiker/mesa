@@ -2335,11 +2335,14 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
 
    /* Nothing of it is visible: queries are refused where they begin. */
    const bool stores = vertex_stages_store(gfx);
+   bool counts_prims = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx->prims_query); ++i)
+      counts_prims |= gfx->prims_query[i] != 0;
    if (!cmd->in_meta)
       hk_apple9_count_input(cmd, draw);
    if (dyn->rs.rasterizer_discard_enable && !cmd->state.gfx.xfb_enabled &&
        !stores &&
-       !(prerast && desc->root.draw.pipeline_stats_flags))
+       !(prerast && (desc->root.draw.pipeline_stats_flags || counts_prims)))
       return;
 
    const char *reason = unsupported_state(cmd, &draw);

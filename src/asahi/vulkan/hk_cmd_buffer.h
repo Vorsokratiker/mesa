@@ -259,6 +259,11 @@ struct hk_graphics_state {
     */
    uint64_t xfb_query[4];
 
+   /* VK_EXT_primitives_generated_query, and the counters of the current
+    * geometry shader draw that are for this query and for xfb_query. */
+   uint64_t prims_query[4];
+   uint64_t shared_prims[4];
+
    struct hk_index_buffer_state index;
    enum agx_primitive topology;
    enum agx_object_type object_type;

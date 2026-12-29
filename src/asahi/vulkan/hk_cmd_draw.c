@@ -1165,6 +1165,18 @@ hk_rast_prim(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* A counter for libagx_move_statistic(). */
+static uint64_t
+hk_alloc_counter(struct hk_cmd_buffer *cmd)
+{
+   struct agx_ptr T = hk_pool_alloc(cmd, 16, 16);
+   if (!T.cpu)
+      return AGX_SCRATCH_PAGE_ADDRESS;
+
+   memset(T.cpu, 0, 16);
+   return T.gpu;
+}
+
 static uint64_t
 hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -1219,6 +1231,14 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       } else {
          params.xfb_prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
          params.prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
+      }
+
+      gfx->shared_prims[i] = 0;
+      if (gfx->prims_query[i] && !q) {
+         params.prims_generated_counter[i] = gfx->prims_query[i];
+      } else if (gfx->prims_query[i]) {
+         gfx->shared_prims[i] = hk_alloc_counter(cmd);
+         params.prims_generated_counter[i] = gfx->shared_prims[i];
       }
 
       /* TODO: Optimize out? */
@@ -1584,6 +1604,8 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
    bool xfb_or_queries =
       main->info.gs.xfb || (root->draw.pipeline_stats_flags & gs_queries);
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx->prims_query); ++i)
+      xfb_or_queries |= gfx->prims_query[i] != 0;
 
    if (xfb_or_queries) {
       /* If we need counts, launch the count shader and prefix sum the results. */
@@ -1602,6 +1624,16 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       perf_debug(dev, "Transform feedback / geometry query");
       hk_dispatch_with_local_size(cmd, cs, pre_gs, agx_1d(1),
                                   agx_workgroup(1, 1, 1));
+
+      for (unsigned i = 0; i < ARRAY_SIZE(gfx->shared_prims); ++i) {
+         if (gfx->shared_prims[i]) {
+            libagx_move_statistic(cmd, agx_1d(1),
+                                  AGX_BARRIER_ALL | AGX_PREGFX,
+                                  gfx->shared_prims[i], gfx->prims_query[i],
+                                  gfx->xfb_query[i] + sizeof(uint64_t),
+                                  AGX_SCRATCH_PAGE_ADDRESS);
+         }
+      }
    }
 
    /* Pre-rast geometry shader */
@@ -3445,15 +3477,26 @@ hk_apple9_launch_prerast(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return nothing;
    }
-   if (tess)
-      draw = hk_launch_tess(
-         cmd, cs, draw,
+   if (tess) {
+      /* With a geometry shader, that one counts. */
+      const uint64_t prims = gs ? 0 : gfx->prims_query[0];
+      const uint64_t c_prims =
          gs ? 0
             : hk_pipeline_stat_addr(
-                 cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
+                 cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT);
+      const uint64_t c_inv =
          gs ? 0
             : hk_pipeline_stat_addr(
-                 cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT));
+                 cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT);
+      const uint64_t counter = prims ? hk_alloc_counter(cmd) : 0;
+
+      draw = hk_launch_tess(cmd, cs, draw, prims ? counter : c_prims,
+                            prims ? AGX_SCRATCH_PAGE_ADDRESS : c_inv);
+      if (prims) {
+         libagx_move_statistic(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                               counter, prims, c_prims, c_inv);
+      }
+   }
    if (gs)
       draw = hk_launch_gs_prerast(cmd, cs, draw);
    return draw;
@@ -3675,6 +3718,14 @@ hk_apple9_count_input(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    }
    if (enabled)
       hk_ia_update(cmd, draw, stat[0], stat[1], stat[2], stat[3], stat[4]);
+
+   /* The geometry shader or the tessellator counts what it generates. */
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (gfx->prims_query[0] && !gfx->shaders[MESA_SHADER_GEOMETRY] &&
+       !gfx->shaders[MESA_SHADER_TESS_EVAL]) {
+      const uint64_t none = AGX_SCRATCH_PAGE_ADDRESS;
+      hk_ia_update(cmd, draw, none, none, none, none, gfx->prims_query[0]);
+   }
 }
 
 /* VK_EXT_conditional_rendering, G15 only: commands of the application get

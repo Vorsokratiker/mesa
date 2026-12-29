@@ -492,6 +492,12 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       break;
    }
 
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+      cmd->state.gfx.prims_query[index] =
+         end ? 0 : hk_query_report_addr(dev, pool, query);
+      graphics = true;
+      break;
+
    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
       struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
       cmd->state.gfx.descriptors.root_dirty = true;

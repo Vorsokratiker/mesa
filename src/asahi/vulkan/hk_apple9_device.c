@@ -165,6 +165,7 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
 #undef KEEP
    /* Only here, see hk_condition(). */
    ext->EXT_conditional_rendering = true;
+   ext->EXT_primitives_generated_query = true;
    /* Secondaries are replayed, at any depth. */
    ext->EXT_nested_command_buffer = true;
 }
@@ -352,6 +353,9 @@ hk_apple9_limit_features(const struct agx_device *dev,
       KEEP(multiview);
 #undef KEEP
    features->conditionalRendering = true;
+   features->primitivesGeneratedQuery = true;
+   features->primitivesGeneratedQueryWithRasterizerDiscard = true;
+   features->primitivesGeneratedQueryWithNonZeroStreams = true;
    features->inheritedConditionalRendering = true;
    features->nestedCommandBuffer = true;
    features->nestedCommandBufferRendering = true;
