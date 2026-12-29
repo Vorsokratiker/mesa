@@ -490,7 +490,13 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       cmd->state.gfx.descriptors.root_dirty = true;
 
       root->draw.pipeline_stats = hk_query_report_addr(dev, pool, query);
-      root->draw.pipeline_stats_flags = pool->vk.pipeline_statistics;
+      root->draw.pipeline_stats_flags = end ? 0 : pool->vk.pipeline_statistics;
+      root->draw.fs_statistic =
+         root->draw.pipeline_stats +
+         8 * util_bitcount(
+                pool->vk.pipeline_statistics &
+                (VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT -
+                 1));
 
       /* XXX: I don't think is correct... when does the query become available
        * exactly?

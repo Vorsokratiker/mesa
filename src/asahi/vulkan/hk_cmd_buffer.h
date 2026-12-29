@@ -86,6 +86,9 @@ struct hk_root_descriptor_table {
          uint64_t pipeline_stats;
          VkQueryPipelineStatisticFlags pipeline_stats_flags;
 
+         /* The counter of the fragment shader among them (Apple9) */
+         uint64_t fs_statistic;
+
          float blend_constant[4];
          uint16_t no_epilog_discard;
          uint16_t _pad1;

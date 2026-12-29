@@ -174,6 +174,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(sampleRateShading);
    KEEP(multiDrawIndirect);
    KEEP(occlusionQueryPrecise);
+   KEEP(pipelineStatisticsQuery);
    KEEP(hostQueryReset);
    KEEP(drawIndirectFirstInstance);
    KEEP(shaderStorageImageExtendedFormats);

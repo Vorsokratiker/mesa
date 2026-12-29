@@ -3442,7 +3442,14 @@ hk_apple9_launch_prerast(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       return nothing;
    }
    if (tess)
-      draw = hk_launch_tess(cmd, cs, draw, 0, 0);
+      draw = hk_launch_tess(
+         cmd, cs, draw,
+         gs ? 0
+            : hk_pipeline_stat_addr(
+                 cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
+         gs ? 0
+            : hk_pipeline_stat_addr(
+                 cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT));
    if (gs)
       draw = hk_launch_gs_prerast(cmd, cs, draw);
    return draw;
@@ -3643,6 +3650,27 @@ hk_ia_update(struct hk_cmd_buffer *cmd, struct agx_draw draw,
                           ia_vertices, ia_prims, vs_invocations, c_prims, c_inv,
                           draw_ptr, prim, patch_size);
    }
+}
+
+/* Counters that do not depend on what the shaders do. */
+void
+hk_apple9_count_input(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+{
+   static const VkQueryPipelineStatisticFlagBits bits[] = {
+      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT,
+   };
+   uint64_t stat[ARRAY_SIZE(bits)];
+   bool enabled = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(bits); ++i) {
+      stat[i] = hk_pipeline_stat_addr(cmd, bits[i]);
+      enabled |= hk_stat_enabled(stat[i]);
+   }
+   if (enabled)
+      hk_ia_update(cmd, draw, stat[0], stat[1], stat[2], stat[3], stat[4]);
 }
 
 static void

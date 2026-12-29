@@ -96,6 +96,14 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid)
    struct hk_shader *s = hk_only_variant(cmd->state.cs.shader);
    if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
       const uint16_t *size = s->b.info.workgroup_size;
+      const uint64_t stat = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT);
+      if (hk_stat_enabled(stat)) {
+         libagx_increment_cs_invocations(
+            cmd, agx_1d(1), AGX_BARRIER_ALL,
+            cmd->state.cs.descriptors.root.cs.group_count_addr, stat,
+            size[0] * size[1] * size[2]);
+      }
       if (!agx_is_indirect(grid)) {
          for (unsigned i = 0; i < 3; ++i)
             grid.count[i] *= size[i];

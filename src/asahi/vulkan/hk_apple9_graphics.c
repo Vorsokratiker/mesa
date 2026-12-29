@@ -84,6 +84,8 @@ struct fragment_key {
    enum agx_visibility_mode query;
    bool query_only;
    uint8_t query_samples; /* of ms.sample_mask */
+   /* Pipeline statistics */
+   bool count_invocations;
 };
 
 struct compute_key {
@@ -421,6 +423,28 @@ count_samples(nir_shader *nir, const struct fragment_key *key)
    return NULL;
 }
 
+/* Helper invocations do not count. */
+static void
+count_invocations(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_push_if(&b, nir_ine_imm(&b, nir_load_sample_mask_in(&b), 0));
+   {
+      nir_def *address = nir_load_ubo(
+         &b, 1, 64, nir_imm_int(&b, HK_APPLE9_ROOT_BINDING),
+         nir_imm_int(&b, hk_root_descriptor_offset(draw.fs_statistic)),
+         .align_mul = 8, .range = ~0);
+      nir_global_atomic(&b, 32, address, nir_imm_int(&b, 1),
+                        .atomic_op = nir_atomic_op_iadd);
+   }
+   nir_pop_if(&b, NULL);
+   BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
+   nir->info.writes_memory = true;
+   nir_progress(true, impl, nir_metadata_none);
+}
+
 /* agx_nir_lower_cull_distance_vs writes a flag per half-space: 1 if the vertex
  * is inside. A primitive is culled if one is 0 at all vertices, so it is 0 at
  * the pixel and does not change around it. */
@@ -541,6 +565,8 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
       store_own_z(nir);
    if (fs && fs->query)
       reason = count_samples(nir, fs);
+   if (fs && fs->count_invocations)
+      count_invocations(nir);
    const struct agx_apple9_sampler_key *samplers =
       fs   ? fs->samplers
       : vs ? vs->samplers
@@ -2290,8 +2316,11 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
 
    /* Nothing of it is visible: queries are refused where they begin. */
    const bool stores = vertex_stages_store(gfx);
+   if (!cmd->in_meta)
+      hk_apple9_count_input(cmd, draw);
    if (dyn->rs.rasterizer_discard_enable && !cmd->state.gfx.xfb_enabled &&
-       !stores)
+       !stores &&
+       !(prerast && desc->root.draw.pipeline_stats_flags))
       return;
 
    const char *reason = unsupported_state(cmd, &draw);
@@ -2383,6 +2412,9 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       pass->key = fs_key;
       pass->key.late_zs = fs && reads_written_zs(gfx, dyn, &fs_textures);
       pass->key.own_z = own_z(gfx, dyn, fs);
+      pass->key.count_invocations =
+         fs && (gfx->descriptors.root.draw.pipeline_stats_flags &
+                VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
       pass->never = pass->key.own_z && never_passes(gfx, dyn);
       for (unsigned rt = 0; pass->never && rt < fs_key.nr_targets; ++rt)
          pass->key.blend[rt].colormask = 0;
