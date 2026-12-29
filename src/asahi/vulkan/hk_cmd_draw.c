@@ -1094,6 +1094,8 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
                                             range_el, 0, index_size_B);
 
       params.index_buffer_range_el = range_el;
+      /* Apple9 shaders read the size, others have it in their prolog. */
+      params.index_size_B = index_size_B;
    }
 
    if (gfx->shaders[MESA_SHADER_TESS_EVAL] ||

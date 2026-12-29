@@ -329,13 +329,31 @@ check_compute(const struct drm_asahi_cmd_compute *c)
       if (w[0] >> 29)
          REJECT("dispatch %u: unknown record %08x", count, w[0]);
       const uint32_t mode = (w[0] >> 27) & 3;
-      if (mode > 1)
-         REJECT("dispatch %u: indirect local size", count);
+      if (mode > 2)
+         REJECT("dispatch %u: unknown mode", count);
       const size_t size =
-         mode ? AGX_APPLE9_COMPUTE_INDIRECT_CDM_RECORD_SIZE : sizeof(w);
+         mode == 2 ? AGX_APPLE9_COMPUTE_INDIRECT_LOCAL_CDM_RECORD_SIZE
+         : mode    ? AGX_APPLE9_COMPUTE_INDIRECT_CDM_RECORD_SIZE
+                   : sizeof(w);
       if (at + size >= end || !gpu_read(at, w, size))
          REJECT("dispatch %u: record runs past the end", count);
-      if (mode) {
+      if (mode == 2) {
+         /* Thread counts, which an earlier dispatch may write, and the local
+          * size, which the driver knows. */
+         uint64_t counts = (uint64_t)w[4] << 32 | w[5];
+         uint32_t local[3];
+         if (counts & 3 || !mapped(counts, 24, DRM_ASAHI_BIND_READ) ||
+             !gpu_read(counts + 12, local, 12))
+            REJECT("dispatch %u: thread counts at %#" PRIx64 " are not mapped",
+                   count, counts);
+         if (!local[0] || !local[1] || !local[2] || local[0] > 1024 ||
+             local[1] > 1024 || local[2] > 1024)
+            REJECT("dispatch %u: local size %ux%ux%u in memory", count,
+                   local[0], local[1], local[2]);
+         w[10] = w[6];
+         memcpy(&w[4], local, 12);
+         memcpy(&w[7], local, 12);
+      } else if (mode) {
          /* Checked like the direct record. The counts may be written by an
           * earlier dispatch, so they are not known here. */
          uint64_t groups = (uint64_t)w[4] << 32 | w[5];

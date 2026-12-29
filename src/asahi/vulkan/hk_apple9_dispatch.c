@@ -47,6 +47,16 @@ hk_apple9_launch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    const struct agx_apple9_compute_profile *profile = in->profile;
    struct agx_bo *bo = in->bo;
 
+   if (grid.mode == AGX_CDM_MODE_DIRECT && grid.count[0] && grid.count[1] &&
+       grid.count[2] && debug_get_bool_option("HK_G15_INDIRECT_LOCAL", false)) {
+      /* For tests: the same grid through memory */
+      const uint32_t words[6] = {grid.count[0], grid.count[1], grid.count[2],
+                                 local.x, local.y, local.z};
+      const uint64_t address = hk_pool_upload(cmd, words, sizeof(words), 4);
+      if (address)
+         grid = agx_grid_indirect_local(address);
+   }
+
    /* In memory: group counts, or thread counts and the local size. */
    const bool indirect = grid.mode != AGX_CDM_MODE_DIRECT;
    const bool indirect_local = grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL;
