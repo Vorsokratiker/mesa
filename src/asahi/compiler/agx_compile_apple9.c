@@ -819,6 +819,7 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
            op == nir_intrinsic_load_point_coord ||
            op == nir_intrinsic_load_front_face || op == nir_intrinsic_ddx ||
            op == nir_intrinsic_ddy || op == nir_intrinsic_ddx_fine ||
+           op == nir_intrinsic_ddx_coarse || op == nir_intrinsic_ddy_coarse ||
            op == nir_intrinsic_ddy_fine ||
            op == nir_intrinsic_load_barycentric_pixel ||
            op == nir_intrinsic_load_barycentric_centroid ||
@@ -2193,6 +2194,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             AGX_APPLE9_ENC_SUBGROUP_BROADCAST, sources, 2, 0);
       } else if (intr && (intr->intrinsic == nir_intrinsic_ddx ||
                    intr->intrinsic == nir_intrinsic_ddy ||
+                   intr->intrinsic == nir_intrinsic_ddx_coarse ||
+                   intr->intrinsic == nir_intrinsic_ddy_coarse ||
                    intr->intrinsic == nir_intrinsic_ddx_fine ||
                    intr->intrinsic == nir_intrinsic_ddy_fine)) {
          if (lower->nir->info.stage != MESA_SHADER_FRAGMENT)
@@ -2202,7 +2205,9 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          if (source != AGX_APPLE9_VREG_INVALID)
             value = apple9_dag_emit(lower, AGX_APPLE9_VIR_DERIVATIVE,
                AGX_APPLE9_ENC_DERIVATIVE, &source, 1,
-               intr->intrinsic == nir_intrinsic_ddy || intr->intrinsic == nir_intrinsic_ddy_fine);
+               intr->intrinsic == nir_intrinsic_ddy ||
+               intr->intrinsic == nir_intrinsic_ddy_coarse ||
+               intr->intrinsic == nir_intrinsic_ddy_fine);
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
           nir_def_as_intrinsic(scalar.def)->intrinsic == nir_intrinsic_load_frag_coord_w) {
          /* Coefficient zero is interpolated reciprocal clip W. */
