@@ -333,9 +333,8 @@ hk_apple9_limit_features(const struct agx_device *dev,
 void
 hk_apple9_limit_properties(struct vk_properties *p)
 {
-   /* For the conformance suite only: many of its tests want a newer version
-    * for their shaders, not for what they test. */
-   const unsigned minor = debug_get_num_option("HK_G15_TEST_API_MINOR", 0);
+   /* Everything that 1.3 requires is there; an older version for tests. */
+   const unsigned minor = debug_get_num_option("HK_G15_TEST_API_MINOR", 3);
    p->apiVersion = VK_MAKE_VERSION(1, MIN2(minor, 3), VK_HEADER_VERSION);
    p->conformanceVersion = (VkConformanceVersion){0};
    /* Not proven: how shaders treat denormals and signed zeros. Operations
