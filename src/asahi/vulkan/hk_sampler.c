@@ -223,7 +223,8 @@ init_apple9_sampler(struct hk_device *dev, struct hk_sampler *sampler,
    if (uses_border(info)) {
       if (is_border_color_custom(info->borderColor, false))
          key->flags = AGX_APPLE9_CUSTOM_BORDER;
-      memcpy(key->border, &sampler->vk.border_color_value, sizeof(key->border));
+      /* This one has the component mapping of the sampler. */
+      memcpy(key->border, &sampler->custom_border, sizeof(key->border));
    }
 
    struct agx_apple9_sampler record = {

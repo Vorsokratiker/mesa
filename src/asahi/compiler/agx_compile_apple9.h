@@ -356,7 +356,7 @@ struct agx_apple9_vertex_layout {
    bool xfb_flatshade_first;
    bool
       ignore_point_size; /* Valid only when rasterizing non-point primitives. */
-   enum pipe_format format[16];
+   enum pipe_format format[16]; /* NONE reads 0, 0, 0, 1. */
    uint32_t offset[16]; /* Attribute byte offset within its vertex buffer. */
    uint8_t
       buffer[16]; /* Gallium vertex-buffer binding, independent of location. */

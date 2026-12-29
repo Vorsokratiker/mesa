@@ -8448,6 +8448,20 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    /* Gallium compacts elements independently of API attribute locations. */
    unsigned attribute = nir_intrinsic_base(intr);
+   if (lower->layout && attribute < 16 && intr->def.bit_size == 32 &&
+       lower->layout->format[attribute] == PIPE_FORMAT_NONE) {
+      /* No such attribute: 0, 0, 0, 1. */
+      const bool is_float = nir_alu_type_get_base_type(
+         nir_intrinsic_dest_type(intr)) == nir_type_float;
+      nir_def *def[4];
+      b->cursor = nir_before_instr(&intr->instr);
+      for (unsigned i = 0; i < intr->num_components; ++i) {
+         const unsigned value = nir_intrinsic_component(intr) + i == 3;
+         def[i] = is_float ? nir_imm_float(b, value) : nir_imm_int(b, value);
+      }
+      nir_def_replace(&intr->def, nir_vec(b, def, intr->num_components));
+      return true;
+   }
    if (!lower->layout || attribute >= 16 || intr->def.bit_size != 32 ||
        intr->num_components < 1 || intr->num_components > 4 ||
        nir_intrinsic_component(intr) + intr->num_components > 4 ||

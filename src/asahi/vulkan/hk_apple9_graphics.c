@@ -1396,8 +1396,11 @@ fill_vertex_layout(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
    u_foreach_bit(a, vs->info.vs.attribs_read) {
       if (slot >= ARRAY_SIZE(layout->format))
          return "number of vertex attributes";
-      if (!(dyn->vi->attributes_valid & BITFIELD_BIT(a)))
-         return "missing vertex attribute";
+      if (!(dyn->vi->attributes_valid & BITFIELD_BIT(a))) {
+         /* VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ONE_KHR */
+         layout->format[slot++] = PIPE_FORMAT_NONE;
+         continue;
+      }
 
       const unsigned binding = dyn->vi->attributes[a].binding;
       const enum pipe_format format =
@@ -1894,6 +1897,30 @@ set_viewport(struct hk_cmd_buffer *cmd, struct hk_cs *cs, bool all,
    return all ? agx_apple9_upload_viewports(&cmd->apple9_context_pool, vp) : 0;
 }
 
+/* With DBIAS_IS_INT, which is the same for a whole render, the hardware adds
+ * the constant to the depth as it is. */
+static bool
+depth_bias_is_int(const struct hk_cmd_buffer *cmd)
+{
+   return cmd->state.gfx.render.depth_att.vk_format == VK_FORMAT_D16_UNORM ||
+          cmd->vk.dynamic_graphics_state.rs.depth_bias.representation ==
+             VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+}
+
+/* As with floats, one unit is two steps, to make a difference at every depth,
+ * unless the application wants it exact. */
+static float
+depth_bias_unit(const struct hk_cmd_buffer *cmd)
+{
+   if (!depth_bias_is_int(cmd))
+      return 1.0f;
+
+   const unsigned bits =
+      cmd->state.gfx.render.depth_att.vk_format == VK_FORMAT_D16_UNORM ? 16 : 24;
+   const bool exact = cmd->vk.dynamic_graphics_state.rs.depth_bias.exact;
+   return 1.0f / (1u << (exact ? bits : bits - 1));
+}
+
 static void
 set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                  struct agx_apple9_uniform_draw *record)
@@ -1916,17 +1943,12 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (dyn->rs.depth_bias.enable &&
        record->object_type == AGX_OBJECT_TYPE_TRIANGLE) {
-      /* With DBIAS_IS_INT, the hardware adds the constant to the depth as it
-       * is. As with floats, one unit is two steps, to make a difference at
-       * every depth. */
-      const bool d16 =
-         cmd->state.gfx.render.depth_att.vk_format == VK_FORMAT_D16_UNORM;
       struct agx_depth_bias_packed bias;
       agx_pack(&bias, DEPTH_BIAS, cfg) {
          cfg.slope_scale = dyn->rs.depth_bias.slope_factor;
          cfg.clamp = dyn->rs.depth_bias.clamp;
          cfg.depth_bias =
-            dyn->rs.depth_bias.constant_factor * (d16 ? 1.0f / (1 << 15) : 1.0f);
+            dyn->rs.depth_bias.constant_factor * depth_bias_unit(cmd);
       }
       unsigned count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
       const uint8_t *entries = cs->depth_bias.data;
@@ -1938,9 +1960,6 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          count++;
       }
       record->depth_bias_index = count - 1;
-      /* The same for all draws of the render pass. */
-      if (d16)
-         cs->cr.dbias_is_int = U_TRISTATE_YES;
       record->depth_control |= 1u << 17;
    }
 
@@ -2464,6 +2483,14 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    }
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+   if (cs && dyn->rs.depth_bias.enable &&
+       !u_tristate_set(&cs->cr.dbias_is_int, depth_bias_is_int(cmd))) {
+      perf_debug(cmd, "Splitting control stream due to depth bias");
+      hk_cmd_buffer_end_graphics(cmd);
+      cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+      if (cs)
+         u_tristate_set(&cs->cr.dbias_is_int, depth_bias_is_int(cmd));
+   }
    if (!cs) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
