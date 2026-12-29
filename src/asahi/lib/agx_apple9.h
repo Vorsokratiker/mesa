@@ -301,6 +301,15 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
       t.reads_point_coord = false;
    }
 
+   /* gl_FragCoord.z and gl_PrimitiveID, one coefficient each. Not run on a
+    * G15 since the fix of the table address that crashed the firmware.
+    * ASAHI_G15_FRAGMENT_INPUTS=1 admits them. */
+   const char *inputs = AGX_ENV("ASAHI_G15_FRAGMENT_INPUTS");
+   if (inputs && !strcmp(inputs, "1")) {
+      t.apple9_reads_z = false;
+      t.reads_primitive_id = false;
+   }
+
    /* The layer written by the vertex shader: only the Vulkan driver has
     * renders with layers, and only if the kernel takes them. */
    if (!fragment)

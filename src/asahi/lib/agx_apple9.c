@@ -755,7 +755,7 @@ apple9_build_cf_bindings(uint8_t *table, unsigned components,
 
 static void
 apple9_build_direct_bind_group(uint8_t *page, unsigned varying_components,
-                                bool g15)
+                                bool coefficients, bool g15)
 {
    static const struct {
       uint16_t offset;
@@ -787,7 +787,7 @@ apple9_build_direct_bind_group(uint8_t *page, unsigned varying_components,
     * words +4/+8/+0x18, with the launch at +0x14. With varyings, G15 takes
     * the T8132 coefficient layout below: smooth gradients are exact, and
     * without its byte deltas the fragment shader reads no varyings. */
-   if (g15 && !varying_components)
+   if (g15 && !coefficients)
       return;
 
    /* Small G16 packing deltas established independently on T8132. */
@@ -962,7 +962,15 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
                              previous->program_id[1] == draw->program_id[1] &&
                              previous->flatshade_first == draw->flatshade_first;
    unsigned cf_count;
-   if (dev->g15_graphics && !pipeline->vertex.varying_components) {
+   /* Values made by the rasterizer are coefficients, too. Without the layout
+    * that goes with them, the address of the table lacks its upper bits and
+    * the firmware faults. */
+   const bool coefficients =
+      pipeline->vertex.varying_components ||
+      pipeline->fragment.apple9_reads_z ||
+      pipeline->fragment.reads_point_coord ||
+      pipeline->fragment.reads_primitive_id;
+   if (dev->g15_graphics && !coefficients) {
       draw->coefficients = 0;
       cf_count = 0;
    } else if (reuse_coefficients) {
@@ -992,8 +1000,8 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    apple9_put_u32(ppp + 4, counts[0] | (counts[1] << 8) | (counts[2] << 16));
    uint8_t *group = ppp + 0x40;
    apple9_build_direct_bind_group(group, pipeline->vertex.varying_components,
-                                   dev->g15_graphics);
-   if (!dev->g15_graphics || pipeline->vertex.varying_components)
+                                  coefficients, dev->g15_graphics);
+   if (!dev->g15_graphics || coefficients)
       apple9_put_u32(group + 8, draw->coefficients);
    if (pipeline->fragment.apple9_reads_z)
       apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | (1u << 21));
@@ -1014,7 +1022,7 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    /* Match the textured setup's native state, including with two user
     * varyings. This field's full resource-count formula is unresolved;
     * the varying-only estimate is insufficient to describe the captures. */
-   if (!dev->g15_graphics || pipeline->vertex.varying_components)
+   if (!dev->g15_graphics || coefficients)
       apple9_put_u32(group + 0x18, MAX2(apple9_get_u32(group + 0x18), 1));
    apple9_put_u32(group + 0x14, draw->launch[1] / 0x40);
    apple9_put_u32(group + 0x5c, tile_bytes ? 0x1ffff : 0);

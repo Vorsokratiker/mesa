@@ -440,6 +440,24 @@ check_draw(const uint32_t *w, unsigned index, unsigned *words)
    if (dump)
       dump_words("vdm", w, *words * 4);
    dump_memory("state", ppp, 0x100);
+
+   /* The coefficient table: a wrong address is a firmware crash. */
+   uint32_t fs[8], output;
+   if (!gpu_read(ppp + 0x40, fs, sizeof(fs)) ||
+       !gpu_read(ppp + 0x60, &output, 4))
+      REJECT("draw %u: state %#" PRIx64 " is not mapped", index, ppp);
+   const unsigned coefficients = (fs[1] >> 16) & 0x7f;
+   const uint64_t table = ((uint64_t)(fs[1] & 0xffff) << 32) | fs[2];
+   if (coefficients) {
+      if (!mapped(table, 4 + coefficients * 4, DRM_ASAHI_BIND_READ))
+         REJECT("draw %u: %u coefficients at %#" PRIx64 " are not mapped",
+                index, coefficients, table);
+      if (!(output & (1u << 16)))
+         REJECT("draw %u: coefficients are not enabled", index);
+   } else if (table || (output & (1u << 21))) {
+      REJECT("draw %u: no coefficients, but table %#" PRIx64 ", output %08x",
+             index, table, output);
+   }
    dump_launch("vertex", launch);
    uint32_t fragment;
    if (gpu_read(ppp + 0x54, &fragment, 4))
