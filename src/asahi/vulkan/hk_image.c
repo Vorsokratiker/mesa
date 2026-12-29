@@ -37,6 +37,17 @@
  */
 #define HK_SPARSE_ALIGN_B 65536
 
+/* ETC2 and ASTC are untested on Apple9. */
+static bool
+is_bc_format(enum pipe_format format)
+{
+   const enum util_format_layout layout =
+      util_format_description(format)->layout;
+   return layout == UTIL_FORMAT_LAYOUT_S3TC ||
+          layout == UTIL_FORMAT_LAYOUT_RGTC ||
+          layout == UTIL_FORMAT_LAYOUT_BPTC;
+}
+
 static VkFormatFeatureFlags2
 hk_get_image_plane_format_features(struct hk_physical_device *pdev,
                                    VkFormat vk_format, VkImageTiling tiling)
@@ -68,7 +79,9 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
       if (util_format_is_depth_or_stencil(p_format) ||
           !util_is_power_of_two_nonzero(util_format_get_blocksize(p_format)) ||
           !ail_pixel_format[p_format].texturable ||
-          !agx_apple9_texture_format_supported(p_format))
+          (util_format_is_compressed(p_format)
+              ? tiling == VK_IMAGE_TILING_LINEAR || !is_bc_format(p_format)
+              : !agx_apple9_texture_format_supported(p_format)))
          return 0;
 
       VkFormatFeatureFlags2 features = VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
