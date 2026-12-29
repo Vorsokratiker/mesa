@@ -107,5 +107,5 @@ void hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
                     struct agx_draw draw);
 void hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
                            struct drm_asahi_cmd_render *c,
-                           struct drm_asahi_attachment att[HK_MAX_RTS + 1],
+                           struct drm_asahi_attachment att[HK_MAX_RTS + 2],
                            unsigned *att_count);

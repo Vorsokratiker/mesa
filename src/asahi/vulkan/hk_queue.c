@@ -843,7 +843,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
          if (cs->type == HK_CS_VDM && hk_is_apple9(&dev->dev)) {
             struct drm_asahi_cmd_render cmd;
-            struct drm_asahi_attachment att[HK_MAX_RTS + 1];
+            struct drm_asahi_attachment att[HK_MAX_RTS + 2];
             unsigned att_count;
             hk_apple9_fill_render(dev, cs, &cmd, att, &att_count);
 

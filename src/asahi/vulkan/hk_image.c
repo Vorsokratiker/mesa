@@ -56,7 +56,9 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    /* Proven as render targets so far. TODO: blits */
    if (hk_is_apple9(&pdev->dev)) {
       if ((p_format == PIPE_FORMAT_Z32_FLOAT ||
-           p_format == PIPE_FORMAT_Z16_UNORM) &&
+           p_format == PIPE_FORMAT_Z16_UNORM ||
+           p_format == PIPE_FORMAT_S8_UINT ||
+           p_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) &&
           tiling == VK_IMAGE_TILING_OPTIMAL)
          return VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
@@ -953,6 +955,24 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
                          agx_g15_graphics_target_stride(layout->width_px) *
                             (uint64_t)layout->height_px;
          layout->size_B = MAX2(layout->size_B, align64(need, AIL_CACHELINE));
+      }
+
+      /* The depth unit works in whole pages, also at the edge of the last
+       * layer of a small image. The page sizes are those of the kernel driver
+       * (g15_zs_page_px).
+       */
+      if (hk_is_apple9(&dev->dev) && layout->tiling != AIL_TILING_LINEAR &&
+          (image->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+         const unsigned bytes = util_format_get_blocksize(layout->format) *
+                                layout->sample_count_sa;
+         const unsigned page_w = bytes <= 2 ? 128 : bytes <= 8 ? 64 : 32;
+         const unsigned page_h = bytes == 1 ? 128 : bytes <= 4 ? 64 : 32;
+         uint64_t need =
+            layout->level_offsets_B[0] +
+            (uint64_t)layout->layer_stride_B * (layout->depth_px - 1) +
+            (uint64_t)DIV_ROUND_UP(layout->width_px, page_w) *
+               DIV_ROUND_UP(layout->height_px, page_h) * AIL_PAGESIZE;
+         layout->size_B = MAX2(layout->size_B, need);
       }
    }
 

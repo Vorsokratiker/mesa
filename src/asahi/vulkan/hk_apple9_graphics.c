@@ -547,19 +547,36 @@ view_image(const struct hk_image_view *view)
 
 /* One layer of one level of the given size. */
 static bool
-target_view(const struct hk_image_view *view, unsigned width, unsigned height)
+target_view(const struct hk_image_view *view, unsigned plane, unsigned width,
+            unsigned height)
 {
    const struct vk_image *image = view->vk.image;
-   const struct ail_layout *layout = &view_image(view)->planes[0].layout;
+   const struct ail_layout *layout = &view_image(view)->planes[plane].layout;
    const unsigned level = view->vk.base_mip_level;
-   return view->plane_count == 1 && image->image_type == VK_IMAGE_TYPE_2D &&
+   return image->image_type == VK_IMAGE_TYPE_2D &&
           image->samples == 1 && view->vk.layer_count == 1 &&
           !layout->compressed &&
           (layout->tiling == AIL_TILING_GPU ||
            (image->mip_levels == 1 && image->array_layers == 1)) &&
           u_minify(layout->width_px, level) == width &&
           u_minify(layout->height_px, level) == height &&
-          !view_image(view)->planes[0].sparse_map;
+          !view_image(view)->planes[plane].sparse_map;
+}
+
+/* Always the last plane, possibly the only one. */
+static unsigned
+stencil_plane(const struct hk_image_view *view)
+{
+   return view_image(view)->plane_count - 1;
+}
+
+static bool
+zs_view(const struct hk_image_view *view, unsigned plane, unsigned width,
+        unsigned height)
+{
+   const struct ail_layout *layout = &view_image(view)->planes[plane].layout;
+   return target_view(view, plane, width, height) &&
+          view->vk.base_mip_level == 0 && layout->tiling == AIL_TILING_GPU;
 }
 
 /* Colour formats that are proven as targets, besides RGBA8: those of the
@@ -616,10 +633,6 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
                   render->layer_count, (unsigned)render->flags);
       return false;
    }
-   if (render->stencil_att.iview) {
-      unsupported(cmd, "stencil is not supported on G15 yet");
-      return false;
-   }
 
    struct agx_apple9_tile_key tile;
    memset(&tile, 0, sizeof(tile));
@@ -643,7 +656,7 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       const struct ail_layout *layout = &view_image(view)->planes[0].layout;
       const enum pipe_format format = hk_format_to_pipe_format(view->vk.format);
       const bool linear = layout->tiling == AIL_TILING_LINEAR;
-      if (!target_view(view, width, height) ||
+      if (view->plane_count != 1 || !target_view(view, 0, width, height) ||
           !agx_g15_graphics_target_supported(
              width, height, 1, 1, 0, 0, 0, linear ? layout->linear_stride_B : 0,
              layout->size_B, hk_apple9_is_target_format(format, linear),
@@ -698,22 +711,26 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       return false;
    }
 
-   if (render->depth_att.iview) {
-      struct hk_image_view *z = render->depth_att.iview;
-      const struct ail_layout *zl = &view_image(z)->planes[0].layout;
-      if (render->depth_att.resolve_mode || !target_view(z, width, height) ||
-          z->vk.base_mip_level != 0 ||
-          zl->tiling != AIL_TILING_GPU ||
-          (zl->format != PIPE_FORMAT_Z32_FLOAT &&
-           zl->format != PIPE_FORMAT_Z16_UNORM)) {
+   const struct hk_image_view *z = render->depth_att.iview;
+   const struct hk_image_view *stencil = render->stencil_att.iview;
+   if (z) {
+      const enum pipe_format format = view_image(z)->planes[0].layout.format;
+      if (render->depth_att.resolve_mode || !zs_view(z, 0, width, height) ||
+          (format != PIPE_FORMAT_Z32_FLOAT && format != PIPE_FORMAT_Z16_UNORM)) {
          unsupported(cmd, "depth buffer cannot be used on G15 yet");
          return false;
       }
    }
+   if (stencil && (render->stencil_att.resolve_mode ||
+                   !zs_view(stencil, stencil_plane(stencil), width, height))) {
+      unsupported(cmd, "stencil buffer cannot be used on G15 yet");
+      return false;
+   }
    if (incomplete &&
        (clear_mask ||
-        (render->depth_att.iview && info->pDepthAttachment->loadOp ==
-                                       VK_ATTACHMENT_LOAD_OP_CLEAR))) {
+        (z && info->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ||
+        (stencil &&
+         info->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR))) {
       unsupported(cmd, "clearing a part of the target is not supported on G15 "
                        "yet");
       return false;
@@ -1116,7 +1133,12 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool z_test = has_depth && dyn->ds.depth.test_enable;
    const bool discard = dyn->rs.rasterizer_discard_enable;
 
-   record->depth_control = 0x200 | (1u << 16) | (has_depth ? 0 : 1u << 18) |
+   const bool has_stencil = cs->cr.stencil.buffer != 0;
+   const bool s_test = has_stencil && dyn->ds.stencil.test_enable;
+
+   record->depth_control = 0x200 | (1u << 16) |
+                           (has_depth || has_stencil ? 0 : 1u << 18) |
+                           (s_test ? 3u << 18 : 0) |
                            (discard ? 1u << 21 : 0);
 
    if (dyn->rs.depth_bias.enable) {
@@ -1136,6 +1158,9 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          count++;
       }
       record->depth_bias_index = count - 1;
+      /* The same for all draws of the render pass. */
+      if (cmd->state.gfx.render.depth_att.vk_format == VK_FORMAT_D16_UNORM)
+         cs->cr.dbias_is_int = U_TRISTATE_YES;
       record->depth_control |= 1u << 17;
    }
 
@@ -1155,19 +1180,26 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* Vulkan and the hardware number the comparisons alike. */
    const unsigned func =
       z_test ? dyn->ds.depth.compare_op : VK_COMPARE_OP_ALWAYS;
-   struct agx_fragment_stencil_packed stencil;
-   agx_pack(&stencil, FRAGMENT_STENCIL, cfg) {
-      cfg.compare = AGX_ZS_FUNC_ALWAYS;
-      cfg.write_mask = 0xFF;
-      cfg.read_mask = 0xFF;
-      cfg.depth_pass = AGX_STENCIL_OP_KEEP;
-      cfg.depth_fail = AGX_STENCIL_OP_KEEP;
-      cfg.stencil_fail = AGX_STENCIL_OP_KEEP;
-   }
    for (unsigned face = 0; face < 2; ++face) {
+      const struct vk_stencil_test_face_state *f =
+         face ? &dyn->ds.stencil.back : &dyn->ds.stencil.front;
+      struct agx_fragment_stencil_packed stencil;
+      /* The operations are numbered alike, too: see translate_stencil_op. */
+      agx_pack(&stencil, FRAGMENT_STENCIL, cfg) {
+         cfg.compare = s_test ? (enum agx_zs_func)f->op.compare
+                              : AGX_ZS_FUNC_ALWAYS;
+         cfg.write_mask = !s_test                        ? 0xff
+                          : dyn->ds.stencil.write_enable ? f->write_mask
+                                                         : 0;
+         cfg.read_mask = s_test ? f->compare_mask : 0xff;
+         cfg.depth_pass = (enum agx_stencil_op)(s_test ? f->op.pass : 0);
+         cfg.depth_fail = (enum agx_stencil_op)(s_test ? f->op.depth_fail : 0);
+         cfg.stencil_fail = (enum agx_stencil_op)(s_test ? f->op.fail : 0);
+      }
       record->depth_face[face] =
          (agx_pack_line_width(dyn->rs.line.width) << 8) | (func << 24) |
-         (z_test && dyn->ds.depth.write_enable ? 0 : 1u << 21);
+         (z_test && dyn->ds.depth.write_enable ? 0 : 1u << 21) |
+         (s_test ? f->reference & 0xff : 0);
       memcpy(&record->stencil[face], &stencil, 4);
    }
 }
@@ -1351,7 +1383,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
 void
 hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
                       struct drm_asahi_cmd_render *c,
-                      struct drm_asahi_attachment att[HK_MAX_RTS + 1],
+                      struct drm_asahi_attachment att[HK_MAX_RTS + 2],
                       unsigned *att_count)
 {
    memset(c, 0, sizeof(*c));
@@ -1373,16 +1405,25 @@ hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
          .size = agx_g15_graphics_target_stride(cs->cr.width) * cs->cr.height,
       };
    }
-   if (cs->cr.depth.buffer) {
-      c->isp_bgobjdepth = cs->cr.isp_bgobjdepth;
+   if (cs->cr.depth.buffer || cs->cr.stencil.buffer) {
       agx_pack(&c->isp_zls_pixels, CR_ISP_ZLS_PIXELS, cfg) {
          cfg.x = cs->cr.width;
          cfg.y = cs->cr.height;
       }
+   }
+   if (cs->cr.depth.buffer) {
+      c->isp_bgobjdepth = cs->cr.isp_bgobjdepth;
       c->depth.base = cs->cr.depth.buffer;
       c->depth.stride = cs->cr.depth.stride;
       att[(*att_count)++] = cs->apple9_depth;
    }
+   if (cs->cr.stencil.buffer) {
+      c->stencil.base = cs->cr.stencil.buffer;
+      c->stencil.stride = cs->cr.stencil.stride;
+      att[(*att_count)++] = cs->apple9_stencil;
+   }
+   if (cs->cr.dbias_is_int == U_TRISTATE_YES)
+      c->flags |= DRM_ASAHI_RENDER_DBIAS_IS_INT;
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(c->zls_ctrl));
 
    agx_tilebuffer_set_drm_cmd(c, &cs->tib);
@@ -1413,13 +1454,13 @@ hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
 }
 
 static struct drm_asahi_attachment
-attachment(const struct hk_image_view *view)
+attachment(const struct hk_image_view *view, unsigned plane)
 {
    if (!view)
       return (struct drm_asahi_attachment){0};
-   const struct ail_layout *layout = &view_image(view)->planes[0].layout;
+   const struct ail_layout *layout = &view_image(view)->planes[plane].layout;
    return (struct drm_asahi_attachment){
-      .pointer = hk_image_base_address(view_image(view), 0),
+      .pointer = hk_image_base_address(view_image(view), plane),
       .size = layout->size_B,
    };
 }
@@ -1430,6 +1471,9 @@ hk_apple9_set_attachments(struct hk_cs *cs,
                           const struct hk_rendering_state *render)
 {
    for (unsigned rt = 0; rt < render->color_att_count; ++rt)
-      cs->apple9_color[rt] = attachment(render->color_att[rt].iview);
-   cs->apple9_depth = attachment(render->depth_att.iview);
+      cs->apple9_color[rt] = attachment(render->color_att[rt].iview, 0);
+   cs->apple9_depth = attachment(render->depth_att.iview, 0);
+   if (render->stencil_att.iview)
+      cs->apple9_stencil = attachment(render->stencil_att.iview,
+                                      stencil_plane(render->stencil_att.iview));
 }
