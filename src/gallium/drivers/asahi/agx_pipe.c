@@ -3279,6 +3279,17 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    if (format == PIPE_FORMAT_NONE)
       return true;
 
+   /* The G15 path cannot render to the alpha-first 8-bit orders (see
+    * agx_g15_color_target_ok). Refuse them for sampling as well: a format that
+    * can only be sampled is still in EGL's dma-buf format list, and KWin draws
+    * its own windows (the Alt+Tab switcher) into any 8-bit format with alpha
+    * from that list. */
+   if (agx_device(pscreen)->g15_graphics &&
+       (usage & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)) &&
+       (format == PIPE_FORMAT_A8B8G8R8_UNORM ||
+        format == PIPE_FORMAT_A8R8G8B8_UNORM))
+      return false;
+
    if (agx_apple9_direct_render_enabled(agx_device(pscreen))) {
       if (usage & PIPE_BIND_SHADER_IMAGE)
          return false;
