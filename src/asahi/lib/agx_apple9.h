@@ -298,6 +298,14 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
       t.reads_point_coord = false;
    }
 
+   /* Register spills: as in compute, the frame sizes in the launch record are
+    * all it takes. ASAHI_G15_GRAPHICS_SCRATCH=0 turns them off. */
+   const char *scratch = AGX_ENV("ASAHI_G15_GRAPHICS_SCRATCH");
+   if (!(scratch && !strcmp(scratch, "0")) &&
+       t.scratch_size <= AGX_APPLE9_MAX_SCRATCH_BYTES &&
+       !(t.scratch_size & 15))
+      t.scratch_size = 0;
+
    /* Transform feedback: the capture variant of a vertex shader stores its
     * outputs to the XFB target buffers. Only that variant may store (piglit:
     * 7 transform-feedback tests fixed, none worse, no GPU fault). On by
