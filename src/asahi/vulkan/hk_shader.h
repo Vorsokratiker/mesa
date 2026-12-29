@@ -68,6 +68,10 @@ struct hk_apple9_binding {
    bool input; /* a texture that is an input attachment */
 };
 
+/* Textures (with input attachments and texel buffers) of a shader, and
+ * samplers. */
+#define HK_APPLE9_MAX_TEXTURES 16
+
 struct hk_apple9_bindings {
    /* A descriptor access that has no slot: too many, a dynamic index, or a
     * plane of a multi-plane format. */
@@ -76,7 +80,8 @@ struct hk_apple9_bindings {
     * makes a variant per sampler. */
    bool uses_sampler_state;
    uint8_t texture_count, sampler_count;
-   struct hk_apple9_binding textures[16], samplers[16];
+   struct hk_apple9_binding textures[HK_APPLE9_MAX_TEXTURES],
+      samplers[HK_APPLE9_MAX_TEXTURES];
 };
 
 struct hk_shader_info {

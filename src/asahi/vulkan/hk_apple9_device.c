@@ -4,6 +4,7 @@
  */
 
 #include "hk_apple9.h"
+#include "hk_shader.h"
 
 #include "agx_nir_texture.h"
 #include "util/u_debug.h"
@@ -76,6 +77,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(robustBufferAccess);
    KEEP(shaderUniformBufferArrayDynamicIndexing);
    KEEP(shaderStorageBufferArrayDynamicIndexing);
+   KEEP(shaderSampledImageArrayDynamicIndexing);
    KEEP(logicOp);
    KEEP(dualSrcBlend);
    KEEP(sampleRateShading);
@@ -134,6 +136,12 @@ hk_apple9_limit_properties(struct vk_properties *p)
    p->shaderDenormFlushToZeroFloat32 = false;
    p->shaderRoundingModeRTEFloat16 = false;
    p->shaderRoundingModeRTEFloat32 = false;
+   p->maxPerStageDescriptorSamplers = HK_APPLE9_MAX_TEXTURES;
+   p->maxPerStageDescriptorSampledImages = HK_APPLE9_MAX_TEXTURES;
+   p->maxPerStageDescriptorInputAttachments = 8;
+   p->maxDescriptorSetSamplers = 6 * HK_APPLE9_MAX_TEXTURES;
+   p->maxDescriptorSetSampledImages = 6 * HK_APPLE9_MAX_TEXTURES;
+   p->maxDescriptorSetInputAttachments = 8;
    /* The kernel takes no timestamps on G15. */
    p->timestampComputeAndGraphics = false;
    /* agx_apple9_compute_grid_supported */

@@ -309,12 +309,111 @@ lower_texture_slot(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+static nir_src *
+dynamic_index(nir_tex_instr *tex, enum nir_tex_src_type type)
+{
+   const int src = nir_tex_instr_src_index(tex, type);
+   if (src < 0)
+      return NULL;
+   nir_deref_instr *deref = nir_src_as_deref(tex->src[src].src);
+   return deref->deref_type == nir_deref_type_array &&
+                !nir_src_is_const(deref->arr.index)
+             ? &deref->arr.index
+             : NULL;
+}
+
+/* Textures and samplers have fixed places in a table of 16. A variable index
+ * chooses between copies of the instruction, one per element. It is the same
+ * for all invocations of a draw, so implicit derivatives stay right. */
+static bool
+lower_dynamic_texture(nir_builder *b, nir_tex_instr *tex)
+{
+   const enum nir_tex_src_type types[] = {nir_tex_src_texture_deref,
+                                          nir_tex_src_sampler_deref};
+   nir_src *index = dynamic_index(tex, types[0]);
+   if (!index)
+      index = dynamic_index(tex, types[1]);
+   if (!index)
+      return false;
+
+   nir_def *value = index->ssa;
+   unsigned count = UINT32_MAX;
+   for (unsigned t = 0; t < 2; ++t) {
+      nir_src *other = dynamic_index(tex, types[t]);
+      if (other && other->ssa == value) {
+         nir_deref_instr *deref = nir_src_as_deref(
+            tex->src[nir_tex_instr_src_index(tex, types[t])].src);
+         count = MIN2(count,
+                      glsl_get_length(nir_deref_instr_parent(deref)->type));
+      }
+   }
+   /* Longer arrays are refused with the bindings. */
+   if (!count || count > HK_APPLE9_MAX_TEXTURES)
+      return false;
+
+   nir_def *results[HK_APPLE9_MAX_TEXTURES];
+   b->cursor = nir_before_instr(&tex->instr);
+   for (unsigned i = 0; i < count; ++i) {
+      if (i + 1 < count)
+         nir_push_if(b, nir_ieq_imm(b, value, i));
+      nir_tex_instr *copy =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      for (unsigned t = 0; t < 2; ++t) {
+         nir_src *other = dynamic_index(tex, types[t]);
+         if (!other || other->ssa != value)
+            continue;
+         const unsigned src = nir_tex_instr_src_index(tex, types[t]);
+         nir_deref_instr *parent =
+            nir_deref_instr_parent(nir_src_as_deref(tex->src[src].src));
+         copy->src[src].src =
+            nir_src_for_ssa(&nir_build_deref_array_imm(b, parent, i)->def);
+      }
+      nir_builder_instr_insert(b, &copy->instr);
+      results[i] = &copy->def;
+      if (i + 1 < count)
+         nir_push_else(b, NULL);
+   }
+   nir_def *result = results[count - 1];
+   for (unsigned i = count - 1; i-- > 0;) {
+      nir_pop_if(b, NULL);
+      result = nir_if_phi(b, results[i], result);
+   }
+   nir_def_replace(&tex->def, result);
+   return true;
+}
+
+static void
+lower_dynamic_textures(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool progress = false, again;
+      do {
+         again = false;
+         nir_foreach_block_safe(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type == nir_instr_type_tex &&
+                   lower_dynamic_texture(&b, nir_instr_as_tex(instr))) {
+                  again = true;
+                  break;
+               }
+            }
+            if (again)
+               break;
+         }
+         progress |= again;
+      } while (again);
+      nir_progress(progress, impl, nir_metadata_none);
+   }
+}
+
 void
 hk_apple9_lower_textures(nir_shader *nir, struct hk_apple9_bindings *bindings,
                          struct vk_descriptor_set_layout *const *layouts)
 {
    struct texture_ctx ctx = {.bindings = bindings, .layouts = layouts};
    NIR_PASS(_, nir, nir_opt_constant_folding);
+   lower_dynamic_textures(nir);
    NIR_PASS(_, nir, nir_shader_tex_pass, lower_texture_slot,
             nir_metadata_control_flow, &ctx);
 }
