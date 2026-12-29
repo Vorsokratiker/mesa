@@ -30,6 +30,8 @@ struct hk_sampler {
    /* Apple9 */
    struct agx_apple9_sampler_key apple9_key;
    uint8_t apple9_record[AGX_APPLE9_SAMPLER_TABLE_STRIDE];
+   /* With a white border, to tell the border from the texture. */
+   uint8_t apple9_white[AGX_APPLE9_SAMPLER_TABLE_STRIDE];
 
    struct {
       struct hk_rc_sampler *hw;

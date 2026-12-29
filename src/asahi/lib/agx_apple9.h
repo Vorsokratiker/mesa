@@ -379,6 +379,9 @@ struct agx_apple9_render_pipeline {
    bool flatshade_first;
    uint32_t restart_index;
 
+   /* From agx_apple9_upload_viewports, or 0 for that of the draw. */
+   uint32_t viewports;
+
 };
 
 /* CPU snapshot used while encoding a draw and for adjacent state reuse.
@@ -414,6 +417,18 @@ struct agx_apple9_uniform_draw {
 };
 
 void agx_apple9_initialize_entries(struct agx_device *dev);
+
+/* A shader that chooses the viewport needs all of them: the index is not
+ * checked. Their scissors follow each other from the draw's index on. */
+#define AGX_APPLE9_MAX_VIEWPORTS 16
+struct agx_apple9_viewport {
+   float translate[3], scale[3];
+   uint16_t scissor_min[2], scissor_max[2];
+};
+
+uint32_t agx_apple9_upload_viewports(
+   struct agx_pool *context_pool,
+   const struct agx_apple9_viewport viewports[AGX_APPLE9_MAX_VIEWPORTS]);
 
 /* Contents of the private buffer at AGX_APPLE9_GRAPHICS_SYSVAL_BINDING, for
  * graphics and compute. The compiler reads it at the offsets it defines. */

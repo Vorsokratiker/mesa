@@ -1129,6 +1129,39 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    return true;
 }
 
+/* Bits 12 to 15 of the header are the number of viewports less one; the clip
+ * regions of all come first, then the control word and the transforms. */
+#define AGX_APPLE9_VIEWPORTS_WORDS (2 + 8 * AGX_APPLE9_MAX_VIEWPORTS)
+
+uint32_t
+agx_apple9_upload_viewports(
+   struct agx_pool *context_pool,
+   const struct agx_apple9_viewport viewports[AGX_APPLE9_MAX_VIEWPORTS])
+{
+   uint32_t words[AGX_APPLE9_VIEWPORTS_WORDS] = {
+      0xc00 | ((AGX_APPLE9_MAX_VIEWPORTS - 1) << 12)};
+   uint32_t *clip = words + 1;
+   uint32_t *transform = words + 2 + 2 * AGX_APPLE9_MAX_VIEWPORTS;
+
+   for (unsigned i = 0; i < AGX_APPLE9_MAX_VIEWPORTS; ++i) {
+      const struct agx_apple9_viewport *vp = &viewports[i];
+      for (unsigned axis = 0; axis < 2; ++axis) {
+         uint32_t lo = vp->scissor_min[axis] / 32;
+         uint32_t hi = DIV_ROUND_UP(MAX2(vp->scissor_max[axis], 1), 32) - 1;
+         *(clip++) = (axis ? 0 : 0x80000000u) | (lo << 16) | hi;
+      }
+      for (unsigned axis = 0; axis < 3; ++axis) {
+         *(transform++) = fui(vp->translate[axis]);
+         *(transform++) = fui(vp->scale[axis]);
+      }
+   }
+   uint64_t address =
+      agx_pool_upload_aligned(context_pool, words, sizeof(words), 64);
+   assert(address >= AGX_APPLE9_RENDER_CONTEXT_BASE &&
+          address - AGX_APPLE9_RENDER_CONTEXT_BASE <= UINT32_MAX);
+   return address - AGX_APPLE9_RENDER_CONTEXT_BASE;
+}
+
 struct agx_apple9_ppp_update {
    uint32_t relative;
    uint32_t control;
@@ -1227,6 +1260,11 @@ agx_apple9_emit_draw_state(uint8_t *out,
    for (unsigned i = 0; i < ARRAY_SIZE(ppp); i++) {
       ppp[i] = direct_ppp[i];
       ppp[i].relative += pipeline->ppp;
+   }
+   if (pipeline->viewports) {
+      assert(ppp[5].relative == pipeline->ppp + 0xc0);
+      ppp[4].control = AGX_APPLE9_VIEWPORTS_WORDS << 8;
+      ppp[5].relative = pipeline->viewports;
    }
    memcpy(out, ppp, sizeof(ppp));
    out += sizeof(ppp);

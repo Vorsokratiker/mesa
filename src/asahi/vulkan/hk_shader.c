@@ -862,7 +862,9 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_image_view_min_lod);
    }
 
-   if ((features & HK_FEAT_CUSTOM_BORDER) && !HK_PERF(dev, NOBORDER)) {
+   /* With the sampler state on Apple9. */
+   if ((features & HK_FEAT_CUSTOM_BORDER) && !HK_PERF(dev, NOBORDER) &&
+       !hk_is_apple9(&dev->dev)) {
       NIR_PASS(_, nir, agx_nir_lower_custom_border);
    }
 
@@ -938,7 +940,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             nir_lower_io_lower_64bit_to_32 |
                nir_lower_io_use_interpolated_input_intrinsics);
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+   /* Apple9 links the shaders and knows whether there is one. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !apple9) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_viewport_fs,
                nir_metadata_control_flow, NULL);
    }

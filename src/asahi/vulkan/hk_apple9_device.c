@@ -120,6 +120,9 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(KHR_workgroup_memory_explicit_layout);
    KEEP(KHR_swapchain_mutable_format);
    KEEP(EXT_image_robustness);
+   KEEP(EXT_custom_border_color);
+   KEEP(EXT_provoking_vertex);
+   KEEP(EXT_shader_viewport_index_layer);
    KEEP(EXT_scalar_block_layout);
    KEEP(EXT_vertex_attribute_divisor);
    /* A view is a layer. Older kernels take renders with one layer. */
@@ -203,6 +206,14 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(largePoints);
    KEEP(shaderRelaxedExtendedInstruction);
    KEEP(shaderReplicatedComposites);
+   KEEP(customBorderColors);
+   KEEP(customBorderColorWithoutFormat);
+   /* nonSeamlessCubeMap: wrong images, cause unknown. */
+   KEEP(provokingVertexLast);
+   KEEP(extendedDynamicState3ProvokingVertexMode);
+   KEEP(multiViewport);
+   KEEP(shaderOutputViewportIndex);
+   KEEP(shaderOutputLayer);
    KEEP(fillModeNonSolid);
    KEEP(wideLines);
    KEEP(alphaToOne);

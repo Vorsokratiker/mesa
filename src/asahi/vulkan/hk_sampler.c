@@ -209,7 +209,8 @@ init_apple9_sampler(struct hk_sampler *sampler,
                        : PIPE_TEX_MIPFILTER_NEAREST,
       /* Same order in both APIs. */
       .compare_func = info->compareEnable ? info->compareOp : 0,
-      .seamless_cube_map = true,
+      .seamless_cube_map =
+         !(info->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT),
       .min_lod = info->minLod,
       .max_lod = info->maxLod,
       .lod_bias = CLAMP(info->mipLodBias, -16.0f, 16.0f),
@@ -217,7 +218,12 @@ init_apple9_sampler(struct hk_sampler *sampler,
       .unnormalized = info->unnormalizedCoordinates,
    };
 
-   const struct agx_apple9_sampler record = {
+   if (uses_border(info) && is_border_color_custom(info->borderColor, false)) {
+      key->flags = AGX_APPLE9_CUSTOM_BORDER;
+      memcpy(key->border, &sampler->vk.border_color_value, sizeof(key->border));
+   }
+
+   struct agx_apple9_sampler record = {
       .min_linear = info->minFilter == VK_FILTER_LINEAR,
       .mag_linear = info->magFilter == VK_FILTER_LINEAR,
       .mip_filter = translate_mipfilter(info->mipmapMode),
@@ -241,6 +247,8 @@ init_apple9_sampler(struct hk_sampler *sampler,
    static_assert((unsigned)AGX_BORDER_COLOUR_OPAQUE_WHITE ==
                     AGX_APPLE9_BORDER_OPAQUE_WHITE, "same numbers");
    agx_apple9_pack_sampler(sampler->apple9_record, &record);
+   record.border = AGX_APPLE9_BORDER_OPAQUE_WHITE;
+   agx_apple9_pack_sampler(sampler->apple9_white, &record);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

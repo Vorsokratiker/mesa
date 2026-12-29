@@ -6075,7 +6075,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    out->info.apple9_writes_point_size = nir->info.stage == MESA_SHADER_VERTEX &&
       (nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ));
    out->info.writes_layer_viewport = nir->info.stage == MESA_SHADER_VERTEX &&
-      (nir->info.outputs_written & VARYING_BIT_LAYER);
+      (nir->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT));
    out->info.apple9_clip_distance_count = nir->info.stage == MESA_SHADER_VERTEX
       ? nir->info.clip_distance_array_size : 0;
    out->info.apple9_reads_tile = lower.tile_read;
@@ -8725,8 +8725,62 @@ apple9_lower_clip_distance(nir_builder *b, nir_intrinsic_instr *intr, void *data
    return true;
 }
 
+/* Both halves of the routing word. The viewport stays a varying, too: that is
+ * where a fragment shader reads it. */
+static bool
+apple9_route_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const unsigned location = nir_intrinsic_io_semantics(intr).location;
+   if (location != VARYING_SLOT_LAYER && location != VARYING_SLOT_VIEWPORT)
+      return false;
+   const bool layer = location == VARYING_SLOT_LAYER;
+   nir_variable *route = data;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value = nir_u2u32(b, intr->src[0].ssa);
+   value = layer ? nir_iand_imm(b, value, 0xffff)
+                 : nir_ishl_imm(b, nir_umin_imm(b, value, 15), 16);
+   nir_def *other = nir_iand_imm(b, nir_load_var(b, route),
+                                 layer ? 0xffff0000 : 0xffff);
+   nir_store_var(b, route, nir_ior(b, value, other), 1);
+   if (layer)
+      nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static void
+apple9_route_viewport(nir_shader *nir, unsigned slot)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_lower_returns(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_variable *route =
+      nir_local_variable_create(impl, glsl_uint_type(), "layer and viewport");
+   nir_store_var(&b, route, nir_imm_int(&b, 0), 1);
+   nir_shader_intrinsics_pass(nir, apple9_route_store,
+                              nir_metadata_control_flow, route);
+   b.cursor = nir_after_impl(impl);
+   nir_store_uvs_agx(&b, nir_load_var(&b, route), nir_imm_int(&b, slot));
+   nir_progress(true, impl, nir_metadata_none);
+   nir_lower_vars_to_ssa(nir);
+}
+
+/* Without a viewport from the vertex shader, it is the first. */
+static bool
+apple9_lower_absent_viewport(nir_builder *b, nir_intrinsic_instr *intr,
+                             UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_VIEWPORT)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_intN_t(b, 0, intr->def.bit_size));
+   return true;
+}
+
 /* Raster routing shares a packed layer/viewport word, after point size and
- * before clip distances. GL 3.3 has one viewport, so its high half is zero. */
+ * before clip distances. The high half is the viewport. */
 static bool
 apple9_lower_layer_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -9042,6 +9096,9 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    if (agx_apple9_trace_enabled())
       nir_print_shader(nir, stderr);
    struct agx_apple9_varying_layout varyings = {0};
+   if (producer && !producer->mask[VARYING_SLOT_VIEWPORT])
+      nir_shader_intrinsics_pass(nir, apple9_lower_absent_viewport,
+                                 nir_metadata_control_flow, NULL);
    if (!apple9_collect_varyings(nir, producer, &varyings, reason))
       return false;
    if (layout) {
@@ -9051,10 +9108,14 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
                (layout->outputs_linear & BITFIELD64_BIT(i)) ? 2 : 0;
       }
    }
-   bool writes_layer = nir->info.outputs_written & VARYING_BIT_LAYER;
+   bool writes_layer = nir->info.outputs_written &
+                       (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT);
    if (nir->info.stage == MESA_SHADER_VERTEX && writes_layer) {
       unsigned slot = 4 + varyings.count + !!(nir->info.outputs_written & VARYING_BIT_PSIZ);
-      nir_shader_intrinsics_pass(nir, apple9_lower_layer_output,
+      if (nir->info.outputs_written & VARYING_BIT_VIEWPORT)
+         apple9_route_viewport(nir, slot);
+      else
+         nir_shader_intrinsics_pass(nir, apple9_lower_layer_output,
                                  nir_metadata_control_flow, &slot);
    }
    if (nir->info.stage == MESA_SHADER_VERTEX && nir->info.clip_distance_array_size) {

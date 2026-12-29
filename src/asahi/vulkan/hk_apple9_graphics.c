@@ -960,7 +960,9 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA)
       return "primitive topology";
    /* The first vertex of each triangle of a fan differs from Vulkan's. */
-   if (dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
+   if (dyn->rs.provoking_vertex ==
+          VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT &&
+       dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
        gfx->shaders[MESA_SHADER_FRAGMENT] &&
        hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])->info.fs_flat)
       return "triangle fan with flat inputs";
@@ -969,8 +971,7 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
    if (!discard && MAX2(dyn->ms.rasterization_samples, 1) !=
                       gfx->render.tilebuffer.nr_samples)
       return "sample count other than that of the targets";
-   if (dyn->vp.viewport_count > 1 ||
-       (!dyn->vp.viewport_count && !dyn->rs.rasterizer_discard_enable))
+   if (!dyn->vp.viewport_count && !dyn->rs.rasterizer_discard_enable)
       return "number of viewports";
    if (dyn->ds.depth.bounds_test.enable)
       return "depth bounds test";
@@ -1138,11 +1139,13 @@ read_descriptors(const struct hk_descriptor_state *desc,
          if (!d.sampler)
             return "missing sampler";
          out->samplers[slot] = d.sampler;
-         const uint32_t flags = keys[slot].flags;
-         if (bindings->uses_sampler_state)
-            keys[slot] = d.sampler->apple9_key;
+         const struct agx_apple9_sampler_key *state = &d.sampler->apple9_key;
+         /* The flags of a texture share the word. */
+         const uint32_t flags = keys[slot].flags | state->flags;
+         if (bindings->uses_sampler_state || state->flags)
+            keys[slot] = *state;
          keys[slot].flags = flags;
-         keys[slot].seamless_cube_map = true;
+         keys[slot].seamless_cube_map = state->seamless_cube_map;
          keys[slot].unnormalized = d.sampler->apple9_key.unnormalized;
       } else {
          if (d.buffer) {
@@ -1197,7 +1200,9 @@ bind_textures(struct hk_cmd_buffer *cmd, const struct agx_apple9_render_stage *r
    u_foreach_bit(i, rs->texture_mask) {
       memcpy(table[count++],
              textures->buffers[i] ? textures->buffers[i]->apple9_texture
-             : textures->inputs & BITFIELD_BIT(i)
+             /* A cube by faces is an array of layers, like an input. */
+             : (textures->inputs | rs->texture_mapping.seamful_cubes) &
+                     BITFIELD_BIT(i)
                 ? textures->views[i]->apple9_input
                 : textures->views[i]->apple9_texture,
              AGX_APPLE9_TEXTURE_TABLE_STRIDE);
@@ -1209,7 +1214,11 @@ bind_textures(struct hk_cmd_buffer *cmd, const struct agx_apple9_render_stage *r
                     AGX_APPLE9_TEXTURE_TABLE_STRIDE, "one buffer for both");
    count = 0;
    u_foreach_bit(i, rs->sampler_mask) {
-      memcpy(table[count++], textures->samplers[i]->apple9_record,
+      const bool white = rs->texture_mapping.white_samplers & BITFIELD_BIT(i);
+      const struct hk_sampler *sampler =
+         textures->samplers[white ? rs->texture_mapping.samplers[i] : i];
+      memcpy(table[count++],
+             white ? sampler->apple9_white : sampler->apple9_record,
              AGX_APPLE9_SAMPLER_TABLE_STRIDE);
    }
    if (rs->uses_texel_fetch) {
@@ -1302,9 +1311,8 @@ hk_apple9_bind_compute_textures(struct hk_cmd_buffer *cmd,
       vk_command_buffer_set_error(&cmd->vk, result);
       return false;
    }
-   if (out->stage->image_mask || out->stage->texture_mapping.white_samplers ||
-       out->stage->texture_mapping.seamful_cubes) {
-      unsupported(cmd, "this sampler in a dispatch is not supported on G15 yet");
+   if (out->stage->image_mask) {
+      unsupported(cmd, "this image in a dispatch is not supported on G15 yet");
       return false;
    }
 
@@ -1325,8 +1333,7 @@ bind_buffers(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
-   if (rs->image_mask || rs->resource_ssbo_mask ||
-       rs->texture_mapping.white_samplers || rs->texture_mapping.seamful_cubes) {
+   if (rs->image_mask || rs->resource_ssbo_mask) {
       unsupported(cmd, "storage images are not supported on G15 yet");
       return false;
    }
@@ -1377,25 +1384,26 @@ bind_buffers(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
    return true;
 }
 
-static void
-set_viewport(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-             struct agx_apple9_uniform_draw *record)
+/* Viewport and scissor of number i; returns the scissor for the hardware. */
+static struct agx_scissor_packed
+read_viewport(const struct vk_dynamic_graphics_state *dyn, unsigned i,
+              int width, int height, struct agx_apple9_viewport *out)
 {
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
    const VkViewport vp =
-      dyn->vp.viewport_count ? dyn->vp.viewports[0] : (VkViewport){0};
-   const int width = cs->cr.width, height = cs->cr.height;
+      i < dyn->vp.viewport_count ? dyn->vp.viewports[i] : (VkViewport){0};
 
-   init_record(record, vp.x, vp.y, vp.width, vp.height, vp.minDepth,
-               vp.maxDepth - vp.minDepth);
+   *out = (struct agx_apple9_viewport){
+      .translate = {vp.x + 0.5f * vp.width, vp.y + 0.5f * vp.height,
+                    vp.minDepth},
+      .scale = {0.5f * vp.width, 0.5f * vp.height, vp.maxDepth - vp.minDepth},
+   };
 
    int minx = CLAMP(MIN2(vp.x, vp.x + vp.width), 0, width);
    int miny = CLAMP(MIN2(vp.y, vp.y + vp.height), 0, height);
    int maxx = CLAMP(MAX2(vp.x, vp.x + vp.width), 0, width);
    int maxy = CLAMP(MAX2(vp.y, vp.y + vp.height), 0, height);
    if (dyn->vp.scissor_count) {
-      const VkRect2D *s = &dyn->vp.scissors[0];
+      const VkRect2D *s = &dyn->vp.scissors[MIN2(i, dyn->vp.scissor_count - 1)];
       minx = MAX2(minx, s->offset.x);
       miny = MAX2(miny, s->offset.y);
       maxx = MIN2(maxx, (int64_t)s->offset.x + s->extent.width);
@@ -1405,10 +1413,10 @@ set_viewport(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    minx = MIN2(minx, width);
    miny = MIN2(miny, height);
    if (minx < maxx && miny < maxy) {
-      record->scissor_min[0] = minx;
-      record->scissor_min[1] = miny;
-      record->scissor_max[0] = maxx;
-      record->scissor_max[1] = maxy;
+      out->scissor_min[0] = minx;
+      out->scissor_min[1] = miny;
+      out->scissor_max[0] = maxx;
+      out->scissor_max[1] = maxy;
    } else {
       minx = miny = 1;
       maxx = maxy = 0;
@@ -1425,20 +1433,43 @@ set_viewport(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cfg.max_z =
          dyn->rs.depth_clamp_enable ? MAX2(vp.minDepth, vp.maxDepth) : 1.0f;
    }
+   return scissor;
+}
 
-   /* Reuse the last entry if it is the same. */
-   unsigned count = cs->scissor.size / AGX_SCISSOR_LENGTH;
-   const uint8_t *entries = cs->scissor.data;
-   if (!count || memcmp(entries + (count - 1) * AGX_SCISSOR_LENGTH, &scissor,
-                        AGX_SCISSOR_LENGTH)) {
-      memcpy(util_dynarray_grow_bytes(&cs->scissor, 1, AGX_SCISSOR_LENGTH),
-             &scissor, AGX_SCISSOR_LENGTH);
-      count++;
-   }
-   record->scissor_index = count - 1;
+/* Returns the viewports for a shader that chooses among them, or 0. */
+static uint32_t
+set_viewport(struct hk_cmd_buffer *cmd, struct hk_cs *cs, bool all,
+             struct agx_apple9_uniform_draw *record)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const unsigned number = all ? AGX_APPLE9_MAX_VIEWPORTS : 1;
+   struct agx_apple9_viewport vp[AGX_APPLE9_MAX_VIEWPORTS];
+   struct agx_scissor_packed scissor[AGX_APPLE9_MAX_VIEWPORTS];
+
+   for (unsigned i = 0; i < number; ++i)
+      scissor[i] = read_viewport(dyn, i, cs->cr.width, cs->cr.height, &vp[i]);
+
+   init_record(record, 0, 0, 0, 0, 0, 0);
+   memcpy(record->viewport_translate, vp[0].translate, sizeof(vp[0].translate));
+   memcpy(record->viewport_scale, vp[0].scale, sizeof(vp[0].scale));
+   memcpy(record->scissor_min, vp[0].scissor_min, sizeof(vp[0].scissor_min));
+   memcpy(record->scissor_max, vp[0].scissor_max, sizeof(vp[0].scissor_max));
+
+   /* Reuse the last entries if they are the same. */
+   static_assert(sizeof(scissor[0]) == AGX_SCISSOR_LENGTH, "array of them");
+   const unsigned size = number * AGX_SCISSOR_LENGTH;
+   if (cs->scissor.size < size ||
+       memcmp((const uint8_t *)cs->scissor.data + cs->scissor.size - size,
+              scissor, size))
+      memcpy(util_dynarray_grow_bytes(&cs->scissor, 1, size), scissor, size);
+   record->scissor_index = (cs->scissor.size - size) / AGX_SCISSOR_LENGTH;
    if (hk_cmd_buffer_device(cmd)->dev.apple9_trace)
       fprintf(stderr, "APPLE9_SCISSOR index=%u %d,%d..%d,%d\n",
-              record->scissor_index, minx, miny, maxx, maxy);
+              record->scissor_index, record->scissor_min[0],
+              record->scissor_min[1], record->scissor_max[0],
+              record->scissor_max[1]);
+   return all ? agx_apple9_upload_viewports(&cmd->apple9_context_pool, vp) : 0;
 }
 
 static void
@@ -1645,7 +1676,11 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       vs->info.writes_memory || (fs && fs->info.writes_memory);
 
    struct agx_apple9_uniform_draw record;
-   set_viewport(cmd, cs, &record);
+   pipeline.viewports =
+      set_viewport(cmd, cs, vertex->varyings.mask[VARYING_SLOT_VIEWPORT],
+                   &record);
+   record.flatshade_first =
+      dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
    set_raster_state(cmd, cs, &record);
    /* An opaque draw removes what is behind it, so it has to write the whole
     * pixel. */
@@ -1693,7 +1728,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       if (view)
          pipeline.color_targets[rt] = hk_image_base_address(view_image(view), 0);
    }
-   pipeline.flatshade_first = true;
+   pipeline.flatshade_first = record.flatshade_first;
    pipeline.primitive = hw_primitive(dyn->ia.primitive_topology);
 
    const unsigned count = indirect ? 0 : draw.b.count[0];
