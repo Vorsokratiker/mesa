@@ -6113,6 +6113,12 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
     * back to the old 16-register capture tier. */
    out->info.nr_gprs = MAX2(lower.program.max_phys_gpr + 1, 8);
    out->info.scratch_size = lower.program.scratch_size;
+   out->info.apple9_atomic_frame_size = 0;
+   for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *ins = lower.program.instructions[i];
+      if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !ins->atomic_discard)
+         out->info.apple9_atomic_frame_size = 4;
+   }
    out->info.local_size = nir->info.shared_size;
    out->info.apple9_publication_count = lower.program.publication_count;
    out->info.stats.instrs = emitter.instructions;
@@ -6124,11 +6130,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       *profile = AGX_APPLE9_DIRECT_BUFFERS_COMPUTE_PROFILE;
       if (resources->descriptor_tables)
          profile->abi = AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES;
-      for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
-         const struct agx_apple9_vir_instr *ins = lower.program.instructions[i];
-         if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !ins->atomic_discard)
-            profile->atomic_frame_size = 4;
-      }
+      profile->atomic_frame_size = out->info.apple9_atomic_frame_size;
       profile->resource_binding_count = resource_count;
       profile->resource_read_mask = resource_map.read_mask;
       profile->resource_write_mask = resource_map.write_mask;

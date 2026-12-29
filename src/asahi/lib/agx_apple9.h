@@ -43,6 +43,7 @@ struct agx_apple9_render_stage {
    uint32_t preamble_offset, preamble_size;
    uint32_t ubo_mask;
    uint32_t scratch_size;
+   uint32_t atomic_frame_size;
    uint16_t publication_count;
    bool publication_count_valid;
    uint32_t resource_ssbo_mask, resource_write_mask;

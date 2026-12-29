@@ -194,6 +194,8 @@ struct agx_shader_info {
 
    /* Scratch memory allocation in bytes for main/preamble respectively */
    unsigned scratch_size, preamble_scratch_size;
+   /* Apple9: bytes per thread for the returned values of atomics. */
+   unsigned apple9_atomic_frame_size;
 
    /* Size in bytes of the main sahder */
    unsigned main_size;
