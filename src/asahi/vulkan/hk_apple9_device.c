@@ -144,6 +144,8 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(EXT_custom_border_color);
    KEEP(EXT_host_query_reset);
    KEEP(EXT_provoking_vertex);
+   KEEP(KHR_pipeline_library);
+   KEEP(EXT_graphics_pipeline_library);
    /* The vertex shader converts. */
    ext->EXT_depth_clip_control = true;
    KEEP(EXT_transform_feedback);
@@ -187,6 +189,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    features->vertexPipelineStoresAndAtomics = true;
    features->depthClipControl = true;
    KEEP(depthBiasClamp);
+   KEEP(graphicsPipelineLibrary);
    KEEP(depthClamp);
    KEEP(imageCubeArray);
    KEEP(fullDrawIndexUint32);
