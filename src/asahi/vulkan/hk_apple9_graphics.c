@@ -13,6 +13,7 @@
 #include "agx_g15_graphics.h"
 #include "agx_helpers.h"
 #include "hk_apple9.h"
+#include "poly/nir/poly_nir.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_cmd_buffer.h"
@@ -83,6 +84,9 @@ struct fragment_key {
 
 struct compute_key {
    struct agx_apple9_sampler_key samplers[32];
+   /* A vertex shader before other stages, with its attributes */
+   bool vertex;
+   struct agx_apple9_vertex_layout layout;
 };
 
 /* Programs of the driver itself, kept by the device. */
@@ -192,6 +196,10 @@ hk_apple9_finish_device(struct hk_device *dev)
    free_variants(dev, dev->apple9.programs);
    if (dev->apple9.no_target)
       agx_va_free(&dev->dev, dev->apple9.no_target, true);
+   if (dev->apple9.heap)
+      agx_va_free(&dev->dev, dev->apple9.heap, true);
+   if (dev->apple9.heap_indices)
+      agx_va_free(&dev->dev, dev->apple9.heap_indices, true);
    if (dev->apple9.textures.bo)
       hk_descriptor_table_finish(dev, &dev->apple9.textures);
    if (dev->apple9.samplers.bo)
@@ -347,6 +355,30 @@ lower_null_texture(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+static bool
+lower_zero_base_id(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vertex_id_zero_base)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_channel(b, nir_load_global_invocation_id(b, 32), 0));
+   return true;
+}
+
+static bool
+lower_software_vertex(nir_shader *nir,
+                      const struct agx_apple9_vertex_layout *layout)
+{
+   if (!agx_nir_lower_apple9_vertex_inputs(nir, layout, true))
+      return false;
+   NIR_PASS(_, nir, poly_nir_lower_sw_vs);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_zero_base_id,
+            nir_metadata_control_flow, NULL);
+   hk_apple9_lower_prerast(nir, HK_APPLE9_VS_GROUP_SIZE);
+   return true;
+}
+
 /* Takes ownership of nir. */
 static VkResult
 compile_variant(struct hk_device *dev, nir_shader *nir,
@@ -365,7 +397,7 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
       lower_cull_flags(nir, &fs->varyings);
    if (fs && fs->late_zs)
       force_late_zs(nir);
-   if (nir->info.stage == MESA_SHADER_VERTEX)
+   if (nir->info.stage == MESA_SHADER_VERTEX && vs)
       add_position(nir);
    if (fs && fs->own_z)
       store_own_z(nir);
@@ -377,6 +409,12 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
             nir_metadata_control_flow, (void *)samplers);
    bool ok =
       agx_nir_lower_apple9_sampler_state(nir, samplers, &mapping, &reason);
+
+   if (ok && !graphics && ((const struct compute_key *)key)->vertex &&
+       !lower_software_vertex(nir, &((const struct compute_key *)key)->layout)) {
+      reason = "vertex attributes";
+      ok = false;
+   }
 
    if (!ok) {
       /* reported below */
@@ -637,6 +675,43 @@ low_address(struct hk_device *dev, struct hk_buffer *buffer)
    simple_mtx_unlock(&dev->apple9.lock);
 
    return address ? address + (buffer->bo_offset - start) : 0;
+}
+
+/* The programs that allocate from the heap do not stop at its end. Their offsets
+ * and sizes have 32 bits, so what follows the heap in the next 8 GiB is the
+ * scratch page: an overflow gives wrong geometry rather than a GPU fault.
+ *
+ * The hardware reads indices from a second mapping in its 4 GiB window. */
+bool
+hk_apple9_map_heap(struct hk_device *dev)
+{
+   struct agx_bo *bo = dev->heap;
+   const uint64_t reserved = 8ull << 30;
+   const uint32_t rw = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
+
+   struct agx_va *va =
+      agx_va_alloc(&dev->dev, reserved, AIL_PAGESIZE, 0, 0);
+   if (!va)
+      return false;
+   if (agx_bo_bind(&dev->dev, bo, va->addr, bo->size, 0, rw) ||
+       agx_bo_bind(&dev->dev, dev->dev.scratch_bo, va->addr + bo->size,
+                   reserved - bo->size, 0, rw | DRM_ASAHI_BIND_SINGLE_PAGE)) {
+      agx_va_free(&dev->dev, va, true);
+      return false;
+   }
+
+   struct agx_va *low =
+      agx_va_alloc(&dev->dev, bo->size, AIL_PAGESIZE, AGX_VA_USC, 0);
+   if (!low || agx_bo_bind(&dev->dev, bo, low->addr, bo->size, 0,
+                           DRM_ASAHI_BIND_READ)) {
+      if (low)
+         agx_va_free(&dev->dev, low, false);
+      agx_va_free(&dev->dev, va, true);
+      return false;
+   }
+   dev->apple9.heap = va;
+   dev->apple9.heap_indices = low;
+   return true;
 }
 
 void
@@ -991,18 +1066,18 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
  * Draws
  */
 static enum agx_primitive
-hw_primitive(VkPrimitiveTopology topology)
+hw_primitive(enum mesa_prim prim)
 {
-   switch (topology) {
-   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+   switch (prim) {
+   case MESA_PRIM_POINTS:
       return AGX_PRIMITIVE_POINTS;
-   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+   case MESA_PRIM_LINES:
       return AGX_PRIMITIVE_LINES;
-   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+   case MESA_PRIM_LINE_STRIP:
       return AGX_PRIMITIVE_LINE_STRIP;
-   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+   case MESA_PRIM_TRIANGLE_STRIP:
       return AGX_PRIMITIVE_TRIANGLE_STRIP;
-   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+   case MESA_PRIM_TRIANGLE_FAN:
       return AGX_PRIMITIVE_TRIANGLE_FAN;
    default:
       /* The runtime gives rectangles as two triangles. */
@@ -1011,13 +1086,13 @@ hw_primitive(VkPrimitiveTopology topology)
 }
 
 static enum agx_object_type
-object_type(VkPrimitiveTopology topology)
+object_type(enum mesa_prim prim)
 {
-   switch (topology) {
-   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+   switch (prim) {
+   case MESA_PRIM_POINTS:
       return AGX_OBJECT_TYPE_POINT_SPRITE_UV01;
-   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
-   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+   case MESA_PRIM_LINES:
+   case MESA_PRIM_LINE_STRIP:
       return AGX_OBJECT_TYPE_LINE;
    default:
       return AGX_OBJECT_TYPE_TRIANGLE;
@@ -1033,17 +1108,17 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
 
    if (!gfx->render.cr.eot.main.usc)
       return "render pass";
-   if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
-       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
-       gfx->shaders[MESA_SHADER_GEOMETRY])
-      return "geometry and tessellation shaders";
    if (!gfx->shaders[MESA_SHADER_VERTEX])
       return "pipeline without a vertex shader";
-   if (dyn->ia.primitive_topology > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
+   const bool prerast = gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+                        gfx->shaders[MESA_SHADER_GEOMETRY];
+   if (!prerast &&
+       dyn->ia.primitive_topology > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA)
       return "primitive topology";
    /* The first vertex of each triangle of a fan differs from Vulkan's. */
-   if (dyn->rs.provoking_vertex ==
+   if (!prerast &&
+       dyn->rs.provoking_vertex ==
           VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT &&
        dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
        gfx->shaders[MESA_SHADER_FRAGMENT] &&
@@ -1112,28 +1187,19 @@ fill_blend(const struct vk_dynamic_graphics_state *dyn,
 }
 
 static const char *
-fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
-                const struct hk_shader *fs, struct vertex_key *key)
+fill_vertex_layout(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
+                   struct agx_apple9_vertex_layout *layout)
 {
    const struct vk_features *features =
       &hk_cmd_buffer_device(cmd)->vk.enabled_features;
    struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   struct agx_apple9_vertex_layout *layout = &key->layout;
 
-   memset(key, 0, sizeof(*key));
    layout->draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING;
-   layout->clip_distance_enable = 0xff;
-   layout->ignore_point_size =
-      dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
-      dyn->rs.polygon_mode != VK_POLYGON_MODE_POINT;
-   if (fs) {
-      layout->outputs_flat = fs->info.fs_flat;
-      layout->outputs_linear = fs->info.fs_linear;
-   }
-   layout->outputs_linear |=
-      BITFIELD64_RANGE(VARYING_SLOT_CULL_PRIMITIVE, 2);
+   /* Later stages take no attributes. */
+   if (vs->info.stage != MESA_SHADER_VERTEX)
+      return NULL;
 
    layout->check_elements =
       features->robustBufferAccess || features->nullDescriptor;
@@ -1187,6 +1253,27 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
       slot++;
    }
    return NULL;
+}
+
+static const char *
+fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
+                const struct hk_shader *fs, struct vertex_key *key)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct agx_apple9_vertex_layout *layout = &key->layout;
+
+   memset(key, 0, sizeof(*key));
+   layout->clip_distance_enable = 0xff;
+   layout->ignore_point_size = hk_rast_prim(cmd) != MESA_PRIM_POINTS &&
+                               dyn->rs.polygon_mode != VK_POLYGON_MODE_POINT;
+   if (fs) {
+      layout->outputs_flat = fs->info.fs_flat;
+      layout->outputs_linear = fs->info.fs_linear;
+   }
+   layout->outputs_linear |=
+      BITFIELD64_RANGE(VARYING_SLOT_CULL_PRIMITIVE, 2);
+   return fill_vertex_layout(cmd, vs, layout);
 }
 
 VkResult
@@ -1465,14 +1552,56 @@ hk_apple9_bind_compute_textures(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* The buffer behind a uniform buffer binding of a graphics stage, or 0 after an
+ * error. draw is that of the application. */
+static uint64_t
+buffer_address(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
+               unsigned draw_id, unsigned binding, bool vertex,
+               const struct stage_textures *textures)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   uint64_t address = 0;
+
+   if (binding == HK_APPLE9_ROOT_BINDING) {
+      address = gfx->root;
+   } else if (binding == AGX_APPLE9_GRAPHICS_SYSVAL_BINDING) {
+      address = upload_sysvals(cmd, textures);
+   } else if (binding == HK_APPLE9_DRAW_PARAMS_BINDING &&
+              agx_is_indirect(draw->b)) {
+      /* In the draw command itself. */
+      static_assert(offsetof(struct draw_params, first_vertex) == 0 &&
+                       offsetof(struct draw_params, base_instance) == 4,
+                    "order of the draw commands");
+      address = draw->b.ptr +
+                (draw->indexed
+                    ? offsetof(VkDrawIndexedIndirectCommand, vertexOffset)
+                    : offsetof(VkDrawIndirectCommand, firstVertex));
+   } else if (binding == HK_APPLE9_DRAW_PARAMS_BINDING) {
+      const struct draw_params params = {
+         .first_vertex = draw->indexed ? draw->index_bias : draw->start,
+         .base_instance = draw->start_instance,
+      };
+      address = hk_pool_upload(cmd, &params, sizeof(params), 16);
+   } else if (binding == HK_APPLE9_DRAW_ID_BINDING) {
+      address = hk_pool_upload(cmd, &draw_id, sizeof(draw_id), 16);
+   } else if (vertex && binding >= 32 && binding < 32 + AGX_MAX_VBUFS) {
+      address = gfx->vb[binding - 32].addr;
+      address = address ? address & ~3ull : AGX_ZERO_PAGE_ADDRESS;
+   } else {
+      unsupported(cmd, "buffer binding %u on G15", binding);
+      return 0;
+   }
+   if (!address)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   return address;
+}
+
 static bool
 bind_buffers(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
              unsigned draw_id, const struct agx_apple9_render_stage *rs,
              const struct stage_textures *textures, unsigned stage,
              struct agx_apple9_uniform_draw *record)
 {
-   struct hk_graphics_state *gfx = &cmd->state.gfx;
-
    if (rs->image_mask || rs->resource_ssbo_mask) {
       unsupported(cmd, "storage images are not supported on G15 yet");
       return false;
@@ -1480,42 +1609,10 @@ bind_buffers(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
 
    record->buffer_count[stage] = rs->resource_count;
    for (unsigned i = 0; i < rs->resource_count; ++i) {
-      const unsigned binding = rs->resource_binding[i];
-      uint64_t address = 0;
-
-      if (binding == HK_APPLE9_ROOT_BINDING) {
-         address = gfx->root;
-      } else if (binding == AGX_APPLE9_GRAPHICS_SYSVAL_BINDING) {
-         address = upload_sysvals(cmd, textures);
-      } else if (binding == HK_APPLE9_DRAW_PARAMS_BINDING &&
-                 agx_is_indirect(draw->b)) {
-         /* In the draw command itself. */
-         static_assert(offsetof(struct draw_params, first_vertex) == 0 &&
-                          offsetof(struct draw_params, base_instance) == 4,
-                       "order of the draw commands");
-         address = draw->b.ptr +
-                   (draw->indexed
-                       ? offsetof(VkDrawIndexedIndirectCommand, vertexOffset)
-                       : offsetof(VkDrawIndirectCommand, firstVertex));
-      } else if (binding == HK_APPLE9_DRAW_PARAMS_BINDING) {
-         const struct draw_params params = {
-            .first_vertex = draw->indexed ? draw->index_bias : draw->start,
-            .base_instance = draw->start_instance,
-         };
-         address = hk_pool_upload(cmd, &params, sizeof(params), 16);
-      } else if (binding == HK_APPLE9_DRAW_ID_BINDING) {
-         address = hk_pool_upload(cmd, &draw_id, sizeof(draw_id), 16);
-      } else if (!stage && binding >= 32 && binding < 32 + AGX_MAX_VBUFS) {
-         address = gfx->vb[binding - 32].addr;
-         address = address ? address & ~3ull : AGX_ZERO_PAGE_ADDRESS;
-      } else {
-         unsupported(cmd, "buffer binding %u on G15", binding);
+      const uint64_t address = buffer_address(
+         cmd, draw, draw_id, rs->resource_binding[i], !stage, textures);
+      if (!address)
          return false;
-      }
-      if (!address) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return false;
-      }
       record->buffers[stage][i] = address;
    }
    agx_apple9_upload_buffer_table(
@@ -1630,7 +1727,7 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                            (s_test ? 3u << 18 : 0) |
                            (discard ? 1u << 21 : 0);
 
-   record->object_type = object_type(dyn->ia.primitive_topology);
+   record->object_type = object_type(hk_rast_prim(cmd));
 
    if (dyn->rs.depth_bias.enable &&
        record->object_type == AGX_OBJECT_TYPE_TRIANGLE) {
@@ -1667,6 +1764,12 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cfg.cull_front = dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT;
       cfg.cull_back = dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT;
       cfg.front_face_ccw = dyn->rs.front_face != VK_FRONT_FACE_CLOCKWISE;
+      if (cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL] &&
+          !cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY]) {
+         cfg.front_face_ccw ^= cmd->state.gfx.tess.info.ccw;
+         cfg.front_face_ccw ^= dyn->ts.domain_origin ==
+                               VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
+      }
       cfg.flat_shading_vertex = AGX_PPP_VERTEX_0;
       cfg.depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
       cfg.depth_clamp = !cfg.depth_clip;
@@ -1697,12 +1800,89 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       record->depth_face[face] =
          (agx_pack_line_width(dyn->rs.line.width) << 8) | (func << 24) |
          /* Vulkan and the hardware number the modes alike. */
-         (object_type(dyn->ia.primitive_topology) == AGX_OBJECT_TYPE_TRIANGLE
+         (object_type(hk_rast_prim(cmd)) == AGX_OBJECT_TYPE_TRIANGLE
              ? dyn->rs.polygon_mode << 18 : 0) |
          (z_test && dyn->ds.depth.write_enable ? 0 : 1u << 21) |
          (s_test ? f->reference & 0xff : 0);
       memcpy(&record->stencil[face], &stencil, 4);
    }
+}
+
+void
+hk_apple9_dispatch_prerast(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                           struct agx_grid grid, struct agx_workgroup local)
+{
+   if (s->info.apple9.empty)
+      return;
+
+   struct stage_textures textures = {0};
+   struct compute_key key;
+   memset(&key, 0, sizeof(key));
+   for (unsigned i = 0; i < ARRAY_SIZE(key.samplers); ++i)
+      key.samplers[i].seamless_cube_map = true;
+
+   const char *reason = read_descriptors(&cmd->state.gfx.descriptors, s,
+                                         &textures, key.samplers);
+   key.vertex = s->info.stage == MESA_SHADER_VERTEX;
+   if (!reason && key.vertex)
+      reason = fill_vertex_layout(cmd, s, &key.layout);
+   if (reason) {
+      unsupported(cmd, "%s: not supported on G15 yet", reason);
+      return;
+   }
+
+   struct hk_apple9_variant *v = NULL;
+   VkResult result =
+      get_variant(hk_cmd_buffer_device(cmd), s, NULL, NULL, &key, &v);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   if (v->stage.image_mask) {
+      unsupported(cmd, "this image is not supported on G15 yet");
+      return;
+   }
+
+   struct hk_apple9_compute_launch launch = {
+      .bo = v->stage.bo,
+      .profile = &v->profile,
+   };
+   for (unsigned i = 0; i < v->profile.resource_binding_count; ++i) {
+      if (v->profile.resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_SHARED) {
+         launch.addresses[i] = AGX_APPLE9_COMPUTE_SHARED_ROOT;
+         continue;
+      }
+      launch.addresses[i] = buffer_address(
+         cmd, &cmd->apple9_api_draw, cmd->apple9_draw_id,
+         v->profile.resource_binding[i], key.vertex, &textures);
+      if (!launch.addresses[i])
+         return;
+   }
+   bind_textures(cmd, &v->stage, &textures, 2, &launch.textures,
+                 &launch.samplers);
+   if (v->stage.texture_mask && !launch.textures) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   hk_apple9_launch(cmd, &cmd->current_cs.pre_gfx, &launch, grid, local);
+}
+
+/* Whether the shaders of any stage store. */
+static bool
+vertex_stages_store(struct hk_graphics_state *gfx)
+{
+   static const mesa_shader_stage stages[] = {
+      MESA_SHADER_VERTEX, MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL,
+      MESA_SHADER_GEOMETRY};
+   for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
+      if (!gfx->shaders[stages[i]])
+         continue;
+      hk_foreach_variant(gfx->shaders[stages[i]], shader) {
+         if (shader->info.writes_memory)
+            return true;
+      }
+   }
+   return false;
 }
 
 void
@@ -1715,17 +1895,22 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   struct hk_shader *vs = &gfx->shaders[MESA_SHADER_VERTEX]
-                              ->variants[HK_VS_VARIANT_HW];
+   if (!gfx->shaders[MESA_SHADER_VERTEX]) {
+      unsupported(cmd, "pipeline without a vertex shader on G15");
+      return;
+   }
+   const bool prerast = hk_apple9_needs_prerast(cmd, draw);
+   const enum mesa_prim prim = hk_rast_prim(cmd);
+   struct hk_shader *vs = hk_bound_hw_vs(gfx);
    struct hk_shader *fs =
       gfx->shaders[MESA_SHADER_FRAGMENT] && !dyn->rs.rasterizer_discard_enable
          ? hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
          : NULL;
 
-   /* Nothing of it is visible: transform feedback and queries are refused
-    * where they begin. */
+   /* Nothing of it is visible: queries are refused where they begin. */
+   const bool stores = vertex_stages_store(gfx);
    if (dyn->rs.rasterizer_discard_enable && !cmd->state.gfx.xfb_enabled &&
-       !vs->info.writes_memory &&
+       !stores &&
        gfx->occlusion.mode == AGX_VISIBILITY_MODE_NONE)
       return;
 
@@ -1736,9 +1921,8 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    }
 
    /* No primitive, and the vertex shader has no side effects. */
-   const enum agx_object_type object = object_type(dyn->ia.primitive_topology);
-   const bool indirect = agx_is_indirect(draw.b);
-   if (!indirect && !vs->info.writes_memory &&
+   const enum agx_object_type object = object_type(prim);
+   if (!agx_is_indirect(draw.b) && !stores && !prerast &&
        draw.b.count[0] < (object == AGX_OBJECT_TYPE_TRIANGLE ? 3
                           : object == AGX_OBJECT_TYPE_LINE   ? 2
                                                              : 1))
@@ -1753,6 +1937,11 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       reason = read_descriptors(&gfx->descriptors, vs, &vs_textures, vs_key.samplers);
    if (!reason && fs)
       reason = read_descriptors(&gfx->descriptors, fs, &fs_textures, fs_key.samplers);
+   if (!reason && prerast) {
+      /* This writes to the root table. */
+      struct agx_apple9_vertex_layout layout = {0};
+      reason = fill_vertex_layout(cmd, hk_bound_sw_vs(gfx), &layout);
+   }
    if (reason) {
       unsupported(cmd, "%s: not supported on G15 yet", reason);
       return;
@@ -1812,6 +2001,17 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       desc->root_dirty = false;
    }
 
+   if (prerast) {
+      cmd->apple9_api_draw = draw;
+      cmd->apple9_draw_id = draw_id;
+      draw = hk_apple9_launch_prerast(cmd, draw);
+      if (!agx_is_indirect(draw.b) && (!draw.b.count[0] || !draw.b.count[1]))
+         return;
+      if (vk_command_buffer_get_record_result(&cmd->vk) != VK_SUCCESS)
+         return;
+   }
+   const bool indirect = agx_is_indirect(draw.b);
+
    cs->apple9_writes_memory |=
       vs->info.writes_memory || (fs && fs->info.writes_memory);
 
@@ -1869,11 +2069,18 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
          pipeline.color_targets[rt] = hk_image_base_address(view_image(view), 0);
    }
    pipeline.flatshade_first = record.flatshade_first;
-   pipeline.primitive = hw_primitive(dyn->ia.primitive_topology);
+   pipeline.primitive = hw_primitive(prim);
 
    const unsigned count = indirect ? 0 : draw.b.count[0];
    const unsigned instances = indirect ? 0 : draw.b.count[1];
-   if (draw.indexed) {
+   if (draw.indexed && prerast) {
+      const unsigned size = agx_index_size_to_B(draw.index_size);
+      pipeline.index_size = size;
+      pipeline.index_buffer = draw.index_buffer + (uint64_t)draw.start * size;
+      pipeline.index_extent = draw.index_buffer_range_B;
+      pipeline.primitive_restart = draw.restart;
+      pipeline.restart_index = draw.restart ? u_uintN_max(size * 8) : 0;
+   } else if (draw.indexed) {
       const struct hk_index_buffer_state *index = &gfx->index;
       const unsigned size = agx_index_size_to_B(index->size);
       const uint64_t start = indirect ? 0 : (uint64_t)draw.start * size;
@@ -1944,8 +2151,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    cs->stats.calls++;
    cs->stats.cmds++;
    cs->apple9_prims +=
-      u_decomposed_prims_for_vertices(
-         vk_topology_to_mesa(dyn->ia.primitive_topology), count) *
+      u_decomposed_prims_for_vertices(prim, count) *
       (uint64_t)instances;
    /* An unknown number: as for a large draw. */
    if (indirect)

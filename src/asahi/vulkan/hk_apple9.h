@@ -153,6 +153,16 @@ bool hk_apple9_bind_compute_textures(struct hk_cmd_buffer *cmd,
                                      struct hk_apple9_compute_textures *out);
 VkResult hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
                                   struct hk_shader *shader);
+
+/* Stages before the rasterizer that run as compute shaders, in groups of
+ * local_size threads: a vertex shader before others, tessellation and geometry
+ * shaders. The vertex fetch is added at draw time, the others are complete. */
+VkResult hk_apple9_store_prerast(struct hk_device *dev, nir_shader *nir,
+                                 struct hk_shader *shader,
+                                 unsigned local_size);
+void hk_apple9_lower_prerast(nir_shader *nir, unsigned local_size);
+void hk_apple9_lower_poly_sysvals(nir_shader *nir);
+#define HK_APPLE9_VS_GROUP_SIZE 64
 void hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader);
 VkResult hk_apple9_upload_shader(struct hk_device *dev,
                                  struct hk_shader *shader);
@@ -163,12 +173,34 @@ struct hk_cs *hk_apple9_get_cdm(struct hk_cmd_buffer *cmd, struct hk_cs **ptr);
 void hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                         struct hk_shader *s, struct agx_grid grid,
                         struct agx_workgroup local);
+struct hk_apple9_compute_launch {
+   struct agx_bo *bo;
+   const struct agx_apple9_compute_profile *profile;
+   uint64_t addresses[AGX_APPLE9_COMPUTE_MAX_RESOURCES];
+   uint64_t textures, samplers;
+};
+void hk_apple9_launch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
+                      const struct hk_apple9_compute_launch *launch,
+                      struct agx_grid grid, struct agx_workgroup local);
+
+/* The stages before the rasterizer, in the order of hk_cmd_draw.c */
+void hk_apple9_dispatch_prerast(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                                struct agx_grid grid,
+                                struct agx_workgroup local);
+bool hk_apple9_needs_prerast(struct hk_cmd_buffer *cmd, struct agx_draw draw);
+struct agx_draw hk_apple9_launch_prerast(struct hk_cmd_buffer *cmd,
+                                         struct agx_draw draw);
+enum mesa_prim hk_rast_prim(struct hk_cmd_buffer *cmd);
+
 void hk_apple9_dispatch_precomp(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                                 const struct agx_precompiled_shader *prog,
                                 struct agx_grid grid, uint64_t data);
 
 VkResult hk_apple9_init_device(struct hk_device *dev);
 void hk_apple9_finish_device(struct hk_device *dev);
+
+/* Addresses for the geometry heap. False: out of memory. */
+bool hk_apple9_map_heap(struct hk_device *dev);
 
 /* Launch records and render state of a command buffer. */
 void hk_apple9_init_pools(struct hk_cmd_buffer *cmd);

@@ -8,6 +8,7 @@
 #include "agx_bo.h"
 #include "agx_g15_compute.h"
 #include "hk_apple9.h"
+#include "poly/nir/poly_nir.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_shader.h"
@@ -692,6 +693,47 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
    return store_nir(dev, nir, shader);
 }
 
+static bool
+lower_poly_address(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ro_sink_address_poly)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+   return true;
+}
+
+/* Of the vertex shader of the hardware, too, if it follows other stages. */
+void
+hk_apple9_lower_poly_sysvals(nir_shader *nir)
+{
+   /* From the vertex parameters: the root table has the outputs of the vertex
+    * shader, which is not always the stage before. */
+   NIR_PASS(_, nir, poly_nir_lower_sysvals);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_poly_address,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_draw_param,
+            nir_metadata_control_flow, NULL);
+   /* Any stage but a vertex shader takes everything from the root table. */
+   NIR_PASS(_, nir, hk_lower_uvs_index, MESA_SHADER_COMPUTE, 0);
+   lower_root(nir);
+}
+
+void
+hk_apple9_lower_prerast(nir_shader *nir, unsigned local_size)
+{
+   nir->info.stage = MESA_SHADER_COMPUTE;
+   memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+   nir->info.workgroup_size_variable = false;
+   nir->info.workgroup_size[0] = local_size;
+   nir->info.workgroup_size[1] = nir->info.workgroup_size[2] = 1;
+   nir->xfb_info = NULL;
+
+   hk_apple9_lower_poly_sysvals(nir);
+   NIR_PASS(_, nir, nir_opt_dead_cf);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
 /* Whether the shader does anything visible, including through instructions the
  * Apple9 compiler does not know. */
 static bool
@@ -712,6 +754,25 @@ has_side_effects(nir_shader *nir)
       }
    }
    return false;
+}
+
+VkResult
+hk_apple9_store_prerast(struct hk_device *dev, nir_shader *nir,
+                        struct hk_shader *shader, unsigned local_size)
+{
+   if (shader->info.bindings.unsupported) {
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "G15: multi-plane format");
+   }
+   shader->b.info.workgroup_size[0] = local_size;
+   shader->b.info.workgroup_size[1] = shader->b.info.workgroup_size[2] = 1;
+
+   if (nir->info.stage != MESA_SHADER_VERTEX) {
+      hk_apple9_lower_prerast(nir, local_size);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   }
+   shader->info.apple9.empty = !has_side_effects(nir);
+   return store_nir(dev, nir, shader);
 }
 
 VkResult

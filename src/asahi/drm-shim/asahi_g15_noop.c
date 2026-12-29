@@ -459,6 +459,21 @@ check_draw(const uint32_t *w, unsigned index, unsigned *words)
       REJECT("draw %u: no coefficients, but table %#" PRIx64 ", output %08x",
              index, table, output);
    }
+   /* The rasterizer must expect what the draw sends: triangles with the state
+    * of points hang the vertex pipeline and crash the firmware. */
+   const unsigned primitive = (type >> 8) & 0xf;
+   uint32_t faces[2];
+   if (!gpu_read(ppp + 0x94, faces, sizeof(faces)))
+      REJECT("draw %u: state %#" PRIx64 " is not mapped", index, ppp);
+   for (unsigned i = 0; i < 2; ++i) {
+      const unsigned object = faces[i] >> 28;
+      const bool ok = primitive == 0  ? object == 2 || object == 4
+                      : primitive < 6 ? object == 1
+                                      : object == 0 || object == 5 || object == 6;
+      if (!ok)
+         REJECT("draw %u: primitive %u with the raster state of object type %u",
+                index, primitive, object);
+   }
    dump_launch("vertex", launch);
    uint32_t fragment;
    if (gpu_read(ppp + 0x54, &fragment, 4))

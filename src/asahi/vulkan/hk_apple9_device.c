@@ -226,6 +226,9 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(shaderClipDistance);
    KEEP(shaderCullDistance);
    KEEP(largePoints);
+   KEEP(geometryShader);
+   KEEP(tessellationShader);
+   KEEP(shaderTessellationAndGeometryPointSize);
    KEEP(shaderRelaxedExtendedInstruction);
    KEEP(shaderReplicatedComposites);
    KEEP(maintenance5);

@@ -85,6 +85,8 @@ struct hk_device {
       struct hk_apple9_variant *programs;
       /* A range that stands in for a missing colour target. */
       struct agx_va *no_target;
+      /* The geometry heap: see hk_apple9_map_heap. */
+      struct agx_va *heap, *heap_indices;
       /* All image and texel buffer views, and samplers. */
       struct hk_descriptor_table textures, samplers;
    } apple9;

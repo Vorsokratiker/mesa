@@ -38,43 +38,28 @@ hk_apple9_get_cdm(struct hk_cmd_buffer *cmd, struct hk_cs **ptr)
    return cs;
 }
 
-static void
-dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
-         const struct agx_apple9_compute_profile *profile, uint64_t root,
-         struct agx_grid grid, struct agx_workgroup local,
-         const struct hk_apple9_compute_textures *textures)
+void
+hk_apple9_launch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
+                 const struct hk_apple9_compute_launch *in,
+                 struct agx_grid grid, struct agx_workgroup local)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct agx_apple9_compute_profile *profile = in->profile;
+   struct agx_bo *bo = in->bo;
 
-   /* Group counts in memory; no internal program has its local size there. */
-   const bool indirect = grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL;
-   if (!indirect && grid.mode != AGX_CDM_MODE_DIRECT) {
-      vk_command_buffer_set_error(
-         &cmd->vk, vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                             "local sizes in memory are not supported on G15"));
-      return;
-   }
+   /* In memory: group counts, or thread counts and the local size. */
+   const bool indirect = grid.mode != AGX_CDM_MODE_DIRECT;
+   const bool indirect_local = grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL;
    if (!indirect && (!grid.count[0] || !grid.count[1] || !grid.count[2]))
       return;
 
    struct hk_cs *cs = hk_apple9_get_cdm(cmd, ptr);
-   if (!cs || !root) {
+   if (!cs) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
 
    hk_apple9_init_pools(cmd);
-
-   uint64_t addresses[AGX_APPLE9_COMPUTE_MAX_RESOURCES];
-   for (unsigned i = 0; i < profile->resource_binding_count; ++i) {
-      addresses[i] =
-         profile->resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_SHARED
-            ? AGX_APPLE9_COMPUTE_SHARED_ROOT
-         : textures && profile->resource_binding[i] ==
-                          AGX_APPLE9_GRAPHICS_SYSVAL_BINDING
-            ? textures->sysvals
-            : root;
-   }
 
    struct agx_apple9_compute_geometry geometry = {
       .mode = AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT,
@@ -82,6 +67,7 @@ dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
    };
    if (indirect) {
       geometry.mode = AGX_APPLE9_COMPUTE_GEOMETRY_INDIRECT;
+      /* No program asks for the number of groups if the grid has threads. */
       geometry.group_counts = grid.ptr;
    } else {
       memcpy(geometry.threads, grid.count, sizeof(geometry.threads));
@@ -89,13 +75,14 @@ dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
    uint64_t launch;
    size_t size = 0;
    if (agx_apple9_prepare_compute_dispatch(
-          &dev->dev, &cmd->apple9_pool, bo, profile, addresses,
-          profile->resource_binding_count, textures ? textures->textures : 0,
-          textures ? textures->samplers : 0, &geometry,
+          &dev->dev, &cmd->apple9_pool, bo, profile, in->addresses,
+          profile->resource_binding_count, in->textures, in->samplers,
+          &geometry,
           profile->preamble_size ? bo->va->addr + profile->preamble_offset : 0,
           &launch))
       size = agx_apple9_emit_dispatch(cs->current, launch, &geometry,
-                                      indirect ? grid.ptr : 0, false, profile);
+                                      indirect ? grid.ptr : 0, indirect_local,
+                                      profile);
    if (!size) {
       vk_command_buffer_set_error(
          &cmd->vk, vk_errorf(dev, VK_ERROR_UNKNOWN,
@@ -106,6 +93,34 @@ dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
    /* The record ends in a full barrier. */
    cs->current = (uint8_t *)cs->current + size;
    cs->stats.cmds++;
+}
+
+static void
+dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
+         const struct agx_apple9_compute_profile *profile, uint64_t root,
+         struct agx_grid grid, struct agx_workgroup local,
+         const struct hk_apple9_compute_textures *textures)
+{
+   struct hk_apple9_compute_launch launch = {
+      .bo = bo,
+      .profile = profile,
+      .textures = textures ? textures->textures : 0,
+      .samplers = textures ? textures->samplers : 0,
+   };
+   if (!root) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   for (unsigned i = 0; i < profile->resource_binding_count; ++i) {
+      launch.addresses[i] =
+         profile->resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_SHARED
+            ? AGX_APPLE9_COMPUTE_SHARED_ROOT
+         : textures && profile->resource_binding[i] ==
+                          AGX_APPLE9_GRAPHICS_SYSVAL_BINDING
+            ? textures->sysvals
+            : root;
+   }
+   hk_apple9_launch(cmd, ptr, &launch, grid, local);
 }
 
 void
