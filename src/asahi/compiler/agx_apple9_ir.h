@@ -359,6 +359,8 @@ struct agx_apple9_vir_instr {
    /* 0, or 1 + the component to gather. */
    uint8_t texture_gather;
    bool texture_gather_offset;
+   /* Constant texel offset: X, Y, Z with four signed bits each. */
+   uint16_t texture_offset;
    bool texture_multisampled;
    /* Logical RGBA channels returned in ascending channel order, packed at
     * dest. Zero retains the default RGBA selection for VIR callers. */

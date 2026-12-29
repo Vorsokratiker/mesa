@@ -57,7 +57,28 @@ agx_nir_lower_apple9_texture_lod(nir_shader *shader)
                                        nir_metadata_control_flow, NULL);
 }
 
-/* A texel offset is applied separately at each selected mip level, before
+int
+agx_apple9_constant_texture_offset(const nir_tex_instr *tex)
+{
+   int source = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   if (source < 0)
+      return -1;
+   nir_def *offset = tex->src[source].src.ssa;
+   unsigned packed = 0;
+   for (unsigned c = 0; c < offset->num_components; ++c) {
+      nir_scalar s = nir_scalar_resolved(offset, c);
+      if (c >= 3 || !nir_scalar_is_const(s))
+         return -1;
+      int64_t value = nir_scalar_as_int(s);
+      if (value < -8 || value > 7)
+         return -1;
+      packed |= (value & 0xf) << (4 * c);
+   }
+   return packed;
+}
+
+/* The instruction itself takes constant offsets. This is for all others.
+ * A texel offset is applied separately at each selected mip level, before
  * wrapping and filtering. Express that contract with ordinary NIR fetches;
  * the backend supplies its private nearest sampler for those fetches. */
 static nir_def *
@@ -255,7 +276,8 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
          nir_tex_instr *tex = nir_instr_as_tex(instr);
          int offset = nir_tex_instr_src_index(tex, nir_tex_src_offset);
          if (offset < 0 || tex->op == nir_texop_txf ||
-             tex->op == nir_texop_tg4)
+             tex->op == nir_texop_tg4 ||
+             agx_apple9_constant_texture_offset(tex) >= 0)
             continue;
          if (tex->texture_index >= 32 || tex->sampler_index >= 32 ||
              (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&

@@ -6720,6 +6720,28 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
             return false;
          bytes[10] = 0x20;
       }
+      if (instruction->texture_offset) {
+         if (!extended || multisampled || instruction->texture_fetch ||
+             instruction->texture_lod_query || instruction->texture_gather ||
+             instruction->texture_dimension == 1)
+            return false;
+         /* The modes with an offset in the instruction, by operands (level,
+          * bias, gradients) and dimension (2D, array, 3D). */
+         static const uint8_t modes[3][3][2] = {
+            {{0x11, 0x02}, {0x51, 0x02}, {0x19, 0x02}},
+            {{0x81, 0x02}, {0x81, 0x03}, {0x99, 0x02}},
+            {{0x09, 0x02}, {0x09, 0x03}, {0x19, 0x03}},
+         };
+         const unsigned dim = instruction->texture_dimension;
+         const uint8_t *mode =
+            modes[gradient ? 2 : instruction->immediate][dim ? dim - 1 : 0];
+         bytes[6] = mode[0] | (instruction->texture_shadow ? 0x20 : 0);
+         bytes[7] = mode[1];
+         const unsigned offset = instruction->texture_offset;
+         set_bits(bytes, 75, 5, offset & 31);
+         set_bits(bytes, 105, 6, (offset >> 5) & 63);
+         set_bits(bytes, 21, 1, offset >> 11);
+      }
       if (instruction->texture_gather) {
          if (!lod || !instruction->immediate || multisampled ||
              instruction->texture_fetch || instruction->texture_lod_query ||

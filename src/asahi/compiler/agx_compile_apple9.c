@@ -653,7 +653,8 @@ apple9_texture_supported(const nir_tex_instr *tex)
              tex->def.bit_size == 32 && tex->def.num_components == 4 &&
              tex->texture_index < 32 && tex->sampler_index == APPLE9_FETCH_SAMPLER;
    }
-   /* Offset filtering is expanded with sampler state before selection. */
+   /* Constant offsets are in the flags by now, others were expanded with the
+    * sampler state. */
    if (nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
       return false;
    bool explicit_lod = tex->op == nir_texop_txl || tex->op == nir_texop_txb ||
@@ -2066,6 +2067,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       struct agx_apple9_vir_instr *sample =
          lower->program.instructions[lower->program.instruction_count - 1];
       sample->texture_lod_query = tex->backend_flags & AGX_APPLE9_TEXTURE_LOD_QUERY;
+      sample->texture_offset =
+         (tex->backend_flags >> AGX_APPLE9_TEXTURE_OFFSET_SHIFT) & 0xfff;
       sample->texture_gather = gather ? 1 + tex->component : 0;
       sample->texture_gather_offset =
          tex->backend_flags & AGX_APPLE9_TEXTURE_GATHER_OFFSET;
@@ -7173,6 +7176,17 @@ apple9_lower_texture_lod_query(nir_builder *b, nir_instr *instr, void *data)
       return false;
    tex->op = nir_texop_tex;
    tex->backend_flags |= AGX_APPLE9_TEXTURE_LOD_QUERY;
+   /* A query has no layer, a sample must have one. */
+   if (tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+       tex->coord_components == 2) {
+      b->cursor = nir_before_instr(instr);
+      int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      nir_def *xy = tex->src[coord].src.ssa;
+      tex->coord_components = 3;
+      nir_src_rewrite(&tex->src[coord].src,
+                      nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
+                               nir_imm_float(b, 0)));
+   }
    if (data && tex->sampler_index < 32) {
       const struct agx_apple9_sampler_key *key = data;
       b->cursor = nir_after_instr(instr);
@@ -7546,6 +7560,23 @@ apple9_lower_texture_queries_and_layers(nir_builder *b, nir_instr *instr, void *
       return true;
    }
    return false;
+}
+
+static bool
+apple9_lower_constant_offset(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+       tex->op != nir_texop_txl && tex->op != nir_texop_txd)
+      return false;
+   int offset = agx_apple9_constant_texture_offset(tex);
+   if (offset < 0)
+      return false;
+   nir_steal_tex_src(tex, nir_tex_src_offset);
+   tex->backend_flags |= offset << AGX_APPLE9_TEXTURE_OFFSET_SHIFT;
+   return true;
 }
 
 /* A gather has the operands of a biased sample. It ignores the level field of
@@ -8563,6 +8594,8 @@ apple9_lower_textures(nir_shader *nir)
    nir_shader_instructions_pass(nir, apple9_lower_texture_lod_query,
                                 nir_metadata_control_flow, NULL);
    nir_shader_instructions_pass(nir, apple9_lower_sampler_bias,
+                                nir_metadata_control_flow, NULL);
+   nir_shader_instructions_pass(nir, apple9_lower_constant_offset,
                                 nir_metadata_control_flow, NULL);
    nir_shader_instructions_pass(nir, apple9_lower_gather,
                                 nir_metadata_control_flow, NULL);

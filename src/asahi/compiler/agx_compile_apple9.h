@@ -265,6 +265,12 @@ struct agx_apple9_texture_mapping {
 /* A gather of tex->component, and one whose packed word has an offset. */
 #define AGX_APPLE9_TEXTURE_GATHER (1 << 2)
 #define AGX_APPLE9_TEXTURE_GATHER_OFFSET (1 << 3)
+/* A constant texel offset, four signed bits each for X, Y and Z. */
+#define AGX_APPLE9_TEXTURE_OFFSET_SHIFT 8
+
+/* The offset of a sample in that form, or -1 if it is not constant or out of
+ * range. */
+int agx_apple9_constant_texture_offset(const nir_tex_instr *tex);
 
 bool agx_nir_lower_apple9_sampler_state(
    nir_shader *nir, const struct agx_apple9_sampler_key key[32],

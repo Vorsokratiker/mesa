@@ -8078,10 +8078,11 @@ TEST(Apple9Compiler, SixteenApiSamplersLeaveRoomForTexelFetch)
    ralloc_free(b.shader);
 }
 
-TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
+TEST(Apple9Compiler, TextureOffsetsAreNativeOrFetchedPerMip)
 {
    for (unsigned kind = 0; kind < 3; ++kind)
-   for (bool shadow : {false, true}) {
+   for (bool shadow : {false, true})
+   for (bool constant : {false, true}) {
       if (kind == 2 && shadow)
          continue;
       nir_builder b = nir_builder_init_simple_shader(
@@ -8105,8 +8106,10 @@ TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
       tex->src[1].src_type = nir_tex_src_lod;
       tex->src[1].src = nir_src_for_ssa(lod);
       tex->src[2].src_type = nir_tex_src_offset;
-      tex->src[2].src = nir_src_for_ssa(kind == 2 ? nir_imm_ivec3(&b, 1, -2, 3)
-                                                      : nir_imm_ivec2(&b, 1, -2));
+      nir_def *x = constant ? nir_imm_int(&b, 1) : nir_f2i32(&b, lod);
+      nir_def *y = nir_imm_int(&b, -2);
+      tex->src[2].src = nir_src_for_ssa(
+         kind == 2 ? nir_vec3(&b, x, y, nir_imm_int(&b, 3)) : nir_vec2(&b, x, y));
       if (shadow) {
          tex->src[3].src_type = nir_tex_src_comparator;
          tex->src[3].src = nir_src_for_ssa(nir_imm_float(&b, .4));
@@ -8134,8 +8137,9 @@ TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
       agx_shader_part compiled = {};
       ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason)) << (reason ?: "");
       EXPECT_EQ(compiled.info.apple9_texture_mask, 1u << 7);
-      EXPECT_EQ(compiled.info.apple9_sampler_mask, 0u);
-      EXPECT_TRUE(compiled.info.apple9_uses_texel_fetch);
+      /* A constant offset is part of the sample instruction. */
+      EXPECT_EQ(compiled.info.apple9_sampler_mask, constant ? 1u << 5 : 0u);
+      EXPECT_EQ(compiled.info.apple9_uses_texel_fetch, !constant);
       free(compiled.binary);
       ralloc_free(b.shader);
    }
