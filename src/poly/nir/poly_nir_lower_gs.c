@@ -532,6 +532,22 @@ struct lower_gs_rast_state {
    nir_def *xfb_count[NIR_MAX_XFB_STREAMS];
 };
 
+/*
+ * A vertex without a point size has the size 1.0, also if another vertex of the
+ * same shader writes one.
+ */
+static void
+reset_point_size(nir_builder *b, struct lower_output_to_var_slot *outputs)
+{
+   struct lower_output_to_var_slot *psiz = &outputs[VARYING_SLOT_PSIZ];
+
+   if (psiz->output_var) {
+      unsigned bit_size = nir_alu_type_get_type_size(psiz->type);
+      nir_store_var(b, psiz->output_var, nir_imm_floatN_t(b, 1.0, bit_size),
+                    nir_component_mask(1));
+   }
+}
+
 static void
 select_rast_output(nir_builder *b, nir_intrinsic_instr *intr,
                    struct lower_gs_rast_state *state)
@@ -550,6 +566,8 @@ select_rast_output(nir_builder *b, nir_intrinsic_instr *intr,
       nir_store_var(b, state->outputs[slot].selected_var, value,
                     nir_component_mask(value->num_components));
    }
+
+   reset_point_size(b, state->outputs);
 }
 
 static bool
@@ -773,6 +791,8 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
          shader, nir_var_shader_temp, glsl_vector_type(type, output->nr_components),
          ralloc_asprintf(shader, "%s-selected", slot_name));
    }
+
+   reset_point_size(b, rs.outputs);
 
    nir_shader_intrinsics_pass(shader, lower_to_gs_rast,
                               nir_metadata_control_flow, &rs);
