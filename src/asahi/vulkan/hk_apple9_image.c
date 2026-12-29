@@ -83,6 +83,30 @@ hk_apple9_format_word(enum pipe_format format)
           (desc->nr_channels << 16);
 }
 
+uint32_t
+hk_apple9_outside_ones(enum pipe_format format,
+                       const VkComponentMapping *swizzle)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   const bool zs = util_format_is_depth_or_stencil(format);
+   const bool alpha = !zs && desc->swizzle[3] <= PIPE_SWIZZLE_W;
+   const VkComponentSwizzle map[4] = {
+      swizzle ? swizzle->r : VK_COMPONENT_SWIZZLE_R,
+      swizzle ? swizzle->g : VK_COMPONENT_SWIZZLE_G,
+      swizzle ? swizzle->b : VK_COMPONENT_SWIZZLE_B,
+      swizzle ? swizzle->a : VK_COMPONENT_SWIZZLE_A,
+   };
+   uint32_t ones = 0;
+   for (unsigned c = 0; c < 4; ++c) {
+      const bool from_alpha =
+         map[c] == VK_COMPONENT_SWIZZLE_A ||
+         (map[c] == VK_COMPONENT_SWIZZLE_IDENTITY && c == 3);
+      if (map[c] == VK_COMPONENT_SWIZZLE_ONE || (from_alpha && !alpha))
+         ones |= BITFIELD_BIT(c);
+   }
+   return ones;
+}
+
 void
 hk_apple9_fill_storage_image(struct hk_apple9_storage_image *out,
                              const struct hk_image_view *view)
@@ -497,6 +521,22 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_intrinsic_infos[intr->intrinsic].has_dest
          ? nir_imm_zero(b, intr->def.num_components, 32)
          : NULL;
+   if (intr->intrinsic == nir_intrinsic_image_deref_load &&
+       intr->def.num_components == 4) {
+      /* The alpha that the format lacks is one, except in a null image. */
+      const bool floating =
+         nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) ==
+         nir_type_float;
+      nir_def *word = load_field(b, set, desc, FIELD(format), 1, 32);
+      nir_def *lacks =
+         nir_iand(b, nir_ine_imm(b, word, 0),
+                  nir_inot(b, nir_channel(b, word_has_channel(b, word), 3)));
+      outside = nir_vector_insert_imm(
+         b, outside,
+         nir_bcsel(b, lacks,
+                   floating ? nir_imm_float(b, 1) : nir_imm_int(b, 1),
+                   nir_imm_int(b, 0)), 3);
+   }
    nir_push_if(b, inside);
    {
       const bool any = format == PIPE_FORMAT_NONE;

@@ -14,6 +14,7 @@
 
 #include "hk_descriptor_set_layout.h"
 #include "nir_builder.h"
+#include "nir_builtin_builder.h"
 #include "nir_serialize.h"
 #include "util/blob.h"
 #include "util/u_call_once.h"
@@ -409,15 +410,70 @@ lower_dynamic_textures(nir_shader *nir)
    }
 }
 
+/* The hardware moves the coordinates of a fetch to the edge. */
+static bool
+lower_robust_fetch(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct hk_apple9_bindings *bindings = data;
+   /* The compiler checks buffers. Input attachments are read inside. */
+   if ((tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms) ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
+       tex->texture_index >= bindings->texture_count ||
+       bindings->textures[tex->texture_index].input)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   const int coord_src = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int offset_src = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   const int lod_src = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   nir_def *coord = tex->src[coord_src].src.ssa;
+   if (offset_src >= 0) {
+      nir_def *offset = tex->src[offset_src].src.ssa;
+      for (unsigned c = 0; c < offset->num_components; ++c)
+         coord = nir_vector_insert_imm(
+            b, coord,
+            nir_iadd(b, nir_channel(b, coord, c), nir_channel(b, offset, c)),
+            c);
+   }
+   nir_def *size = nir_build_texture_query(
+      b, tex, nir_texop_txs, tex->coord_components, nir_type_int32, false,
+      tex->op == nir_texop_txf);
+   nir_def *inside =
+      nir_ball(b, nir_ult(b, nir_trim_vector(b, coord, tex->coord_components),
+                          size));
+   if (tex->op == nir_texop_txf && lod_src >= 0) {
+      nir_def *levels = nir_build_texture_query(
+         b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
+      inside =
+         nir_iand(b, inside, nir_ult(b, tex->src[lod_src].src.ssa, levels));
+   }
+   const bool floating =
+      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
+   nir_def *outside =
+      agx_nir_apple9_outside_texel(b, tex->texture_index, floating);
+   outside = nir_trim_vector(b, outside, tex->def.num_components);
+   if (tex->def.bit_size == 16)
+      outside = floating ? nir_f2f16(b, outside) : nir_u2u16(b, outside);
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *result = nir_bcsel(b, inside, &tex->def, outside);
+   nir_def_rewrite_uses_after(&tex->def, result);
+   return true;
+}
+
 void
 hk_apple9_lower_textures(nir_shader *nir, struct hk_apple9_bindings *bindings,
-                         struct vk_descriptor_set_layout *const *layouts)
+                         struct vk_descriptor_set_layout *const *layouts,
+                         bool robust)
 {
    struct texture_ctx ctx = {.bindings = bindings, .layouts = layouts};
    NIR_PASS(_, nir, nir_opt_constant_folding);
    lower_dynamic_textures(nir);
    NIR_PASS(_, nir, nir_shader_tex_pass, lower_texture_slot,
             nir_metadata_control_flow, &ctx);
+   if (robust)
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_robust_fetch,
+               nir_metadata_control_flow, bindings);
 }
 
 /* The layer of a fragment is that of the tile, whatever the vertex shader

@@ -850,7 +850,9 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
     * create lod_bias instructions.
     */
    if (hk_is_apple9(&dev->dev)) {
-      hk_apple9_lower_textures(nir, bindings, set_layouts);
+      hk_apple9_lower_textures(
+         nir, bindings, set_layouts,
+         rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT);
       hk_apple9_lower_storage_images(nir, bindings, set_layouts);
    } else
       NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);

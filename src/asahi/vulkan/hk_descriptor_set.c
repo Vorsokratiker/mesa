@@ -182,10 +182,12 @@ write_storage_image_view_desc(struct hk_descriptor_set *set,
 
       desc.tex = view->planes[plane].ro_storage;
       desc.pbe = view->planes[plane].storage;
-   } else {
+   } else if (!hk_is_apple9(&container_of(set->layout->vk.base.device,
+                                          struct hk_device, vk)->dev)) {
       agx_set_null_texture(&desc.tex);
       agx_set_null_pbe(&desc.pbe);
    }
+   /* On Apple9, a null image is one of size zero. */
 
    write_desc(set, binding, elem, &desc, sizeof(desc));
 }

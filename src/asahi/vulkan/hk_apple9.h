@@ -57,6 +57,10 @@ struct hk_apple9_storage_image {
 };
 #define HK_APPLE9_LINEAR 0xffffffffu
 
+/* agx_apple9_texture_info::outside_ones */
+uint32_t hk_apple9_outside_ones(enum pipe_format format,
+                                const VkComponentMapping *swizzle);
+
 static inline bool
 hk_is_apple9(const struct agx_device *dev)
 {
@@ -87,7 +91,8 @@ struct vk_descriptor_set_layout;
 struct hk_apple9_bindings;
 void hk_apple9_lower_textures(nir_shader *nir,
                               struct hk_apple9_bindings *bindings,
-                              struct vk_descriptor_set_layout *const *layouts);
+                              struct vk_descriptor_set_layout *const *layouts,
+                              bool robust);
 void hk_apple9_lower_storage_images(
    nir_shader *nir, struct hk_apple9_bindings *bindings,
    struct vk_descriptor_set_layout *const *layouts);

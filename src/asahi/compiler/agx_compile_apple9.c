@@ -7511,6 +7511,18 @@ apple9_fetch_buffer(nir_builder *b, const nir_tex_instr *orig, nir_def *index)
    return &tex->def;
 }
 
+nir_def *
+agx_nir_apple9_outside_texel(nir_builder *b, unsigned texture, bool floating)
+{
+   nir_def *ones = apple9_texture_info(b, texture, 7);
+   nir_def *one = floating ? nir_imm_float(b, 1) : nir_imm_int(b, 1);
+   nir_def *c[4];
+   for (unsigned i = 0; i < 4; ++i)
+      c[i] = nir_bcsel(b, nir_test_mask(b, ones, BITFIELD_BIT(i)), one,
+                       nir_imm_int(b, 0));
+   return nir_vec(b, c, 4);
+}
+
 /* Linear 2D descriptors cover buffer views independently of the underlying
  * buffer allocation. RGB32 has no native format: fetch three scalar words and
  * apply the logical view's swizzle after assembling the texel. */
@@ -7552,9 +7564,10 @@ apple9_lower_buffer_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
    nir_pop_if(b, rgb32);
    nir_def *result = nir_if_phi(b, assembled, native);
    nir_push_else(b, valid);
-   nir_def *zero = nir_imm_ivec4(b, 0, 0, 0, 0);
+   nir_def *outside =
+      agx_nir_apple9_outside_texel(b, tex->texture_index, floating);
    nir_pop_if(b, valid);
-   result = nir_if_phi(b, result, zero);
+   result = nir_if_phi(b, result, outside);
    nir_def_rewrite_uses(&tex->def, nir_trim_vector(b, result, tex->def.num_components));
    nir_instr_remove(instr);
    return true;
@@ -8356,6 +8369,16 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *offset = nir_iadd_imm(b,
       nir_imul_imm(b, index, lower->layout->stride[attribute]),
       lower->layout->offset[attribute]);
+   nir_def *outside = NULL;
+   if (lower->layout->check_elements) {
+      nir_def *count = nir_load_ubo(
+         b, 1, 32, nir_imm_int(b, lower->layout->count_ubo),
+         nir_imm_int(b, lower->layout->count_offset + attribute * 4),
+         .align_mul = 4, .range_base = lower->layout->count_offset,
+         .range = 64);
+      outside = nir_uge(b, index, count);
+      offset = nir_bcsel(b, outside, nir_imm_int(b, 0), offset);
+   }
    nir_def *components[4];
    for (unsigned c = 0; c < intr->num_components; ++c) {
       unsigned component = nir_intrinsic_component(intr) + c;
@@ -8378,6 +8401,9 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          nir_imm_int(b, 32 + lower->layout->buffer[attribute]),
          nir_iadd_imm(b, offset, packed ? 0 : ch->shift / 8),
          .align_mul = bytes, .range = ~0u);
+      if (outside)
+         value = nir_bcsel(b, outside,
+                           nir_imm_intN_t(b, 0, value->bit_size), value);
       if (packed) {
          value = nir_ushr_imm(b, value, ch->shift);
          value = ch->type == UTIL_FORMAT_TYPE_SIGNED

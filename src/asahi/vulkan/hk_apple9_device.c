@@ -120,6 +120,8 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(KHR_workgroup_memory_explicit_layout);
    KEEP(KHR_swapchain_mutable_format);
    KEEP(EXT_image_robustness);
+   KEEP(EXT_robustness2);
+   KEEP(KHR_robustness2);
    KEEP(EXT_custom_border_color);
    KEEP(EXT_provoking_vertex);
    KEEP(EXT_shader_viewport_index_layer);
@@ -239,6 +241,9 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(workgroupMemoryExplicitLayout8BitAccess);
    KEEP(workgroupMemoryExplicitLayout16BitAccess);
    KEEP(robustImageAccess);
+   KEEP(robustBufferAccess2);
+   KEEP(robustImageAccess2);
+   KEEP(nullDescriptor);
    KEEP(colorWriteEnable);
    KEEP(extendedDynamicState2LogicOp);
    KEEP(extendedDynamicState3DepthClampEnable);

@@ -442,7 +442,8 @@ struct agx_apple9_texture_info {
     * formats are read as single components with a swizzle of 3 bits each. */
    uint32_t is_rgb32;
    uint32_t swizzle;
-   uint32_t pad;
+   /* Components that read one instead of zero outside of the texture. */
+   uint32_t outside_ones;
 };
 
 struct agx_apple9_sysvals {

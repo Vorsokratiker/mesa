@@ -570,6 +570,8 @@ init_apple9_texture(struct hk_image_view *view)
                        : view->vk.layer_count,
       .levels = view->vk.level_count,
       .samples = MAX2(layout->sample_count_sa, 1),
+      .outside_ones = hk_apple9_outside_ones(format_for_plane(view, 0),
+                                             &view->vk.swizzle),
    };
 }
 

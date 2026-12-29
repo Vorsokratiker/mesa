@@ -69,6 +69,10 @@ bool agx_compile_apple9_fragment(nir_shader *nir,
 #define AGX_APPLE9_SAMPLER_BIAS_COUNT 32
 #define AGX_APPLE9_TEXTURE_INFO_OFFSET (16 + AGX_APPLE9_SAMPLER_BIAS_COUNT * sizeof(float))
 #define AGX_APPLE9_TEXTURE_INFO_STRIDE 32
+/* What a texel fetch outside of the texture returns; float or integer. */
+struct nir_builder;
+nir_def *agx_nir_apple9_outside_texel(struct nir_builder *b, unsigned texture,
+                                      bool floating);
 #define AGX_APPLE9_POINT_SIZE_OFFSET (AGX_APPLE9_TEXTURE_INFO_OFFSET + 32 * AGX_APPLE9_TEXTURE_INFO_STRIDE)
 #define AGX_APPLE9_POLYGON_STIPPLE_OFFSET (AGX_APPLE9_POINT_SIZE_OFFSET + 16)
 #define AGX_APPLE9_GRAPHICS_SYSVAL_SIZE (AGX_APPLE9_POLYGON_STIPPLE_OFFSET + 32 * 4)
@@ -241,6 +245,8 @@ agx_apple9_block_export_format(enum pipe_format format)
 enum agx_apple9_sampler_flags {
    AGX_APPLE9_CUSTOM_BORDER = 1 << 0,
    AGX_APPLE9_CLAMP_SHADOW_REFERENCE = 1 << 1,
+   /* No texture is bound: everything reads zero. */
+   AGX_APPLE9_NULL_TEXTURE = 1 << 2,
 };
 
 struct agx_apple9_sampler_key {
@@ -323,6 +329,10 @@ struct agx_apple9_vertex_layout {
    /* UBO containing first vertex/base vertex and base instance, respectively.
     * It may point into an indirect descriptor written by the GPU. */
    uint16_t draw_params_ubo;
+   /* For robust access: a UBO with the number of elements of each attribute, as
+    * 32-bit words from count_offset on. Others read zero. */
+   bool check_elements;
+   uint16_t count_ubo, count_offset;
    bool clip_halfz;      /* Convert GL [-w,w] depth to hardware [0,w]. */
    uint8_t clip_distance_enable;
    bool capture_xfb;

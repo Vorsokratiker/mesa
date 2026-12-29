@@ -266,6 +266,19 @@ add_position(nir_shader *nir)
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+static bool
+lower_null_texture(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct agx_apple9_sampler_key *keys = data;
+   if (tex->texture_index >= 32 ||
+       !(keys[tex->texture_index].flags & AGX_APPLE9_NULL_TEXTURE))
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def_replace(&tex->def, nir_imm_zero(b, tex->def.num_components,
+                                           tex->def.bit_size));
+   return true;
+}
+
 /* Takes ownership of nir. */
 static VkResult
 compile_variant(struct hk_device *dev, nir_shader *nir,
@@ -288,12 +301,14 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
       add_position(nir);
    if (fs && fs->own_z)
       store_own_z(nir);
-   bool ok = agx_nir_lower_apple9_sampler_state(
-      nir,
+   const struct agx_apple9_sampler_key *samplers =
       fs   ? fs->samplers
       : vs ? vs->samplers
-           : ((const struct compute_key *)key)->samplers,
-      &mapping, &reason);
+           : ((const struct compute_key *)key)->samplers;
+   NIR_PASS(_, nir, nir_shader_tex_pass, lower_null_texture,
+            nir_metadata_control_flow, (void *)samplers);
+   bool ok =
+      agx_nir_lower_apple9_sampler_state(nir, samplers, &mapping, &reason);
 
    if (!ok) {
       /* reported below */
@@ -1032,6 +1047,9 @@ static const char *
 fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
                 const struct hk_shader *fs, struct vertex_key *key)
 {
+   const struct vk_features *features =
+      &hk_cmd_buffer_device(cmd)->vk.enabled_features;
+   struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
    struct agx_apple9_vertex_layout *layout = &key->layout;
@@ -1048,6 +1066,13 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
    }
    layout->outputs_linear |=
       BITFIELD64_RANGE(VARYING_SLOT_CULL_PRIMITIVE, 2);
+
+   layout->check_elements =
+      features->robustBufferAccess || features->nullDescriptor;
+   if (layout->check_elements) {
+      layout->count_ubo = HK_APPLE9_ROOT_BINDING;
+      layout->count_offset = hk_root_descriptor_offset(draw.attrib_clamps);
+   }
 
    unsigned slot = 0;
    u_foreach_bit(a, vs->info.vs.attribs_read) {
@@ -1074,6 +1099,22 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
          /* All instances read the element of the first one. */
          if (!layout->divisor[slot])
             layout->divisor[slot] = UINT32_MAX;
+      }
+
+      if (layout->check_elements) {
+         const uint64_t range =
+            cmd->state.gfx.vb[binding].addr ? cmd->state.gfx.vb[binding].range : 0;
+         const uint64_t end = (uint64_t)dyn->vi->attributes[a].offset +
+                              util_format_get_blocksize(format);
+         const uint32_t stride = layout->stride[slot];
+         const uint32_t count = range < end ? 0
+                                : !stride   ? UINT32_MAX
+                                            : MIN2((range - end) / stride + 1,
+                                                   UINT32_MAX);
+         if (desc->root.draw.attrib_clamps[slot] != count) {
+            desc->root.draw.attrib_clamps[slot] = count;
+            desc->root_dirty = true;
+         }
       }
       slot++;
    }
@@ -1136,8 +1177,9 @@ read_descriptors(const struct hk_descriptor_state *desc,
       struct hk_apple9_image_descriptor d;
       memcpy(&d, data + offset, sizeof(d));
       if (is_sampler) {
+         /* Only a shader that does not use it may leave it out. */
          if (!d.sampler)
-            return "missing sampler";
+            continue;
          out->samplers[slot] = d.sampler;
          const struct agx_apple9_sampler_key *state = &d.sampler->apple9_key;
          /* The flags of a texture share the word. */
@@ -1152,8 +1194,10 @@ read_descriptors(const struct hk_descriptor_state *desc,
             out->buffers[slot] = d.buffer;
             continue;
          }
-         if (!d.view)
-            return "missing image";
+         if (!d.view) {
+            keys[slot].flags |= AGX_APPLE9_NULL_TEXTURE;
+            continue;
+         }
          out->views[slot] = d.view;
          if (bindings->textures[slot].input)
             out->inputs |= BITFIELD_BIT(slot);
@@ -1217,6 +1261,10 @@ bind_textures(struct hk_cmd_buffer *cmd, const struct agx_apple9_render_stage *r
       const bool white = rs->texture_mapping.white_samplers & BITFIELD_BIT(i);
       const struct hk_sampler *sampler =
          textures->samplers[white ? rs->texture_mapping.samplers[i] : i];
+      if (!sampler) {
+         agx_apple9_pack_sampler(table[count++], &fetch_sampler);
+         continue;
+      }
       memcpy(table[count++],
              white ? sampler->apple9_white : sampler->apple9_record,
              AGX_APPLE9_SAMPLER_TABLE_STRIDE);
@@ -1279,8 +1327,11 @@ upload_sysvals(struct hk_cmd_buffer *cmd, const struct stage_textures *textures)
    for (unsigned i = 0; i < ARRAY_SIZE(textures->views); ++i) {
       if (textures->views[i])
          out->textures[i] = textures->views[i]->apple9_info;
-      else if (textures->buffers[i])
+      else if (textures->buffers[i]) {
          out->textures[i].width = textures->buffers[i]->vk.elements;
+         out->textures[i].outside_ones = hk_apple9_outside_ones(
+            hk_format_to_pipe_format(textures->buffers[i]->vk.format), NULL);
+      }
       if (textures->samplers[i])
          out->sampler_bias[i] = textures->samplers[i]->apple9_key.lod_bias;
    }
@@ -1738,7 +1789,10 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       const unsigned size = agx_index_size_to_B(index->size);
       const uint64_t start = indirect ? 0 : (uint64_t)draw.start * size;
       if (start >= index->buffer.range) {
-         unsupported(cmd, "indices outside the index buffer");
+         /* Every index reads zero, which covers nothing but a point. */
+         if (object == AGX_OBJECT_TYPE_POINT_SPRITE_UV01 ||
+             vs->info.writes_memory)
+            unsupported(cmd, "indices outside the index buffer");
          return;
       }
       pipeline.index_size = size;
