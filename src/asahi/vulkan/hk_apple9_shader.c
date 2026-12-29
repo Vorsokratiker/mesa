@@ -319,30 +319,23 @@ hk_apple9_lower_textures(nir_shader *nir, struct hk_apple9_bindings *bindings,
             nir_metadata_control_flow, &ctx);
 }
 
-/* Renders have one layer for now, so that a layer is 0 or undefined. */
+/* The layer of a fragment is that of the tile, whatever the vertex shader
+ * calls it. The compiler routes the vertex output to the rasterizer. */
 static bool
 lower_layer(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    b->cursor = nir_before_instr(&intr->instr);
    switch (intr->intrinsic) {
-   case nir_intrinsic_store_output:
-      if (b->shader->info.stage != MESA_SHADER_VERTEX ||
-          nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_LAYER)
-         return false;
-      nir_instr_remove(&intr->instr);
-      return true;
    case nir_intrinsic_load_input:
       if (b->shader->info.stage != MESA_SHADER_FRAGMENT ||
           nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_LAYER)
          return false;
       break;
-   case nir_intrinsic_load_layer_id:
-      break;
    default:
       return false;
    }
-   nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components,
-                                            intr->def.bit_size));
+   nir_def_replace(&intr->def,
+                   nir_u2uN(b, nir_load_layer_id(b), intr->def.bit_size));
    return true;
 }
 

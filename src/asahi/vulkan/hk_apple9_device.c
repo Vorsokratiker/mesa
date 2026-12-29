@@ -21,7 +21,8 @@ hk_apple9_device_allowed(const struct agx_device *dev)
 /* Each entry below is either plain runtime code or backed by a test. */
 
 void
-hk_apple9_limit_extensions(struct vk_device_extension_table *ext)
+hk_apple9_limit_extensions(const struct agx_device *dev,
+                           struct vk_device_extension_table *ext)
 {
    const struct vk_device_extension_table all = *ext;
    *ext = (struct vk_device_extension_table){0};
@@ -56,11 +57,15 @@ hk_apple9_limit_extensions(struct vk_device_extension_table *ext)
    KEEP(EXT_physical_device_drm);
    KEEP(EXT_scalar_block_layout);
    KEEP(EXT_vertex_attribute_divisor);
+   /* A view is a layer. Older kernels take renders with one layer. */
+   if (dev->params.render_max_layers > 1)
+      KEEP(KHR_multiview);
 #undef KEEP
 }
 
 void
-hk_apple9_limit_features(struct vk_features *features)
+hk_apple9_limit_features(const struct agx_device *dev,
+                         struct vk_features *features)
 {
    const struct vk_features all = *features;
    *features = (struct vk_features){0};
@@ -95,6 +100,8 @@ hk_apple9_limit_features(struct vk_features *features)
    KEEP(timelineSemaphore);
    KEEP(uniformBufferStandardLayout);
    KEEP(vertexAttributeInstanceRateDivisor);
+   if (dev->params.render_max_layers > 1)
+      KEEP(multiview);
 #undef KEEP
 }
 

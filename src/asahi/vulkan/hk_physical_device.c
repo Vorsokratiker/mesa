@@ -1274,13 +1274,13 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(instance, &supported_extensions);
    if (apple9)
-      hk_apple9_limit_extensions(&supported_extensions);
+      hk_apple9_limit_extensions(&pdev->dev, &supported_extensions);
 
    struct vk_features supported_features;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
                           &supported_features);
    if (apple9)
-      hk_apple9_limit_features(&supported_features);
+      hk_apple9_limit_features(&pdev->dev, &supported_features);
 
    struct vk_properties properties;
    hk_get_device_properties(&pdev->dev, instance, &properties);

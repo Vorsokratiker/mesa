@@ -574,15 +574,15 @@ view_image(const struct hk_image_view *view)
    return container_of(view->vk.image, struct hk_image, vk);
 }
 
-/* One layer of one level of the given size. */
+/* One level of the given size, with enough layers for the render. */
 static bool
 target_view(const struct hk_image_view *view, unsigned plane, unsigned width,
-            unsigned height, unsigned samples)
+            unsigned height, unsigned layers, unsigned samples)
 {
    const struct vk_image *image = view->vk.image;
    const struct ail_layout *layout = &view_image(view)->planes[plane].layout;
    const unsigned level = view->vk.base_mip_level;
-   return image->samples == samples && view->vk.layer_count == 1 &&
+   return image->samples == samples && view->vk.layer_count >= layers &&
           !layout->compressed &&
           (layout->tiling == AIL_TILING_GPU ||
            (image->mip_levels == 1 && image->array_layers == 1)) &&
@@ -600,10 +600,12 @@ stencil_plane(const struct hk_image_view *view)
 
 static bool
 zs_view(const struct hk_image_view *view, unsigned plane, unsigned width,
-        unsigned height, unsigned samples)
+        unsigned height, unsigned layers, unsigned samples)
 {
    const struct ail_layout *layout = &view_image(view)->planes[plane].layout;
-   return target_view(view, plane, width, height, samples) &&
+   /* The hardware counts the distance of the layers in pages. */
+   return target_view(view, plane, width, height, layers, samples) &&
+          (layers == 1 || layout->page_aligned_layers) &&
           view->vk.base_mip_level == 0 && layout->tiling == AIL_TILING_GPU;
 }
 
@@ -644,6 +646,7 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
    /* Without a target there is one that is never written. */
    const unsigned count = MAX2(render->color_att_count, 1);
    const unsigned width = render->cr.width, height = render->cr.height;
+   const unsigned layers = render->cr.layers;
 
    /* Without attachments, only a sample count of 1 is supported. */
    const unsigned samples = MAX2(render->tilebuffer.nr_samples, 1);
@@ -660,10 +663,9 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
    }
    /* A resumed render gets its first control stream from the first draw, and
     * that one loads all targets. */
-   if (render->view_mask || render->layer_count != 1) {
-      unsupported(cmd, "layered and multiview renders are not supported on "
-                       "G15 yet (%u layers)",
-                  render->layer_count);
+   if (layers != 1 &&
+       layers > hk_cmd_buffer_device(cmd)->dev.params.render_max_layers) {
+      unsupported(cmd, "the kernel takes no render with %u layers", layers);
       return false;
    }
 
@@ -671,6 +673,7 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
    memset(&tile, 0, sizeof(tile));
    tile.samples = samples;
    tile.count = count;
+   tile.layered = layers > 1;
    struct agx_apple9_tile_constants constants;
    memset(&constants, 0, sizeof(constants));
    uint8_t source[HK_MAX_RTS][AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
@@ -684,7 +687,7 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       const struct ail_layout *layout = &view_image(view)->planes[0].layout;
       const enum pipe_format format = hk_format_to_pipe_format(view->vk.format);
       const bool linear = layout->tiling == AIL_TILING_LINEAR;
-      if (view->plane_count != 1 || !target_view(view, 0, width, height, samples) ||
+      if (view->plane_count != 1 || !target_view(view, 0, width, height, layers, samples) ||
           !agx_g15_graphics_target_supported(
              width, height, 1, samples, 0, 0, 0,
              linear ? layout->linear_stride_B : 0,
@@ -700,6 +703,8 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       constants.params[rt].level = level;
       tile.formats[rt] = format;
       tile.mask |= BITFIELD_BIT(rt);
+      if (tile.layered)
+         tile.array_mask |= BITFIELD_BIT(rt);
       if (color->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
          clear_mask |= BITFIELD_BIT(rt);
          agx_apple9_pack_tile_clear(constants.clear[rt], format,
@@ -707,17 +712,20 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       }
 
       const struct agx_apple9_texture texture = {
-         .header = &view->planes[0].background,
+         .header = tile.layered ? &view->planes[0].layered_background
+                                : &view->planes[0].background,
          .address = hk_image_base_address(view_image(view), 0) +
                     ail_get_layer_offset_B(layout, view->vk.base_array_layer),
          .linear_stride_B = linear ? layout->linear_stride_B : 0,
+         .layers = layers,
          .page_aligned_layers = layout->page_aligned_layers,
          .samples = samples,
          .mipmapped = layout->levels > 1,
          .last_level = layout->levels - 1,
       };
       const struct agx_apple9_image image = {
-         .header = &view->planes[0].eot,
+         .header = tile.layered ? &view->planes[0].layered_eot
+                                : &view->planes[0].eot,
          .address = texture.address,
          /* The records keep the whole mip tree and select the level. */
          .width = layout->width_px,
@@ -725,7 +733,8 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
          .level = level,
          .last_level = texture.last_level,
          .linear_stride_B = texture.linear_stride_B,
-         .layers = 1,
+         .layered = tile.layered,
+         .layers = layers,
          .page_aligned_layers = layout->page_aligned_layers,
          .packed_tile_format =
             agx_apple9_color_is_packed(agx_apple9_color_tile_format(format)),
@@ -744,14 +753,15 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
    const struct hk_image_view *stencil = render->stencil_att.iview;
    if (z) {
       const enum pipe_format format = view_image(z)->planes[0].layout.format;
-      if (!zs_view(z, 0, width, height, samples) ||
+      if (!zs_view(z, 0, width, height, layers, samples) ||
           (format != PIPE_FORMAT_Z32_FLOAT && format != PIPE_FORMAT_Z16_UNORM)) {
          unsupported(cmd, "depth buffer cannot be used on G15 yet");
          return false;
       }
    }
    if (stencil &&
-       !zs_view(stencil, stencil_plane(stencil), width, height, samples)) {
+       !zs_view(stencil, stencil_plane(stencil), width, height, layers,
+                samples)) {
       unsupported(cmd, "stencil buffer cannot be used on G15 yet");
       return false;
    }
@@ -1578,7 +1588,7 @@ hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
    c->ppp_ctrl = 0x202;
    c->width_px = cs->cr.width;
    c->height_px = cs->cr.height;
-   c->layers = 1;
+   c->layers = cs->cr.layers;
    c->isp_bgobjvals = cs->cr.isp_bgobjvals;
 
    *att_count = 0;

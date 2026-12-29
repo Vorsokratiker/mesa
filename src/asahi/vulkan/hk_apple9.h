@@ -66,8 +66,10 @@ hk_is_apple9(const struct agx_device *dev)
 bool hk_apple9_device_allowed(const struct agx_device *dev);
 
 /* Reduce what the older generations support to what is proven on Apple9. */
-void hk_apple9_limit_extensions(struct vk_device_extension_table *ext);
-void hk_apple9_limit_features(struct vk_features *features);
+void hk_apple9_limit_extensions(const struct agx_device *dev,
+                                struct vk_device_extension_table *ext);
+void hk_apple9_limit_features(const struct agx_device *dev,
+                              struct vk_features *features);
 void hk_apple9_limit_properties(struct vk_properties *properties);
 
 /* Replaces agx_preprocess_nir, whose output is specific to the older ISA. */

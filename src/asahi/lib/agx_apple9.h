@@ -298,6 +298,11 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
       t.reads_point_coord = false;
    }
 
+   /* The layer written by the vertex shader: only the Vulkan driver has
+    * renders with layers, and only if the kernel takes them. */
+   if (!fragment)
+      t.writes_layer_viewport = false;
+
    /* Register spills: as in compute, the frame sizes in the launch record are
     * all it takes. ASAHI_G15_GRAPHICS_SCRATCH=0 turns them off. */
    const char *scratch = AGX_ENV("ASAHI_G15_GRAPHICS_SCRATCH");

@@ -3522,7 +3522,8 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
    draw_.index_size = cmd->state.gfx.index.size;
 
    if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
-      hk_apple9_draw(cmd, draw_id, draw_);
+      hk_foreach_view(cmd)
+         hk_apple9_draw(cmd, draw_id, draw_);
       return;
    }
 

@@ -62,6 +62,7 @@ static const struct drm_asahi_params_global params = {
    .usc_window_end = 0x10100000000ull,
    .render_context_start = 0x1004000000ull,
    .render_context_end = 0x1100000000ull,
+   .render_max_layers = 2048,
 };
 
 struct binding {
@@ -484,7 +485,8 @@ check_vdm(uint64_t at, unsigned *draws)
 static bool
 zs_in_attachment(const struct drm_asahi_attachment *att, unsigned count,
                  uint64_t base, unsigned width, unsigned height,
-                 unsigned samples, unsigned cpp)
+                 unsigned samples, unsigned cpp, unsigned layers,
+                 uint32_t stride)
 {
    /* g15_zs_page_px */
    unsigned bytes = cpp * samples;
@@ -495,6 +497,12 @@ zs_in_attachment(const struct drm_asahi_attachment *att, unsigned count,
    if (width < pw && height < ph)
       size = MIN2(size, (uint64_t)util_next_power_of_two(width) *
                            util_next_power_of_two(height) * bytes);
+   if (layers > 1) {
+      const uint64_t layer = ((uint64_t)(stride >> 14) + 1) << 14;
+      if ((stride & 0x3fff) != 1 || size > layer)
+         return false;
+      size += layer * (layers - 1);
+   }
    for (unsigned i = 0; i < count; ++i) {
       if (base >= att[i].pointer &&
           base + size <= att[i].pointer + att[i].size)
@@ -535,7 +543,8 @@ check_render(const struct drm_asahi_cmd_render *c,
       REJECT("render with helpers, samplers, timestamps or compressed depth");
 
    if (!c->width_px || c->width_px > MAX_DIM || !c->height_px ||
-       c->height_px > MAX_DIM || c->layers != 1)
+       c->height_px > MAX_DIM || !c->layers ||
+       c->layers > params.render_max_layers)
       REJECT("render size %ux%ux%u", c->width_px, c->height_px, c->layers);
 
    const bool tile_ok =
@@ -576,12 +585,14 @@ check_render(const struct drm_asahi_cmd_render *c,
       if (format != 0 && format != 2)
          REJECT("depth format %u", format);
       if (!zs_in_attachment(att, att_count, c->depth.base, c->width_px,
-                            c->height_px, MAX2(c->samples, 1), format ? 2 : 4))
+                            c->height_px, MAX2(c->samples, 1), format ? 2 : 4,
+                            c->layers, c->depth.stride))
          REJECT("depth buffer is not in an attachment");
    }
    if (c->stencil.base &&
        !zs_in_attachment(att, att_count, c->stencil.base, c->width_px,
-                         c->height_px, MAX2(c->samples, 1), 1))
+                         c->height_px, MAX2(c->samples, 1), 1, c->layers,
+                         c->stencil.stride))
       REJECT("stencil buffer is not in an attachment");
 
    int ret;

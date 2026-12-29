@@ -207,6 +207,16 @@ struct drm_asahi_params_global {
 
 	/** @render_context_end: End (exclusive) of the VDM/PPP window, or 0. */
 	__u64 render_context_end;
+
+	/**
+	 * @render_max_layers: Most layers of a G15 render command, or 0 if the
+	 * kernel takes only one. Not a feature bit: G15 userspace before this
+	 * field wants exactly the feature bits it knows.
+	 */
+	__u32 render_max_layers;
+
+	/** @pad: MBZ */
+	__u32 pad;
 };
 
 /**
