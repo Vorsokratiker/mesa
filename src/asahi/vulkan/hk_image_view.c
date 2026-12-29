@@ -529,21 +529,26 @@ init_apple9_texture(struct hk_image_view *view)
    const bool volume = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D;
    const bool array = hk_image_view_type_is_array(view->vk.view_type);
    const unsigned level = view->vk.base_mip_level;
+   /* An uncompressed view of a compressed image is a texture of its own, the
+    * size of the level in blocks. */
+   const struct hk_3d denom = view_denominator(view);
+   const bool blocks = denom.x > 1;
 
    struct agx_apple9_texture texture = {
       .header = &view->planes[0].sampled,
       .address =
          hk_image_base_address(image, plane) +
-         (volume ? 0 : ail_get_layer_offset_B(layout, view->vk.base_array_layer)),
+         (volume ? 0 : ail_get_layer_offset_B(layout, view->vk.base_array_layer)) +
+         (blocks ? ail_get_level_offset_B(layout, level) : 0),
       .linear_stride_B = linear ? layout->linear_stride_B : 0,
       .layers = volume  ? layout->depth_px
                 : array ? view->vk.layer_count
                         : 0,
       .page_aligned_layers = layout->page_aligned_layers,
       .samples = layout->sample_count_sa,
-      .mipmapped = layout->levels > 1,
-      .first_level = level,
-      .last_level = level + view->vk.level_count - 1,
+      .mipmapped = layout->levels > 1 && !blocks,
+      .first_level = blocks ? 0 : level,
+      .last_level = blocks ? 0 : level + view->vk.level_count - 1,
       .srgb = util_format_is_srgb(format_for_plane(view, 0)),
    };
    agx_apple9_pack_texture(view->apple9_texture, &texture);
@@ -556,8 +561,8 @@ init_apple9_texture(struct hk_image_view *view)
    }
 
    view->apple9_info = (struct agx_apple9_texture_info){
-      .width = u_minify(layout->width_px, level),
-      .height = u_minify(layout->height_px, level),
+      .width = DIV_ROUND_UP(u_minify(layout->width_px, level), denom.x),
+      .height = DIV_ROUND_UP(u_minify(layout->height_px, level), denom.y),
       .depth =
          volume ? u_minify(layout->depth_px, level) : view->vk.layer_count,
       .levels = view->vk.level_count,

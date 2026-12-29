@@ -93,6 +93,9 @@ hk_apple9_fill_storage_image(struct hk_apple9_storage_image *out,
    const struct ail_layout *layout = &image->planes[plane].layout;
    const unsigned level = view->vk.base_mip_level;
    const bool volume = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D;
+   /* Uncompressed views of compressed images count blocks. */
+   const unsigned bw = util_format_get_blockwidth(layout->format);
+   const unsigned bh = util_format_get_blockheight(layout->format);
 
    assert(!layout->compressed);
    *out = (struct hk_apple9_storage_image){
@@ -102,8 +105,8 @@ hk_apple9_fill_storage_image(struct hk_apple9_storage_image *out,
                               layout->layer_stride_B) +
                  layout->level_offsets_B[level],
       .layer_stride_B = layout->layer_stride_B,
-      .size = {u_minify(layout->width_px, level),
-               u_minify(layout->height_px, level),
+      .size = {DIV_ROUND_UP(u_minify(layout->width_px, level), bw),
+               DIV_ROUND_UP(u_minify(layout->height_px, level), bh),
                volume ? u_minify(layout->depth_px, level)
                       : view->vk.layer_count},
    };

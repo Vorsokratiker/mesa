@@ -162,6 +162,10 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->uses_heap = false;
 
    memset(&cmd->state, 0, sizeof(cmd->state));
+
+   /* These point into the memory that was just given back. */
+   memset(cmd->apple9_tables, 0, sizeof(cmd->apple9_tables));
+   cmd->apple9_has_previous = false;
 }
 
 const struct vk_command_buffer_ops hk_cmd_buffer_ops = {
