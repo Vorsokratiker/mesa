@@ -4137,16 +4137,12 @@ agx_apple9_launch_compute(struct agx_batch *batch, struct agx_grid grid,
       abort();
    }
    bool indirect_local = grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL;
-   unsigned size = indirect_local ? AGX_APPLE9_COMPUTE_INDIRECT_LOCAL_CDM_RECORD_SIZE
-                   : indirect ? AGX_APPLE9_COMPUTE_INDIRECT_CDM_RECORD_SIZE
-                              : AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE;
-   agx_ensure_cmdbuf_has_space(batch, &batch->cdm, size + 4);
-   bool ok = indirect
-      ? agx_apple9_emit_indirect_dispatch(batch->cdm.current, launch, grid.ptr,
-                                         geometry.local, indirect_local, profile)
-      : agx_apple9_emit_direct_dispatch(batch->cdm.current, launch,
-                                        geometry.threads, geometry.local, profile);
-   if (!ok)
+   agx_ensure_cmdbuf_has_space(
+      batch, &batch->cdm,
+      agx_apple9_dispatch_size(&geometry, indirect_local) + 4);
+   size_t size = agx_apple9_emit_dispatch(batch->cdm.current, launch, &geometry,
+                                          grid.ptr, indirect_local, profile);
+   if (!size)
       abort();
    batch->cdm.current += size;
    agx_batch_add_bo(batch, bo);
@@ -6244,44 +6240,39 @@ agx_apple9_upload_graphics_sysvals(
    struct agx_context *ctx = batch->ctx;
    struct agx_ptr sysvals = agx_pool_alloc_aligned(
       &batch->pool, AGX_APPLE9_GRAPHICS_SYSVAL_SIZE, 16);
-   memcpy(sysvals.cpu, ctx->blend_color.color, 16);
+   struct agx_apple9_sysvals *out = sysvals.cpu;
+   memcpy(out->blend_constant, ctx->blend_color.color, 16);
    /* Compute texture operations share this table without raster state. */
-   float point_size = !ctx->rast || ctx->rast->base.point_size_per_vertex
-                         ? 0.0f : ctx->rast->base.point_size;
-   memcpy((uint8_t *)sysvals.cpu + AGX_APPLE9_POINT_SIZE_OFFSET,
-           &point_size, sizeof(point_size));
-   memcpy((uint8_t *)sysvals.cpu + AGX_APPLE9_POLYGON_STIPPLE_OFFSET,
-          ctx->poly_stipple, sizeof(ctx->poly_stipple));
-   float *bias = (float *)((uint8_t *)sysvals.cpu +
-                          AGX_APPLE9_SAMPLER_BIAS_OFFSET);
+   out->point_size = !ctx->rast || ctx->rast->base.point_size_per_vertex
+                        ? 0.0f : ctx->rast->base.point_size;
+   memcpy(out->polygon_stipple, ctx->poly_stipple, sizeof(ctx->poly_stipple));
    for (unsigned i = 0; i < AGX_APPLE9_SAMPLER_BIAS_COUNT; ++i) {
       unsigned api = mapping->samplers[i];
       struct agx_sampler_state *sampler = stage->samplers[api];
-      bias[i] = sampler ? CLAMP(sampler->base.lod_bias, -16.f, 16.f) : 0;
+      out->sampler_bias[i] = sampler ? CLAMP(sampler->base.lod_bias, -16.f, 16.f) : 0;
    }
    for (unsigned i = 0; i < 32; ++i) {
-      uint32_t *info = (uint32_t *)((uint8_t *)sysvals.cpu +
-         AGX_APPLE9_TEXTURE_INFO_OFFSET + i * AGX_APPLE9_TEXTURE_INFO_STRIDE);
-      memset(info, 0, AGX_APPLE9_TEXTURE_INFO_STRIDE);
+      struct agx_apple9_texture_info *info = &out->textures[i];
+      memset(info, 0, sizeof(*info));
       struct agx_sampler_view *view = stage->textures[i];
       if (!view)
          continue;
       struct pipe_resource *texture = &view->rsrc->base;
       if (view->base.target == PIPE_BUFFER) {
-         info[0] = agx_texture_buffer_size_el(view->format, view->base.u.buf.size);
-         info[5] = agx_apple9_texture_is_rgb32(view->format);
-         info[6] = view->base.swizzle_r | (view->base.swizzle_g << 3) |
-                   (view->base.swizzle_b << 6) | (view->base.swizzle_a << 9);
+         info->width = agx_texture_buffer_size_el(view->format, view->base.u.buf.size);
+         info->is_rgb32 = agx_apple9_texture_is_rgb32(view->format);
+         info->swizzle = view->base.swizzle_r | (view->base.swizzle_g << 3) |
+                         (view->base.swizzle_b << 6) | (view->base.swizzle_a << 9);
          continue;
       }
       unsigned level = view->base.u.tex.first_level;
-      info[0] = u_minify(texture->width0, level);
-      info[1] = u_minify(texture->height0, level);
-      info[2] = view->base.target == PIPE_TEXTURE_3D
+      info->width = u_minify(texture->width0, level);
+      info->height = u_minify(texture->height0, level);
+      info->depth = view->base.target == PIPE_TEXTURE_3D
          ? u_minify(texture->depth0, level)
          : view->base.u.tex.last_layer - view->base.u.tex.first_layer + 1;
-      info[3] = view->base.u.tex.last_level - level + 1;
-      info[4] = MAX2(texture->nr_samples, 1);
+      info->levels = view->base.u.tex.last_level - level + 1;
+      info->samples = MAX2(texture->nr_samples, 1);
    }
    return sysvals.gpu;
 }
@@ -7369,21 +7360,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
             }
             record->buffers[stage][slot] = address;
          }
-         bool reuse =
-            previous && previous->buffer_count[stage] == rs->resource_count;
-         for (unsigned slot = 0; reuse && slot < rs->resource_count; slot++)
-            reuse =
-               previous->buffers[stage][slot] == record->buffers[stage][slot];
-         uint64_t address =
-            reuse ? (stage ? previous->fragment_table : previous->vertex_table)
-            : rs->resource_count ? agx_pool_upload_aligned(
-                                      &batch->pool, record->buffers[stage],
-                                      rs->resource_count * sizeof(uint64_t), 64)
-                                 : 0;
-         if (stage)
-            record->fragment_table = address;
-         else
-            record->vertex_table = address;
+         agx_apple9_upload_buffer_table(&batch->pool, record, previous, stage);
       }
       for (unsigned stage = 0; stage < 2; ++stage) {
          const struct agx_apple9_render_stage *rs =
@@ -7993,20 +7970,12 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          abort();
       }
 
-      const unsigned cdm_record_size =
-         is_indirect ? AGX_APPLE9_COMPUTE_INDIRECT_CDM_RECORD_SIZE
-                     : AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE;
-      assert(batch->cdm.current + cdm_record_size + 4 <= batch->cdm.end);
-      bool cdm_built =
-         is_indirect
-            ? agx_apple9_emit_indirect_dispatch(
-                 batch->cdm.current, launch_address, indirect,
-                 geometry.local, false, &cs->apple9_compute_profile)
-            : agx_apple9_emit_direct_dispatch(
-                 batch->cdm.current, launch_address,
-                 geometry.threads, geometry.local,
-                 &cs->apple9_compute_profile);
-      if (!cdm_built) {
+      assert(batch->cdm.current + agx_apple9_dispatch_size(&geometry, false) +
+                4 <= batch->cdm.end);
+      size_t cdm_record_size = agx_apple9_emit_dispatch(
+         batch->cdm.current, launch_address, &geometry, indirect, false,
+         &cs->apple9_compute_profile);
+      if (!cdm_record_size) {
          fprintf(stderr, "Apple9 dispatch encoding failed\n");
          return;
       }

@@ -7,6 +7,7 @@
 #define AGX_APPLE9_H
 
 #include "asahi/lib/agx_env.h"
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -332,6 +333,51 @@ struct agx_apple9_uniform_draw {
 
 void agx_apple9_initialize_entries(struct agx_device *dev);
 
+/* Contents of the private buffer at AGX_APPLE9_GRAPHICS_SYSVAL_BINDING, for
+ * graphics and compute. The compiler reads it at the offsets it defines. */
+struct agx_apple9_texture_info {
+   uint32_t width, height;
+   /* 3D depth, or layer count of the view. */
+   uint32_t depth;
+   uint32_t levels;
+   uint32_t samples;
+   /* Texel buffers only: width counts texels, and three-component 32-bit
+    * formats are read as single components with a swizzle of 3 bits each. */
+   uint32_t is_rgb32;
+   uint32_t swizzle;
+   uint32_t pad;
+};
+
+struct agx_apple9_sysvals {
+   float blend_constant[4];
+   float sampler_bias[AGX_APPLE9_SAMPLER_BIAS_COUNT];
+   struct agx_apple9_texture_info textures[32];
+   /* Zero if the vertex shader writes the point size. */
+   float point_size;
+   uint32_t pad[3];
+   uint32_t polygon_stipple[32];
+};
+
+static_assert(offsetof(struct agx_apple9_sysvals, sampler_bias) ==
+                 AGX_APPLE9_SAMPLER_BIAS_OFFSET, "compiler layout");
+static_assert(offsetof(struct agx_apple9_sysvals, textures) ==
+                 AGX_APPLE9_TEXTURE_INFO_OFFSET, "compiler layout");
+static_assert(sizeof(struct agx_apple9_texture_info) ==
+                 AGX_APPLE9_TEXTURE_INFO_STRIDE, "compiler layout");
+static_assert(offsetof(struct agx_apple9_sysvals, point_size) ==
+                 AGX_APPLE9_POINT_SIZE_OFFSET, "compiler layout");
+static_assert(offsetof(struct agx_apple9_sysvals, polygon_stipple) ==
+                 AGX_APPLE9_POLYGON_STIPPLE_OFFSET, "compiler layout");
+static_assert(sizeof(struct agx_apple9_sysvals) ==
+                 AGX_APPLE9_GRAPHICS_SYSVAL_SIZE, "compiler layout");
+
+/* Set the stage's table of buffer addresses (vertex = 0, fragment = 1) from
+ * draw->buffers, reusing the previous draw's table if the addresses match. */
+void agx_apple9_upload_buffer_table(struct agx_pool *pool,
+                                    struct agx_apple9_uniform_draw *draw,
+                                    const struct agx_apple9_uniform_draw *previous,
+                                    unsigned stage);
+
 bool agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
                              struct agx_pool *context_pool,
                              const struct agx_apple9_render_pipeline *pipeline,
@@ -420,6 +466,17 @@ bool agx_apple9_prepare_compute_dispatch(
    unsigned resource_count, uint64_t textures, uint64_t samplers,
    const struct agx_apple9_compute_geometry *geometry,
    uint64_t preamble_address, uint64_t *launch_address);
+
+/* Append one dispatch record for a launch prepared from the same geometry.
+ * indirect is the address of the indirect command; with indirect_local it
+ * holds thread counts and local sizes. Returns the size of the record, or
+ * zero if the state is invalid. Its last word is the barrier. */
+size_t agx_apple9_dispatch_size(const struct agx_apple9_compute_geometry *geometry,
+                                bool indirect_local);
+size_t agx_apple9_emit_dispatch(
+   void *out, uint64_t launch,
+   const struct agx_apple9_compute_geometry *geometry, uint64_t indirect,
+   bool indirect_local, const struct agx_apple9_compute_profile *profile);
 
 bool agx_apple9_emit_direct_dispatch(
    void *out, uint64_t launch, const uint32_t global[3],

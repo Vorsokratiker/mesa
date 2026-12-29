@@ -574,6 +574,50 @@ agx_apple9_emit_indirect_dispatch(
    return true;
 }
 
+size_t
+agx_apple9_dispatch_size(const struct agx_apple9_compute_geometry *geometry,
+                         bool indirect_local)
+{
+   if (geometry->mode == AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT)
+      return AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE;
+   return indirect_local ? AGX_APPLE9_COMPUTE_INDIRECT_LOCAL_CDM_RECORD_SIZE
+                         : AGX_APPLE9_COMPUTE_INDIRECT_CDM_RECORD_SIZE;
+}
+
+size_t
+agx_apple9_emit_dispatch(void *out, uint64_t launch,
+                         const struct agx_apple9_compute_geometry *geometry,
+                         uint64_t indirect, bool indirect_local,
+                         const struct agx_apple9_compute_profile *profile)
+{
+   bool ok = geometry->mode == AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT
+      ? agx_apple9_emit_direct_dispatch(out, launch, geometry->threads,
+                                        geometry->local, profile)
+      : agx_apple9_emit_indirect_dispatch(out, launch, indirect,
+                                          geometry->local, indirect_local,
+                                          profile);
+   return ok ? agx_apple9_dispatch_size(geometry, indirect_local) : 0;
+}
+
+void
+agx_apple9_upload_buffer_table(struct agx_pool *pool,
+                               struct agx_apple9_uniform_draw *draw,
+                               const struct agx_apple9_uniform_draw *previous,
+                               unsigned stage)
+{
+   const unsigned count = draw->buffer_count[stage];
+   const size_t size = count * sizeof(draw->buffers[stage][0]);
+   uint64_t *table = stage ? &draw->fragment_table : &draw->vertex_table;
+
+   if (previous && previous->buffer_count[stage] == count &&
+       !memcmp(previous->buffers[stage], draw->buffers[stage], size))
+      *table = stage ? previous->fragment_table : previous->vertex_table;
+   else
+      *table = count ? agx_pool_upload_aligned(pool, draw->buffers[stage],
+                                               size, 64)
+                     : 0;
+}
+
 void
 agx_apple9_pack_r32f_texture(void *out, uint64_t address, uint32_t width,
                              uint32_t height, uint32_t stride_B)
