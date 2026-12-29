@@ -70,11 +70,16 @@ struct binding {
    uint64_t addr, range;
    uint64_t mem; /* offset in shim_device.mem_fd */
    uint32_t flags;
+   uint32_t vm;
    bool single_page;
 };
 
-/* One address space is enough for a test program. Later entries win. */
+/* Of all address spaces. Later entries win. */
 static struct util_dynarray bindings = UTIL_DYNARRAY_INIT;
+/* The address space of queue i + 1 */
+static struct util_dynarray queue_vm = UTIL_DYNARRAY_INIT;
+/* That of the submission being checked, under the lock */
+static uint32_t current_vm;
 static mtx_t lock;
 static bool verbose, dump;
 
@@ -82,7 +87,7 @@ static const struct binding *
 find_binding(uint64_t va)
 {
    util_dynarray_foreach_reverse(&bindings, struct binding, b) {
-      if (va >= b->addr && va < b->addr + b->range)
+      if (b->vm == current_vm && va >= b->addr && va < b->addr + b->range)
          return b;
    }
    return NULL;
@@ -131,8 +136,10 @@ static int
 ioctl_queue_create(int fd, unsigned long request, void *arg)
 {
    struct drm_asahi_queue_create *create = arg;
-   static uint32_t next;
-   create->queue_id = p_atomic_inc_return(&next);
+   mtx_lock(&lock);
+   util_dynarray_append(&queue_vm, create->vm_id);
+   create->queue_id = util_dynarray_num_elements(&queue_vm, uint32_t);
+   mtx_unlock(&lock);
    return 0;
 }
 
@@ -140,8 +147,35 @@ static int
 ioctl_vm_create(int fd, unsigned long request, void *arg)
 {
    struct drm_asahi_vm_create *create = arg;
-   create->vm_id = 1;
+   static uint32_t next;
+   create->vm_id = p_atomic_inc_return(&next);
    return 0;
+}
+
+static int
+ioctl_vm_destroy(int fd, unsigned long request, void *arg)
+{
+   const struct drm_asahi_vm_destroy *destroy = arg;
+   mtx_lock(&lock);
+   struct binding *keep = util_dynarray_begin(&bindings);
+   util_dynarray_foreach(&bindings, struct binding, b) {
+      if (b->vm != destroy->vm_id)
+         *keep++ = *b;
+   }
+   bindings.size = (uint8_t *)keep - (uint8_t *)bindings.data;
+   mtx_unlock(&lock);
+   return 0;
+}
+
+/* Called with the lock */
+static bool
+select_queue(uint32_t queue_id)
+{
+   if (!queue_id ||
+       queue_id > util_dynarray_num_elements(&queue_vm, uint32_t))
+      return false;
+   current_vm = *util_dynarray_element(&queue_vm, uint32_t, queue_id - 1);
+   return true;
 }
 
 static int
@@ -208,7 +242,8 @@ ioctl_vm_bind(int fd, unsigned long request, void *arg)
          return -EINVAL;
       }
 
-      struct binding b = {.addr = op->addr, .range = op->range};
+      struct binding b = {
+         .addr = op->addr, .range = op->range, .vm = vb->vm_id};
       if (!(op->flags & DRM_ASAHI_BIND_UNBIND)) {
          struct shim_bo *bo = drm_shim_bo_lookup(shim_fd, op->handle);
          if (!bo)
@@ -695,7 +730,7 @@ check_render(const struct drm_asahi_cmd_render *c,
 }
 
 static int
-submit_render(const uint8_t *cmds, unsigned size,
+submit_render(uint32_t queue_id, const uint8_t *cmds, unsigned size,
               const struct drm_asahi_cmd_header *attachments)
 {
    struct drm_asahi_attachment att[16];
@@ -724,7 +759,9 @@ submit_render(const uint8_t *cmds, unsigned size,
    struct drm_asahi_cmd_render c;
    memcpy(&c, cmds + offset, sizeof(c));
    mtx_lock(&lock);
-   int ret = check_render(&c, att, attachments->size / sizeof(att[0]));
+   int ret = select_queue(queue_id)
+                ? check_render(&c, att, attachments->size / sizeof(att[0]))
+                : -ENOENT;
    mtx_unlock(&lock);
    return ret;
 }
@@ -743,7 +780,7 @@ ioctl_submit(int fd, unsigned long request, void *arg)
              s->out_sync_count);
    memcpy(&h, cmds, sizeof(h));
    if (h.cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS)
-      return submit_render(cmds, s->cmdbuf_size, &h);
+      return submit_render(s->queue_id, cmds, s->cmdbuf_size, &h);
    if ((h.vdm_barrier && h.vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
        (h.cdm_barrier && h.cdm_barrier != DRM_ASAHI_BARRIER_NONE))
       REJECT("barriers %u and %u", h.vdm_barrier, h.cdm_barrier);
@@ -756,7 +793,7 @@ ioctl_submit(int fd, unsigned long request, void *arg)
    struct drm_asahi_cmd_compute c = {0};
    memcpy(&c, cmds + sizeof(h), MIN2(h.size, sizeof(c)));
    mtx_lock(&lock);
-   int ret = check_compute(&c);
+   int ret = select_queue(s->queue_id) ? check_compute(&c) : -ENOENT;
    mtx_unlock(&lock);
    return ret;
 }
@@ -765,7 +802,7 @@ static ioctl_fn_t driver_ioctls[] = {
    [DRM_ASAHI_GET_PARAMS] = ioctl_get_params,
    [DRM_ASAHI_GET_TIME] = ioctl_get_time,
    [DRM_ASAHI_VM_CREATE] = ioctl_vm_create,
-   [DRM_ASAHI_VM_DESTROY] = ioctl_noop,
+   [DRM_ASAHI_VM_DESTROY] = ioctl_vm_destroy,
    [DRM_ASAHI_VM_BIND] = ioctl_vm_bind,
    [DRM_ASAHI_GEM_CREATE] = ioctl_gem_create,
    [DRM_ASAHI_GEM_MMAP_OFFSET] = ioctl_gem_mmap_offset,
