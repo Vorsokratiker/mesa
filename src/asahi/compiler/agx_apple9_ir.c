@@ -6720,6 +6720,28 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
             return false;
          bytes[10] = 0x20;
       }
+      if (instruction->texture_gather) {
+         if (!lod || !instruction->immediate || multisampled ||
+             instruction->texture_fetch || instruction->texture_lod_query ||
+             instruction->texture_dimension > 2 ||
+             instruction->texture_gather > 4 || mask != 0xf)
+            return false;
+         /* A gather reads level zero. It has the operands of the biased
+          * sample, but the implicit level mode: the bias field of the last
+          * word is not used. A coordinate offset is in the same word, X in
+          * bits 12..15 and Y in bits 28..31. */
+         bytes[6] = (instruction->texture_dimension == 1 ? 0x10 : 0) |
+                    (instruction->texture_shadow ? 0x20 : 0) |
+                    (instruction->texture_gather_offset ? 0x40 : 0);
+         bytes[7] = instruction->texture_dimension == 2 ? 4 : 0;
+         bytes[10] = 0;
+         /* The component takes the place of the result selector. */
+         set_bits(bytes, 26, 1, 1);
+         set_bits(bytes, 27, 2, instruction->texture_gather - 1);
+         set_bits(bytes, 37, 1, 0);
+         packed_init(packed, bytes, sizeof(bytes));
+         return true;
+      }
       /* T8132 authored read/sample probes cover all 15 nonempty masks.
        * This four-bit selector has a permuted encoding; it is independent
        * of the resource, sampler, coordinate, LOD and completion fields.

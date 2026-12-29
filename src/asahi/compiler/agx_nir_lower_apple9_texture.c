@@ -254,7 +254,8 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
             continue;
          nir_tex_instr *tex = nir_instr_as_tex(instr);
          int offset = nir_tex_instr_src_index(tex, nir_tex_src_offset);
-         if (offset < 0 || tex->op == nir_texop_txf)
+         if (offset < 0 || tex->op == nir_texop_txf ||
+             tex->op == nir_texop_tg4)
             continue;
          if (tex->texture_index >= 32 || tex->sampler_index >= 32 ||
              (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&

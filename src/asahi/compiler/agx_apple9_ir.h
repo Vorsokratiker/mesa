@@ -356,6 +356,9 @@ struct agx_apple9_vir_instr {
    bool texture_shadow;
    bool texture_fetch;
    bool texture_lod_query;
+   /* 0, or 1 + the component to gather. */
+   uint8_t texture_gather;
+   bool texture_gather_offset;
    bool texture_multisampled;
    /* Logical RGBA channels returned in ascending channel order, packed at
     * dest. Zero retains the default RGBA selection for VIR callers. */

@@ -82,6 +82,7 @@ hk_apple9_limit_features(struct vk_features *features)
    KEEP(depthClamp);
    KEEP(fullDrawIndexUint32);
    KEEP(independentBlend);
+   KEEP(shaderImageGatherExtended);
    KEEP(samplerAnisotropy);
    KEEP(dynamicRendering);
    KEEP(extendedDynamicState);

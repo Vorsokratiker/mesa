@@ -660,6 +660,11 @@ apple9_texture_supported(const nir_tex_instr *tex)
                        tex->op == nir_texop_txf;
    bool gradient = tex->op == nir_texop_txd;
    bool query = tex->backend_flags & AGX_APPLE9_TEXTURE_LOD_QUERY;
+   if ((tex->backend_flags & AGX_APPLE9_TEXTURE_GATHER) &&
+       (tex->op != nir_texop_txb || tex->def.num_components != 4 ||
+        tex->component > 3 || (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+                               tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)))
+      return false;
    bool array = tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
    bool volume = array || tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
                  tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
@@ -2055,11 +2060,15 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       /* Texture returns are a packed tuple, not four fixed channel slots.
        * Preserve logical swizzles while allocating only the channels read
        * by NIR. In particular, a .zw use returns two adjacent registers. */
-      unsigned mask = nir_def_components_read(scalar.def) & 0xf;
+      const bool gather = tex->backend_flags & AGX_APPLE9_TEXTURE_GATHER;
+      unsigned mask = gather ? 0xf : nir_def_components_read(scalar.def) & 0xf;
       assert(mask & BITFIELD_BIT(scalar.comp));
       struct agx_apple9_vir_instr *sample =
          lower->program.instructions[lower->program.instruction_count - 1];
       sample->texture_lod_query = tex->backend_flags & AGX_APPLE9_TEXTURE_LOD_QUERY;
+      sample->texture_gather = gather ? 1 + tex->component : 0;
+      sample->texture_gather_offset =
+         tex->backend_flags & AGX_APPLE9_TEXTURE_GATHER_OFFSET;
       sample->texture_result_mask = mask;
       sample->dest_components = util_bitcount(mask);
       unsigned packed = 0;
@@ -7241,7 +7250,8 @@ agx_nir_lower_apple9_sampler_state(
             continue;
          nir_tex_instr *tex = nir_instr_as_tex(instr);
          if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
-             tex->op != nir_texop_txl && tex->op != nir_texop_txd)
+             tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
+             tex->op != nir_texop_tg4)
             continue;
          if (tex->backend_flags & AGX_APPLE9_TEXTURE_LOD_QUERY)
             continue;
@@ -7314,8 +7324,11 @@ agx_nir_lower_apple9_sampler_state(
          nir_tex_instr *weight = nir_instr_as_tex(nir_instr_clone(nir, instr));
          weight->sampler_index = sampler_alias[s];
          nir_builder_instr_insert(&b, &weight->instr);
-         nir_def *border = nir_imm_ivec4(&b, fui(state->border[0]), fui(state->border[1]),
-                                        fui(state->border[2]), fui(state->border[3]));
+         nir_def *border =
+            tex->op == nir_texop_tg4
+               ? nir_replicate(&b, nir_imm_int(&b, fui(state->border[tex->component])), 4)
+               : nir_imm_ivec4(&b, fui(state->border[0]), fui(state->border[1]),
+                               fui(state->border[2]), fui(state->border[3]));
          nir_def *result;
          if (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float) {
             /* Match hk_shader.c: filtering is linear, so interpolating samples
@@ -7459,6 +7472,8 @@ apple9_lower_texel_fetch(nir_builder *b, nir_instr *instr, void *data)
       int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
       nir_def *xyz = tex->src[coord].src.ssa;
       nir_def *sample = nir_steal_tex_src(tex, nir_tex_src_ms_index);
+      /* Input attachments come with a level, always zero. */
+      nir_steal_tex_src(tex, nir_tex_src_lod);
       nir_def *layer = tex->is_array ? nir_channel(b, xyz, 2) : nir_imm_int(b, 0);
       /* Full-width X/Y are followed by a 12-bit layer and sample index in
        * bits 12..13 of the third publication word. The fourth word is unused. */
@@ -7531,6 +7546,34 @@ apple9_lower_texture_queries_and_layers(nir_builder *b, nir_instr *instr, void *
       return true;
    }
    return false;
+}
+
+/* A gather has the operands of a biased sample. It ignores the level field of
+ * the last word, and can have a signed four-bit offset beside it. */
+static bool
+apple9_lower_gather(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_tg4 ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE))
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *word = nir_imm_int(b, 0);
+   nir_def *offset = nir_steal_tex_src(tex, nir_tex_src_offset);
+   if (offset) {
+      nir_def *x = nir_iand_imm(b, nir_channel(b, offset, 0), 0xf);
+      nir_def *y = nir_channel(b, offset, 1);
+      word = nir_ior(b, nir_ishl_imm(b, x, 12), nir_ishl_imm(b, y, 28));
+      tex->backend_flags |= AGX_APPLE9_TEXTURE_GATHER_OFFSET;
+   }
+   tex->op = nir_texop_txb;
+   tex->backend_flags |= AGX_APPLE9_TEXTURE_GATHER;
+   nir_tex_instr_add_src(tex, nir_tex_src_backend1, word);
+   return true;
 }
 
 static bool
@@ -8504,6 +8547,7 @@ apple9_lower_textures(nir_shader *nir)
       .lower_invalid_implicit_lod = true,
       .lower_txf_offset = true,
       .lower_txd_cube_map = true,
+      .lower_tg4_offsets = true,
    };
    nir_shader_instructions_pass(nir, apple9_lower_array_shadow_gradients,
                                 nir_metadata_control_flow, NULL);
@@ -8519,6 +8563,8 @@ apple9_lower_textures(nir_shader *nir)
    nir_shader_instructions_pass(nir, apple9_lower_texture_lod_query,
                                 nir_metadata_control_flow, NULL);
    nir_shader_instructions_pass(nir, apple9_lower_sampler_bias,
+                                nir_metadata_control_flow, NULL);
+   nir_shader_instructions_pass(nir, apple9_lower_gather,
                                 nir_metadata_control_flow, NULL);
    agx_nir_lower_apple9_texture_lod(nir);
 }
