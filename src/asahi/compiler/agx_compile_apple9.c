@@ -8593,6 +8593,43 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* The depth conversion takes two components of the position. A geometry shader
+ * that only passes things on stores them one by one, in one block. */
+static void
+apple9_merge_position(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block(block, impl) {
+      nir_intrinsic_instr *stores[4];
+      nir_def *values[4] = {NULL};
+      unsigned count = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS ||
+             intr->num_components != 1 || count == 4)
+            continue;
+         values[nir_intrinsic_component(intr)] = intr->src[0].ssa;
+         stores[count++] = intr;
+      }
+      if (count != 4 || !values[0] || !values[1] || !values[2] || !values[3])
+         continue;
+
+      nir_intrinsic_instr *last = stores[3];
+      nir_builder b = nir_builder_at(nir_before_instr(&last->instr));
+      nir_src_rewrite(&last->src[0], nir_vec(&b, values, 4));
+      last->num_components = 4;
+      nir_intrinsic_set_component(last, 0);
+      nir_intrinsic_set_write_mask(last, 0xf);
+      for (unsigned i = 0; i < 3; ++i)
+         nir_instr_remove(&stores[i]->instr);
+      nir_progress(true, impl, nir_metadata_control_flow);
+      return;
+   }
+}
+
 bool
 agx_nir_lower_apple9_vertex_inputs(
    nir_shader *nir, const struct agx_apple9_vertex_layout *layout, bool software)
@@ -8600,6 +8637,8 @@ agx_nir_lower_apple9_vertex_inputs(
    struct apple9_vertex_lower lower = {
       .layout = layout, .software = software, .valid = true,
    };
+   if (layout && layout->clip_halfz)
+      apple9_merge_position(nir);
    nir_shader_intrinsics_pass(nir, apple9_lower_vertex_input,
                               nir_metadata_control_flow, &lower);
    return lower.valid;

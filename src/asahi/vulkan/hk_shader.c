@@ -1622,8 +1622,11 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
           */
          nir_shader *clone = last ? nir : nir_shader_clone(NULL, nir);
 
-         NIR_PASS(_, clone, agx_nir_gather_vs_inputs,
-                  shader->info.vs.attrib_components_read);
+         /* The inputs of evaluation shaders are no attributes, and may be
+          * indexed by variables. */
+         if (sw_stage == MESA_SHADER_VERTEX)
+            NIR_PASS(_, clone, agx_nir_gather_vs_inputs,
+                     shader->info.vs.attrib_components_read);
 
          if (sw_stage == MESA_SHADER_VERTEX) {
             shader->info.vs.use_prolog = !(key && key->vs.skip_prolog);

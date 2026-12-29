@@ -526,6 +526,20 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    /* We need to set available=1 after the graphics work finishes. */
    if (end) {
       perf_debug(cmd, "Query ending, type %u", pool->vk.query_type);
+
+      /* Without open graphics work, the write belongs to the current place in
+       * the command buffer: what is recorded next, like a copy of the query,
+       * must see it. The stream for writes after graphics would only end much
+       * later. The compute stream may be older than the last graphics work,
+       * take a new one then.
+       */
+      if (graphics && !cmd->current_cs.gfx && !cmd->current_cs.post_gfx) {
+         struct hk_cs *cs = cmd->current_cs.cs;
+         if (cs && cs->node.next != &cmd->control_streams)
+            hk_cmd_buffer_end_compute(cmd);
+         graphics = false;
+      }
+
       hk_queue_write(cmd, hk_query_available_addr(pool, query), 1, graphics);
    }
 }
