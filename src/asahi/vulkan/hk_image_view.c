@@ -624,8 +624,23 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                &view->planes[p].layered_eot);
    }
 
-   if (hk_is_apple9(&dev->dev))
+   if (hk_is_apple9(&dev->dev)) {
       init_apple9_texture(view);
+      VkResult result = hk_apple9_add_texture(dev, view->apple9_texture,
+                                              &view->apple9_index);
+      if (result != VK_SUCCESS)
+         return result;
+      view->apple9_input_index = view->apple9_index;
+      if (memcmp(view->apple9_input, view->apple9_texture,
+                 sizeof(view->apple9_input))) {
+         result = hk_apple9_add_texture(dev, view->apple9_input,
+                                        &view->apple9_input_index);
+         if (result != VK_SUCCESS) {
+            hk_apple9_remove_texture(dev, view->apple9_index);
+            return result;
+         }
+      }
+   }
 
    return VK_SUCCESS;
 }
@@ -640,6 +655,9 @@ hk_DestroyImageView(VkDevice _device, VkImageView imageView,
    if (!view)
       return;
 
+   if (view->apple9_input_index != view->apple9_index)
+      hk_apple9_remove_texture(dev, view->apple9_input_index);
+   hk_apple9_remove_texture(dev, view->apple9_index);
    vk_image_view_finish(&view->vk);
    vk_free2(&dev->vk.alloc, pAllocator, view);
 }

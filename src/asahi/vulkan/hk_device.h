@@ -85,6 +85,8 @@ struct hk_device {
       struct hk_apple9_variant *programs;
       /* A range that stands in for a missing colour target. */
       struct agx_va *no_target;
+      /* All image and texel buffer views, and samplers. */
+      struct hk_descriptor_table textures, samplers;
    } apple9;
 
    struct hk_internal_shaders prolog_epilog;

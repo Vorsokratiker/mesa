@@ -418,7 +418,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_queues;
    }
 
-   hk_apple9_init_device(dev);
+   result = hk_apple9_init_device(dev);
+   if (result != VK_SUCCESS)
+      goto fail_pipeline_cache;
 
    result = hk_device_init_meta(dev);
    if (result != VK_SUCCESS)
@@ -462,6 +464,7 @@ fail_meta:
    hk_device_finish_meta(dev);
 fail_mem_cache:
    hk_apple9_finish_device(dev);
+fail_pipeline_cache:
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
 fail_queues:
    vk_foreach_queue_safe(iter, &dev->vk) {

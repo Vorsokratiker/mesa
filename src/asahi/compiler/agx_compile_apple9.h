@@ -71,8 +71,21 @@ bool agx_compile_apple9_fragment(nir_shader *nir,
 #define AGX_APPLE9_TEXTURE_INFO_STRIDE 32
 /* What a texel fetch outside of the texture returns; float or integer. */
 struct nir_builder;
-nir_def *agx_nir_apple9_outside_texel(struct nir_builder *b, unsigned texture,
-                                      bool floating);
+nir_def *agx_nir_apple9_outside_texel(struct nir_builder *b,
+                                      const nir_tex_instr *tex, bool floating);
+
+/* A texture may have a texture_handle source instead of its texture_index: a
+ * vector of the index in the texture table and the address (low, high) of its
+ * agx_apple9_texture_info. Its sampler_handle has the index in the sampler
+ * table and the LOD bias. Entry 0 of that sampler table is for fetches. Either
+ * all textures of a shader have handles or none. */
+nir_def *agx_nir_apple9_texture_info(struct nir_builder *b,
+                                     const nir_tex_instr *tex, unsigned field);
+static inline bool
+agx_apple9_has_texture_handle(const nir_tex_instr *tex)
+{
+   return nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0;
+}
 #define AGX_APPLE9_POINT_SIZE_OFFSET (AGX_APPLE9_TEXTURE_INFO_OFFSET + 32 * AGX_APPLE9_TEXTURE_INFO_STRIDE)
 #define AGX_APPLE9_POLYGON_STIPPLE_OFFSET (AGX_APPLE9_POINT_SIZE_OFFSET + 16)
 #define AGX_APPLE9_GRAPHICS_SYSVAL_SIZE (AGX_APPLE9_POLYGON_STIPPLE_OFFSET + 32 * 4)

@@ -191,8 +191,8 @@ translate_wrap(VkSamplerAddressMode mode)
    }
 }
 
-static void
-init_apple9_sampler(struct hk_sampler *sampler,
+static VkResult
+init_apple9_sampler(struct hk_device *dev, struct hk_sampler *sampler,
                     const VkSamplerCreateInfo *info)
 {
    const float anisotropy = info->anisotropyEnable ? info->maxAnisotropy : 1;
@@ -252,6 +252,13 @@ init_apple9_sampler(struct hk_sampler *sampler,
    agx_apple9_pack_sampler(sampler->apple9_record, &record);
    record.border = AGX_APPLE9_BORDER_OPAQUE_WHITE;
    agx_apple9_pack_sampler(sampler->apple9_white, &record);
+
+   VkResult result = hk_apple9_add_sampler(dev, sampler->apple9_record,
+                                           &sampler->apple9_index);
+   if (result == VK_SUCCESS && (key->flags & AGX_APPLE9_CUSTOM_BORDER))
+      result = hk_apple9_add_sampler(dev, sampler->apple9_white,
+                                     &sampler->apple9_white_index);
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -376,8 +383,13 @@ hk_CreateSampler(VkDevice device,
       sampler->has_border = true;
    }
 
-   if (hk_is_apple9(&dev->dev))
-      init_apple9_sampler(sampler, info);
+   if (hk_is_apple9(&dev->dev)) {
+      result = init_apple9_sampler(dev, sampler, info);
+      if (result != VK_SUCCESS) {
+         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+         return result;
+      }
+   }
 
    *pSampler = hk_sampler_to_handle(sampler);
 
@@ -394,6 +406,8 @@ hk_DestroySampler(VkDevice device, VkSampler _sampler,
    if (!sampler)
       return;
 
+   hk_apple9_remove_sampler(dev, sampler->apple9_index);
+   hk_apple9_remove_sampler(dev, sampler->apple9_white_index);
    for (uint8_t plane = 0; plane < sampler->plane_count; plane++) {
       hk_sampler_heap_remove(dev, sampler->planes[plane].hw);
    }

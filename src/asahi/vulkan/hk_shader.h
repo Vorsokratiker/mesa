@@ -73,9 +73,11 @@ struct hk_apple9_binding {
 #define HK_APPLE9_MAX_TEXTURES 16
 
 struct hk_apple9_bindings {
-   /* A descriptor access that has no slot: too many, a dynamic index, or a
-    * plane of a multi-plane format. */
+   /* A plane of a multi-plane format. */
    bool unsupported;
+   /* Textures and samplers are in the tables of the device, not in slots. */
+   bool heap;
+   bool heap_inputs; /* some of them are input attachments */
    /* Offsets and level queries are lowered with the sampler's state, which
     * makes a variant per sampler. */
    bool uses_sampler_state;

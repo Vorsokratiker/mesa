@@ -644,9 +644,20 @@ apple9_texture_uses_fetch_sampler(const nir_tex_instr *tex)
 static bool
 apple9_texture_supported(const nir_tex_instr *tex)
 {
+   const int texture = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   const int sampler = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   const unsigned handles = (texture >= 0) + (sampler >= 0);
+   if ((texture >= 0 && (tex->src[texture].src.ssa->num_components != 3 ||
+                         tex->src[texture].src.ssa->bit_size != 32)) ||
+       (sampler >= 0 && (tex->src[sampler].src.ssa->num_components != 2 ||
+                         tex->src[sampler].src.ssa->bit_size != 32)) ||
+       (texture >= 0) != (sampler >= 0 ||
+                          (texture >= 0 &&
+                           apple9_texture_uses_fetch_sampler(tex))))
+      return false;
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_MS) {
       return tex->op == nir_texop_txf_ms && tex->coord_components == 4 &&
-             !tex->is_shadow && tex->num_srcs == 1 &&
+             !tex->is_shadow && tex->num_srcs == 1 + handles &&
              tex->src[0].src_type == nir_tex_src_coord &&
              tex->src[0].src.ssa->bit_size == 32 &&
              tex->src[0].src.ssa->num_components == 4 &&
@@ -680,7 +691,7 @@ apple9_texture_supported(const nir_tex_instr *tex)
         !(query && tex->def.num_components == 2)) ||
        (tex->dest_type != nir_type_float32 && tex->dest_type != nir_type_int32 &&
         tex->dest_type != nir_type_uint32) ||
-       tex->num_srcs != (gradient ? 3 : explicit_lod ? 2 : 1) + tex->is_shadow +
+       tex->num_srcs != (gradient ? 3 : explicit_lod ? 2 : 1) + tex->is_shadow + handles +
           (nir_tex_instr_src_index(tex, nir_tex_src_backend2) >= 0) ||
        tex->texture_index >= 32 ||
        (tex->sampler_index > APPLE9_FETCH_SAMPLER))
@@ -2007,20 +2018,35 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
        * samplers. */
       const unsigned handles =
          debug_get_num_option("ASAHI_G15_TEXTURE_HANDLES", 0);
-      if (handles & 1)
-         texture_handle = apple9_dag_imm(lower, texture);
-      if (handles & 2)
-         sampler_handle = apple9_dag_imm(lower,
-            util_bitcount(tex->sampler_index == APPLE9_FETCH_SAMPLER
-               ? lower->sampler_mask
-               : lower->sampler_mask & BITFIELD_MASK(tex->sampler_index)));
+      unsigned sampler_slot =
+         util_bitcount(tex->sampler_index == APPLE9_FETCH_SAMPLER
+            ? lower->sampler_mask
+            : lower->sampler_mask & BITFIELD_MASK(tex->sampler_index));
+      const int texture_src =
+         nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+      const int sampler_src =
+         nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+      if (texture_src >= 0) {
+         texture = 0;
+         sampler_slot = 0;
+         texture_handle = apple9_lower_dag_scalar(lower,
+            nir_get_scalar(tex->src[texture_src].src.ssa, 0));
+         if (sampler_src >= 0 && tex->sampler_index != APPLE9_FETCH_SAMPLER)
+            sampler_handle = apple9_lower_dag_scalar(lower,
+               nir_get_scalar(tex->src[sampler_src].src.ssa, 0));
+      } else {
+         if (handles & 1)
+            texture_handle = apple9_dag_imm(lower, texture);
+         if (handles & 2)
+            sampler_handle = apple9_dag_imm(lower, sampler_slot);
+      }
       const uint32_t handle_high =
-         handles & 3 ? apple9_dag_imm(lower, 0) : AGX_APPLE9_VREG_INVALID;
+         texture_src >= 0 || (handles & 3) ? apple9_dag_imm(lower, 0)
+                                           : AGX_APPLE9_VREG_INVALID;
       uint32_t result;
       if (tex->op == nir_texop_txf_ms) {
          result = agx_apple9_vir_emit_texture_ms(
-            &lower->program, coords, texture,
-            util_bitcount(lower->sampler_mask), tex->is_array);
+            &lower->program, coords, texture, sampler_slot, tex->is_array);
       } else if (tex->op == nir_texop_txd) {
          unsigned dimension = tex->is_array ? 2 :
             tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 0;
@@ -2054,7 +2080,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          }
          result = agx_apple9_vir_emit_texture_grad(
             &lower->program, sources, texture,
-            util_bitcount(lower->sampler_mask & BITFIELD_MASK(tex->sampler_index)),
+            sampler_slot,
             dimension, tex->is_shadow, offset >= 0);
       } else if (tex->op == nir_texop_txl || tex->op == nir_texop_txb ||
                  tex->op == nir_texop_txf) {
@@ -2075,7 +2101,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             }
             result = agx_apple9_vir_emit_texture_volume(&lower->program, coords,
                packed_lod, texture,
-               util_bitcount(lower->sampler_mask & BITFIELD_MASK(tex->sampler_index)),
+               sampler_slot,
                tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? 4 :
                (tex->is_array || (tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY)) ? 2 :
                   tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? 1 :
@@ -2084,7 +2110,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          } else
             result = agx_apple9_vir_emit_texture_lod(
             &lower->program, coords, packed_lod, texture,
-            util_bitcount(lower->sampler_mask & BITFIELD_MASK(tex->sampler_index)),
+            sampler_slot,
             bias);
          if (fetch && result != AGX_APPLE9_VREG_INVALID)
             lower->program.instructions[lower->program.instruction_count - 1]->texture_fetch = true;
@@ -2092,7 +2118,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          uint32_t one = apple9_dag_imm(lower, 0x3f800000);
          result = agx_apple9_vir_emit_texture_sample(
             &lower->program, coords, one, texture,
-            util_bitcount(lower->sampler_mask & BITFIELD_MASK(tex->sampler_index)));
+            sampler_slot);
       }
       if (result == AGX_APPLE9_VREG_INVALID) {
          lower->reason = "could not emit Apple9 texture sample";
@@ -7337,7 +7363,8 @@ apple9_lower_texture_lod_query(nir_builder *b, nir_instr *instr, void *data)
       nir_src_rewrite(&tex->src[coord].src,
                       nir_pad_vector_imm_int(b, tex->src[coord].src.ssa, 0, 4));
    }
-   if (data && tex->sampler_index < 32) {
+   if (data && tex->sampler_index < 32 &&
+       !agx_apple9_has_texture_handle(tex)) {
       const struct agx_apple9_sampler_key *key = data;
       b->cursor = nir_after_instr(instr);
       nir_def *level = nir_channel(b, &tex->def, 0);
@@ -7516,19 +7543,10 @@ agx_nir_lower_apple9_sampler_state(
 }
 
 static nir_def *
-apple9_texture_info(nir_builder *b, unsigned texture, unsigned field)
-{
-   return nir_load_ubo(b, 1, 32,
-      nir_imm_int(b, AGX_APPLE9_GRAPHICS_SYSVAL_BINDING),
-      nir_imm_int(b, AGX_APPLE9_TEXTURE_INFO_OFFSET +
-                    texture * AGX_APPLE9_TEXTURE_INFO_STRIDE + field * 4),
-      .align_mul = 4, .range = 4);
-}
-
-static nir_def *
 apple9_fetch_buffer(nir_builder *b, const nir_tex_instr *orig, nir_def *index)
 {
-   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
+   const int handle = nir_tex_instr_src_index(orig, nir_tex_src_texture_handle);
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, handle >= 0 ? 3 : 2);
    tex->op = nir_texop_txf;
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    tex->texture_index = orig->texture_index;
@@ -7541,15 +7559,20 @@ apple9_fetch_buffer(nir_builder *b, const nir_tex_instr *orig, nir_def *index)
                   nir_udiv_imm(b, index, AGX_TEXTURE_BUFFER_WIDTH)));
    tex->src[1].src_type = nir_tex_src_lod;
    tex->src[1].src = nir_src_for_ssa(nir_imm_int(b, 0));
+   if (handle >= 0) {
+      tex->src[2].src_type = nir_tex_src_texture_handle;
+      tex->src[2].src = nir_src_for_ssa(orig->src[handle].src.ssa);
+   }
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(b, &tex->instr);
    return &tex->def;
 }
 
 nir_def *
-agx_nir_apple9_outside_texel(nir_builder *b, unsigned texture, bool floating)
+agx_nir_apple9_outside_texel(nir_builder *b, const nir_tex_instr *tex,
+                             bool floating)
 {
-   nir_def *ones = apple9_texture_info(b, texture, 7);
+   nir_def *ones = agx_nir_apple9_texture_info(b, tex, 7);
    nir_def *one = floating ? nir_imm_float(b, 1) : nir_imm_int(b, 1);
    nir_def *c[4];
    for (unsigned i = 0; i < 4; ++i)
@@ -7572,10 +7595,10 @@ apple9_lower_buffer_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
 
    b->cursor = nir_before_instr(instr);
    nir_def *index = nir_steal_tex_src(tex, nir_tex_src_coord);
-   nir_def *size = apple9_texture_info(b, tex->texture_index, 0);
+   nir_def *size = agx_nir_apple9_texture_info(b, tex, 0);
    nir_if *valid = nir_push_if(b, nir_ult(b, index, size));
    nir_if *rgb32 = nir_push_if(b,
-      nir_ine_imm(b, apple9_texture_info(b, tex->texture_index, 5), 0));
+      nir_ine_imm(b, agx_nir_apple9_texture_info(b, tex, 5), 0));
    nir_def *components[4];
    nir_def *scalar_index = nir_imul_imm(b, index, 3);
    for (unsigned c = 0; c < 3; ++c)
@@ -7583,7 +7606,7 @@ apple9_lower_buffer_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
          apple9_fetch_buffer(b, tex, nir_iadd_imm(b, scalar_index, c)), 0);
    bool floating = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
    components[3] = floating ? nir_imm_float(b, 1) : nir_imm_int(b, 1);
-   nir_def *swizzle = apple9_texture_info(b, tex->texture_index, 6);
+   nir_def *swizzle = agx_nir_apple9_texture_info(b, tex, 6);
    nir_def *rgba[4];
    for (unsigned c = 0; c < 4; ++c) {
       nir_def *channel = nir_iand_imm(b, nir_ushr_imm(b, swizzle, c * 3), 7);
@@ -7599,8 +7622,7 @@ apple9_lower_buffer_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
    nir_pop_if(b, rgb32);
    nir_def *result = nir_if_phi(b, assembled, native);
    nir_push_else(b, valid);
-   nir_def *outside =
-      agx_nir_apple9_outside_texel(b, tex->texture_index, floating);
+   nir_def *outside = agx_nir_apple9_outside_texel(b, tex, floating);
    nir_pop_if(b, valid);
    result = nir_if_phi(b, result, outside);
    nir_def_rewrite_uses(&tex->def, nir_trim_vector(b, result, tex->def.num_components));
@@ -7698,14 +7720,19 @@ apple9_lower_texture_queries_and_layers(nir_builder *b, nir_instr *instr, void *
          nir_def *size[3];
          for (unsigned c = 0; c < tex->def.num_components; ++c) {
             bool layer = tex->is_array && c + 1 == tex->def.num_components;
-            size[c] = apple9_texture_info(b, tex->texture_index, layer ? 2 : c);
-            if (!layer && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
-               size[c] = nir_umax(b, nir_ushr(b, size[c], lod), nir_imm_int(b, 1));
+            size[c] = agx_nir_apple9_texture_info(b, tex, layer ? 2 : c);
+            if (!layer && tex->sampler_dim != GLSL_SAMPLER_DIM_BUF) {
+               nir_def *base = size[c];
+               size[c] = nir_umax(b, nir_ushr(b, base, lod), nir_imm_int(b, 1));
+               /* Zero for a null texture */
+               if (agx_apple9_has_texture_handle(tex))
+                  size[c] = nir_umin(b, size[c], base);
+            }
          }
          result = nir_vec(b, size, tex->def.num_components);
       } else
-         result = apple9_texture_info(b, tex->texture_index,
-                                      tex->op == nir_texop_query_levels ? 3 : 4);
+         result = agx_nir_apple9_texture_info(b, tex,
+                                              tex->op == nir_texop_query_levels ? 3 : 4);
       nir_def_rewrite_uses(&tex->def, result);
       nir_instr_remove(instr);
       return true;
@@ -7720,8 +7747,11 @@ apple9_lower_texture_queries_and_layers(nir_builder *b, nir_instr *instr, void *
       nir_def *xyz = tex->src[coord].src.ssa;
       nir_def *layer = nir_f2u32(b, nir_fmax(b,
          nir_fround_even(b, nir_channel(b, xyz, c)), nir_imm_float(b, 0)));
-      layer = nir_umin(b, layer,
-         nir_iadd_imm(b, apple9_texture_info(b, tex->texture_index, 2), -1));
+      nir_def *layers = agx_nir_apple9_texture_info(b, tex, 2);
+      /* A null texture has none. */
+      if (agx_apple9_has_texture_handle(tex))
+         layers = nir_umax_imm(b, layers, 1);
+      layer = nir_umin(b, layer, nir_iadd_imm(b, layers, -1));
       nir_src_rewrite(&tex->src[coord].src,
                       nir_vector_insert_imm(b, xyz, layer, c));
       return true;
@@ -7787,10 +7817,13 @@ apple9_lower_sampler_bias(nir_builder *b, nir_instr *instr, void *data)
       return false; /* Rejected by texture binding validation. */
 
    b->cursor = nir_before_instr(instr);
-   nir_def *bias = nir_load_ubo(b, 1, 32,
-      nir_imm_int(b, AGX_APPLE9_GRAPHICS_SYSVAL_BINDING),
-      nir_imm_int(b, AGX_APPLE9_SAMPLER_BIAS_OFFSET + tex->sampler_index * 4),
-      .align_mul = 4, .range = 4);
+   const int handle = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   nir_def *bias = handle >= 0
+      ? nir_channel(b, tex->src[handle].src.ssa, 1)
+      : nir_load_ubo(b, 1, 32,
+           nir_imm_int(b, AGX_APPLE9_GRAPHICS_SYSVAL_BINDING),
+           nir_imm_int(b, AGX_APPLE9_SAMPLER_BIAS_OFFSET + tex->sampler_index * 4),
+           .align_mul = 4, .range = 4);
    if (tex->op == nir_texop_txd) {
       nir_def *scale = nir_fexp2(b, bias);
       for (unsigned i = 0; i < tex->num_srcs; ++i) {

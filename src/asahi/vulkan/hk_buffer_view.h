@@ -27,6 +27,8 @@ struct hk_buffer_view {
    /* Apple9: the entry of the texture table, and what shaders read to store */
    uint8_t apple9_texture[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
    struct hk_apple9_storage_image apple9_storage;
+   struct agx_apple9_texture_info apple9_info;
+   uint32_t apple9_index; /* in the table of the device */
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_buffer_view, vk.base, VkBufferView,

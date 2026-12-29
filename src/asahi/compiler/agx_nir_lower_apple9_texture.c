@@ -110,13 +110,25 @@ lower_offset_word(nir_builder *b, nir_tex_instr *tex)
  * A texel offset is applied separately at each selected mip level, before
  * wrapping and filtering. Express that contract with ordinary NIR fetches;
  * the backend supplies its private nearest sampler for those fetches. */
-static nir_def *
-texture_info(nir_builder *b, unsigned texture, unsigned field)
+nir_def *
+agx_nir_apple9_texture_info(nir_builder *b, const nir_tex_instr *tex,
+                            unsigned field)
 {
+   const int handle = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   if (handle >= 0) {
+      nir_def *base = nir_pack_64_2x32(
+         b, nir_channels(b, tex->src[handle].src.ssa, 0x6));
+      return nir_load_global(b, 1, 32, nir_iadd_imm(b, base, field * 4),
+                             .align_mul = 4,
+                             .access = ACCESS_NON_WRITEABLE |
+                                       ACCESS_CAN_REORDER |
+                                       ACCESS_CAN_SPECULATE);
+   }
    return nir_load_ubo(
       b, 1, 32, nir_imm_int(b, AGX_APPLE9_GRAPHICS_SYSVAL_BINDING),
       nir_imm_int(b, AGX_APPLE9_TEXTURE_INFO_OFFSET +
-                        texture * AGX_APPLE9_TEXTURE_INFO_STRIDE + field * 4),
+                        tex->texture_index * AGX_APPLE9_TEXTURE_INFO_STRIDE +
+                        field * 4),
       .align_mul = 4, .range = 4);
 }
 
@@ -321,7 +333,7 @@ agx_nir_lower_apple9_unnormalized(nir_builder *b, nir_tex_instr *tex, void *data
    nir_def *out[4];
    for (unsigned c = 0; c < coord->num_components; ++c) {
       out[c] = nir_fdiv(b, nir_channel(b, coord, c),
-                        nir_u2f32(b, texture_info(b, tex->texture_index, c)));
+                        nir_u2f32(b, agx_nir_apple9_texture_info(b, tex, c)));
    }
    nir_src_rewrite(&tex->src[index].src,
                    nir_vec(b, out, coord->num_components));
@@ -351,6 +363,10 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
             progress = true;
             continue;
          }
+         if (agx_apple9_has_texture_handle(tex)) {
+            *reason = "Apple9 offset filtering needs the sampler's state";
+            return false;
+         }
          if (tex->texture_index >= 32 || tex->sampler_index >= 32 ||
              (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
               tex->sampler_dim != GLSL_SAMPLER_DIM_3D)) {
@@ -379,7 +395,7 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
          }
          b.cursor = nir_before_instr(instr);
          for (unsigned c = 0; c < s.dims; ++c)
-            s.base_size[c] = texture_info(&b, tex->texture_index, c);
+            s.base_size[c] = agx_nir_apple9_texture_info(&b, tex, c);
          if (tex->is_array) {
             s.layer = nir_f2i32(
                &b,
@@ -387,7 +403,7 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
                   &b, nir_fadd_imm(&b, nir_channel(&b, s.coord, s.dims), 0.5)));
             s.layer = nir_iclamp(
                &b, s.layer, nir_imm_int(&b, 0),
-               nir_iadd_imm(&b, texture_info(&b, tex->texture_index, 2), -1));
+               nir_iadd_imm(&b, agx_nir_apple9_texture_info(&b, tex, 2), -1));
          }
          if (tex->is_shadow)
             s.comparator =
@@ -395,7 +411,7 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
                   .src.ssa;
          nir_def *lambda = sample_lod(&b, &s);
          nir_def *last =
-            nir_iadd_imm(&b, texture_info(&b, tex->texture_index, 3), -1);
+            nir_iadd_imm(&b, agx_nir_apple9_texture_info(&b, tex, 3), -1);
          nir_def *level =
             nir_fclamp(&b, lambda, nir_imm_float(&b, 0), nir_i2f32(&b, last));
          nir_def *lod =

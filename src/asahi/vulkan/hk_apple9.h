@@ -8,6 +8,7 @@
 #pragma once
 
 #include "asahi/compiler/agx_compile_apple9.h"
+#include "asahi/lib/agx_apple9.h"
 #include "agx_device.h"
 #include "libagx_dgc.h"
 #include "hk_private.h"
@@ -34,17 +35,49 @@ struct vk_properties;
 #define HK_APPLE9_DRAW_PARAMS_BINDING 240
 #define HK_APPLE9_DRAW_ID_BINDING     241
 
-/* Apple9 texture instructions name slots of two tables per draw and stage.
- * The tables are filled while the draw is recorded, so image and sampler
- * descriptors only hold these pointers, in the place of the older GPU records.
- * Vulkan does not allow to change them between recording and execution without
- * features that are not offered. */
+/* Apple9 texture instructions name entries of a texture and a sampler table.
+ *
+ * Most shaders have tables per draw and stage. They are filled while the draw
+ * is recorded, from the pointers in the descriptors.
+ *
+ * Shaders with more than 16 textures or samplers, with indices that are not
+ * constant, or with descriptors that may change after recording use the tables
+ * of the device, which have all image views and samplers. Their indices, and
+ * what else depends on the texture or sampler, come from the descriptor. */
 struct hk_apple9_image_descriptor {
    const struct hk_image_view *view;
    const struct hk_sampler *sampler;
    /* Instead of an image */
    const struct hk_buffer_view *buffer;
+
+   /* Read by the shader. Zero is a null texture. */
+   uint32_t texture; /* HK_APPLE9_TEXTURE_* */
+   uint32_t sampler_word; /* HK_APPLE9_SAMPLER_* */
+   float lod_bias;
+   uint32_t pad[3];
+   struct agx_apple9_texture_info info;
+   uint32_t border[4];
 };
+static_assert(sizeof(struct hk_apple9_image_descriptor) == 96, "no holes");
+
+#define HK_APPLE9_TEXTURE_HEAP_BITS 18
+/* The reference of a comparison is clamped to [0, 1]. */
+#define HK_APPLE9_TEXTURE_CLAMP_REFERENCE (1u << 31)
+
+#define HK_APPLE9_SAMPLER_HEAP_BITS 13
+/* The same sampler with a white border */
+#define HK_APPLE9_SAMPLER_WHITE_SHIFT 13
+#define HK_APPLE9_SAMPLER_CUSTOM_BORDER (1u << 29)
+#define HK_APPLE9_SAMPLER_MIP_NEAREST   (1u << 30)
+#define HK_APPLE9_SAMPLER_UNNORMALIZED  (1u << 31)
+
+/* Entries of the tables, zero if there is none. */
+VkResult hk_apple9_add_texture(struct hk_device *dev, const void *record,
+                               uint32_t *index);
+void hk_apple9_remove_texture(struct hk_device *dev, uint32_t index);
+VkResult hk_apple9_add_sampler(struct hk_device *dev, const void *record,
+                               uint32_t *index);
+void hk_apple9_remove_sampler(struct hk_device *dev, uint32_t index);
 
 /* Storage image descriptor, read by the shader. */
 struct hk_apple9_storage_image {
@@ -92,7 +125,7 @@ struct hk_apple9_bindings;
 void hk_apple9_lower_textures(nir_shader *nir,
                               struct hk_apple9_bindings *bindings,
                               struct vk_descriptor_set_layout *const *layouts,
-                              bool robust);
+                              bool robust, bool custom_border);
 void hk_apple9_lower_storage_images(
    nir_shader *nir, struct hk_apple9_bindings *bindings,
    struct vk_descriptor_set_layout *const *layouts);
@@ -134,7 +167,7 @@ void hk_apple9_dispatch_precomp(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                                 const struct agx_precompiled_shader *prog,
                                 struct agx_grid grid, uint64_t data);
 
-void hk_apple9_init_device(struct hk_device *dev);
+VkResult hk_apple9_init_device(struct hk_device *dev);
 void hk_apple9_finish_device(struct hk_device *dev);
 
 /* Launch records and render state of a command buffer. */

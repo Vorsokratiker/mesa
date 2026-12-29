@@ -234,6 +234,15 @@ hk_apple9_lower_draw_params(nir_shader *nir)
             nir_metadata_control_flow, NULL);
 }
 
+/* The binding may have a mutable type. */
+static bool
+is_input_attachment(const nir_variable *var)
+{
+   const enum glsl_sampler_dim dim =
+      glsl_get_sampler_dim(glsl_without_array(var->type));
+   return dim == GLSL_SAMPLER_DIM_SUBPASS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS;
+}
+
 static int
 find_slot(nir_deref_instr *deref, struct vk_descriptor_set_layout *const *layouts,
           struct hk_apple9_binding *slots, uint8_t *count, unsigned max)
@@ -269,7 +278,16 @@ find_slot(nir_deref_instr *deref, struct vk_descriptor_set_layout *const *layout
 struct texture_ctx {
    struct hk_apple9_bindings *bindings;
    struct vk_descriptor_set_layout *const *layouts;
+   bool robust, custom_border;
 };
+
+static const struct hk_descriptor_set_binding_layout *
+get_binding(const struct texture_ctx *ctx, const nir_variable *var)
+{
+   return &vk_to_hk_descriptor_set_layout(
+              ctx->layouts[var->data.descriptor_set])
+              ->binding[var->data.binding];
+}
 
 static bool
 lower_texture_slot(nir_builder *b, nir_tex_instr *tex, void *data)
@@ -299,10 +317,7 @@ lower_texture_slot(nir_builder *b, nir_tex_instr *tex, void *data)
       nir_variable *var =
          nir_deref_instr_get_variable(nir_def_as_deref(texture));
       bindings->textures[slot].input =
-         var &&
-         vk_to_hk_descriptor_set_layout(ctx->layouts[var->data.descriptor_set])
-               ->binding[var->data.binding]
-               .type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+         var && is_input_attachment(var);
    }
    if (slot < 0 || sampler_slot < 0 ||
        (plane && nir_src_as_uint(nir_src_for_ssa(plane))))
@@ -310,104 +325,6 @@ lower_texture_slot(nir_builder *b, nir_tex_instr *tex, void *data)
    tex->texture_index = MAX2(slot, 0);
    tex->sampler_index = MAX2(sampler_slot, 0);
    return true;
-}
-
-static nir_src *
-dynamic_index(nir_tex_instr *tex, enum nir_tex_src_type type)
-{
-   const int src = nir_tex_instr_src_index(tex, type);
-   if (src < 0)
-      return NULL;
-   nir_deref_instr *deref = nir_src_as_deref(tex->src[src].src);
-   return deref->deref_type == nir_deref_type_array &&
-                !nir_src_is_const(deref->arr.index)
-             ? &deref->arr.index
-             : NULL;
-}
-
-/* Textures and samplers have fixed places in a table of 16. A variable index
- * chooses between copies of the instruction, one per element. It is the same
- * for all invocations of a draw, so implicit derivatives stay right. */
-static bool
-lower_dynamic_texture(nir_builder *b, nir_tex_instr *tex)
-{
-   const enum nir_tex_src_type types[] = {nir_tex_src_texture_deref,
-                                          nir_tex_src_sampler_deref};
-   nir_src *index = dynamic_index(tex, types[0]);
-   if (!index)
-      index = dynamic_index(tex, types[1]);
-   if (!index)
-      return false;
-
-   nir_def *value = index->ssa;
-   unsigned count = UINT32_MAX;
-   for (unsigned t = 0; t < 2; ++t) {
-      nir_src *other = dynamic_index(tex, types[t]);
-      if (other && other->ssa == value) {
-         nir_deref_instr *deref = nir_src_as_deref(
-            tex->src[nir_tex_instr_src_index(tex, types[t])].src);
-         count = MIN2(count,
-                      glsl_get_length(nir_deref_instr_parent(deref)->type));
-      }
-   }
-   /* Longer arrays are refused with the bindings. */
-   if (!count || count > HK_APPLE9_MAX_TEXTURES)
-      return false;
-
-   nir_def *results[HK_APPLE9_MAX_TEXTURES];
-   b->cursor = nir_before_instr(&tex->instr);
-   for (unsigned i = 0; i < count; ++i) {
-      if (i + 1 < count)
-         nir_push_if(b, nir_ieq_imm(b, value, i));
-      nir_tex_instr *copy =
-         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
-      for (unsigned t = 0; t < 2; ++t) {
-         nir_src *other = dynamic_index(tex, types[t]);
-         if (!other || other->ssa != value)
-            continue;
-         const unsigned src = nir_tex_instr_src_index(tex, types[t]);
-         nir_deref_instr *parent =
-            nir_deref_instr_parent(nir_src_as_deref(tex->src[src].src));
-         copy->src[src].src =
-            nir_src_for_ssa(&nir_build_deref_array_imm(b, parent, i)->def);
-      }
-      nir_builder_instr_insert(b, &copy->instr);
-      results[i] = &copy->def;
-      if (i + 1 < count)
-         nir_push_else(b, NULL);
-   }
-   nir_def *result = results[count - 1];
-   for (unsigned i = count - 1; i-- > 0;) {
-      nir_pop_if(b, NULL);
-      result = nir_if_phi(b, results[i], result);
-   }
-   nir_def_replace(&tex->def, result);
-   return true;
-}
-
-static void
-lower_dynamic_textures(nir_shader *nir)
-{
-   nir_foreach_function_impl(impl, nir) {
-      nir_builder b = nir_builder_create(impl);
-      bool progress = false, again;
-      do {
-         again = false;
-         nir_foreach_block_safe(block, impl) {
-            nir_foreach_instr_safe(instr, block) {
-               if (instr->type == nir_instr_type_tex &&
-                   lower_dynamic_texture(&b, nir_instr_as_tex(instr))) {
-                  again = true;
-                  break;
-               }
-            }
-            if (again)
-               break;
-         }
-         progress |= again;
-      } while (again);
-      nir_progress(progress, impl, nir_metadata_none);
-   }
 }
 
 /* The hardware moves the coordinates of a fetch to the edge. */
@@ -418,8 +335,9 @@ lower_robust_fetch(nir_builder *b, nir_tex_instr *tex, void *data)
    /* The compiler checks buffers. Input attachments are read inside. */
    if ((tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms) ||
        tex->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
-       tex->texture_index >= bindings->texture_count ||
-       bindings->textures[tex->texture_index].input)
+       (!bindings->heap &&
+        (tex->texture_index >= bindings->texture_count ||
+         bindings->textures[tex->texture_index].input)))
       return false;
 
    b->cursor = nir_before_instr(&tex->instr);
@@ -450,7 +368,7 @@ lower_robust_fetch(nir_builder *b, nir_tex_instr *tex, void *data)
    const bool floating =
       nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
    nir_def *outside =
-      agx_nir_apple9_outside_texel(b, tex->texture_index, floating);
+      agx_nir_apple9_outside_texel(b, tex, floating);
    outside = nir_trim_vector(b, outside, tex->def.num_components);
    if (tex->def.bit_size == 16)
       outside = floating ? nir_f2f16(b, outside) : nir_u2u16(b, outside);
@@ -461,14 +379,228 @@ lower_robust_fetch(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+static bool
+needs_heap(nir_shader *nir, const struct texture_ctx *ctx)
+{
+   const VkDescriptorBindingFlags late =
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+      VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+      VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+      VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+   struct hk_apple9_bindings slots = {0};
+   /* For tests */
+   const bool all = debug_get_bool_option("HK_G15_HEAP", false);
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            for (unsigned i = 0; i < tex->num_srcs; ++i) {
+               const bool sampler =
+                  tex->src[i].src_type == nir_tex_src_sampler_deref;
+               if (!sampler && tex->src[i].src_type != nir_tex_src_texture_deref)
+                  continue;
+               nir_deref_instr *deref = nir_src_as_deref(tex->src[i].src);
+               nir_variable *var = nir_deref_instr_get_variable(deref);
+               if (!var)
+                  continue;
+               if (all || (get_binding(ctx, var)->flags & late))
+                  return true;
+               if (find_slot(deref, ctx->layouts,
+                             sampler ? slots.samplers : slots.textures,
+                             sampler ? &slots.sampler_count
+                                     : &slots.texture_count,
+                             HK_APPLE9_MAX_TEXTURES) < 0)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static nir_def *
+load_heap_desc(nir_builder *b, const struct texture_ctx *ctx, nir_def *src,
+               unsigned field, unsigned comps, nir_def **address)
+{
+   nir_deref_instr *deref = nir_def_as_deref(src);
+   const nir_variable *var = nir_deref_instr_get_variable(deref);
+   const struct hk_descriptor_set_binding_layout *binding =
+      get_binding(ctx, var);
+   nir_def *index = deref->deref_type == nir_deref_type_array
+                       ? deref->arr.index.ssa
+                       : nir_imm_int(b, 0);
+   if (ctx->robust)
+      index = nir_umin(b, index, nir_imm_int(b, binding->array_size - 1));
+
+   nir_def *set = nir_load_descriptor_set_agx(b, var->data.descriptor_set);
+   nir_def *offset = nir_iadd_imm(
+      b, nir_imul_imm(b, index, binding->stride), binding->offset);
+   if (address)
+      *address = nir_iadd(b, set, nir_u2u64(b, offset));
+   return nir_load_global_constant_offset(
+      b, comps, 32, set, nir_iadd_imm(b, offset, field), .align_mul = 4,
+      .access = ACCESS_CAN_SPECULATE);
+}
+
+#define DESC(field) offsetof(struct hk_apple9_image_descriptor, field)
+
+static nir_def *
+sampler_handle(nir_builder *b, nir_def *index, nir_def *bias)
+{
+   return nir_vec2(
+      b, nir_iand_imm(b, index, BITFIELD_MASK(HK_APPLE9_SAMPLER_HEAP_BITS)),
+      bias);
+}
+
+/* The state that other shaders are compiled for, see
+ * agx_nir_lower_apple9_sampler_state, is in bits of the descriptor. */
+static bool
+lower_texture_heap(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct texture_ctx *ctx = data;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *texture = nir_steal_tex_src(tex, nir_tex_src_texture_deref);
+   nir_def *sampler = nir_steal_tex_src(tex, nir_tex_src_sampler_deref);
+   nir_def *plane = nir_steal_tex_src(tex, nir_tex_src_plane);
+   if (!texture)
+      return false;
+   if (plane && nir_src_as_uint(nir_src_for_ssa(plane)))
+      ctx->bindings->unsupported = true;
+
+   const bool input =
+      is_input_attachment(
+         nir_deref_instr_get_variable(nir_def_as_deref(texture)));
+   ctx->bindings->heap_inputs |= input;
+
+   nir_def *address;
+   nir_def *word =
+      load_heap_desc(b, ctx, texture, DESC(texture), 1, &address);
+   nir_def *info = nir_iadd_imm(b, address, DESC(info));
+   nir_tex_instr_add_src(
+      tex, nir_tex_src_texture_handle,
+      nir_vec3(b,
+               nir_iand_imm(b, word, BITFIELD_MASK(HK_APPLE9_TEXTURE_HEAP_BITS)),
+               nir_unpack_64_2x32_split_x(b, info),
+               nir_unpack_64_2x32_split_y(b, info)));
+   tex->texture_index = tex->sampler_index = 0;
+   tex->texture_non_uniform = tex->sampler_non_uniform = false;
+
+   if (!sampler || !nir_tex_instr_need_sampler(tex)) {
+      if (ctx->robust && !input)
+         lower_robust_fetch(b, tex, ctx->bindings);
+      return true;
+   }
+
+   static_assert(DESC(lod_bias) == DESC(sampler_word) + 4, "one load");
+   nir_def *state =
+      load_heap_desc(b, ctx, sampler, DESC(sampler_word), 2, NULL);
+   nir_def *flags = nir_channel(b, state, 0), *bias = nir_channel(b, state, 1);
+   nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle,
+                         sampler_handle(b, flags, bias));
+
+   const int cmp = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+   if (cmp >= 0) {
+      nir_def *ref = tex->src[cmp].src.ssa;
+      nir_src_rewrite(
+         &tex->src[cmp].src,
+         nir_bcsel(b, nir_test_mask(b, word, HK_APPLE9_TEXTURE_CLAMP_REFERENCE),
+                   nir_fsat(b, ref), ref));
+   }
+
+   if ((tex->op == nir_texop_tex || tex->op == nir_texop_txl) && cmp < 0 &&
+       !tex->is_array &&
+       (tex->sampler_dim == GLSL_SAMPLER_DIM_1D ||
+        tex->sampler_dim == GLSL_SAMPLER_DIM_2D)) {
+      nir_def *coord = nir_steal_tex_src(tex, nir_tex_src_coord);
+      nir_push_if(b, nir_test_mask(b, flags, HK_APPLE9_SAMPLER_UNNORMALIZED));
+      nir_def *scaled[2];
+      for (unsigned c = 0; c < coord->num_components; ++c) {
+         nir_def *size =
+            nir_u2f32(b, agx_nir_apple9_texture_info(b, tex, c));
+         scaled[c] = nir_fdiv(b, nir_channel(b, coord, c),
+                              nir_f2fN(b, size, coord->bit_size));
+      }
+      nir_def *vec = nir_vec(b, scaled, coord->num_components);
+      nir_pop_if(b, NULL);
+      nir_tex_instr_add_src(tex, nir_tex_src_coord,
+                            nir_if_phi(b, vec, coord));
+   }
+
+   if (tex->op == nir_texop_lod) {
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *level = nir_channel(b, &tex->def, 0);
+      nir_def *nearest = nir_fadd_imm(
+         b, nir_fceil(b, nir_fadd_imm(b, level, 0.5)), -1.0);
+      level = nir_bcsel(b, nir_test_mask(b, flags, HK_APPLE9_SAMPLER_MIP_NEAREST),
+                        nearest, level);
+      nir_def_rewrite_uses_after(
+         &tex->def, nir_vec2(b, level, nir_channel(b, &tex->def, 1)));
+      return true;
+   }
+
+   /* As agx_nir_lower_custom_border, which leaves out comparisons, too. */
+   if (ctx->custom_border && cmp < 0) {
+      b->cursor = nir_after_instr(&tex->instr);
+      /* Stands for the result, behind the control flow. */
+      nir_def *uses = nir_mov(b, &tex->def);
+      nir_def_rewrite_uses_after(&tex->def, uses);
+      b->cursor = nir_after_instr(&tex->instr);
+      const nir_alu_type type = nir_alu_type_get_base_type(tex->dest_type);
+      nir_push_if(b, nir_test_mask(b, flags, HK_APPLE9_SAMPLER_CUSTOM_BORDER));
+      nir_def *border =
+         load_heap_desc(b, ctx, sampler, DESC(border), 4, NULL);
+      border = tex->op == nir_texop_tg4
+                  ? nir_replicate(b, nir_channel(b, border, tex->component),
+                                  tex->def.num_components)
+                  : nir_trim_vector(b, border, tex->def.num_components);
+      border = nir_convert_to_bit_size(b, border, type, tex->def.bit_size);
+      nir_tex_instr *white =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      nir_def *handle = sampler_handle(
+         b, nir_ushr_imm(b, flags, HK_APPLE9_SAMPLER_WHITE_SHIFT), bias);
+      nir_builder_instr_insert(b, &white->instr);
+      nir_src_rewrite(&white->src[nir_tex_instr_src_index(
+                                     white, nir_tex_src_sampler_handle)].src,
+                      handle);
+      /* The first border is zero, the second one. */
+      nir_def *mixed =
+         type == nir_type_float
+            ? nir_fadd(b, &tex->def,
+                       nir_fmul(b, nir_fsub(b, &white->def, &tex->def), border))
+            : nir_bcsel(b, nir_ine(b, &tex->def, &white->def), border,
+                        &tex->def);
+      nir_pop_if(b, NULL);
+      nir_def_replace(uses, nir_if_phi(b, mixed, &tex->def));
+   }
+   return true;
+}
+#undef DESC
+
 void
 hk_apple9_lower_textures(nir_shader *nir, struct hk_apple9_bindings *bindings,
                          struct vk_descriptor_set_layout *const *layouts,
-                         bool robust)
+                         bool robust, bool custom_border)
 {
-   struct texture_ctx ctx = {.bindings = bindings, .layouts = layouts};
+   struct texture_ctx ctx = {
+      .bindings = bindings,
+      .layouts = layouts,
+      .robust = robust,
+      .custom_border = custom_border,
+   };
    NIR_PASS(_, nir, nir_opt_constant_folding);
-   lower_dynamic_textures(nir);
+   if (needs_heap(nir, &ctx)) {
+      bindings->heap = true;
+      /* Before the reference of a comparison is clamped */
+      const nir_lower_tex_options options = {.lower_txp = ~0u};
+      NIR_PASS(_, nir, nir_lower_tex, &options);
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_texture_heap,
+               nir_metadata_none, &ctx);
+      return;
+   }
+
    NIR_PASS(_, nir, nir_shader_tex_pass, lower_texture_slot,
             nir_metadata_control_flow, &ctx);
    if (robust)
@@ -542,8 +674,7 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
    }
    if (shader->info.bindings.unsupported) {
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "G15: more than 16 textures or samplers, a dynamic "
-                       "index, or a multi-plane format");
+                       "G15: multi-plane format");
    }
    shader->info.writes_memory = nir->info.writes_memory;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -592,11 +723,10 @@ hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
    const struct hk_apple9_bindings *bindings = &shader->info.bindings;
    if (bindings->unsupported) {
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "G15: more than 16 textures or samplers, a dynamic "
-                       "texture index, a texel buffer, or an image without a "
+                       "G15: multi-plane format, or an image without a "
                        "format");
    }
-   if (bindings->texture_count) {
+   if (bindings->texture_count || bindings->heap) {
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       if (!has_side_effects(nir)) {
          shader->info.apple9.empty = true;

@@ -187,6 +187,16 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                       ? hk_apple9_format_word(format)
                       : 0,
       };
+      view->apple9_info = (struct agx_apple9_texture_info){
+         .width = view->vk.elements,
+         .outside_ones = hk_apple9_outside_ones(format, NULL),
+      };
+      VkResult result = hk_apple9_add_texture(device, view->apple9_texture,
+                                              &view->apple9_index);
+      if (result != VK_SUCCESS) {
+         vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
+         return result;
+      }
    }
 
    *pBufferView = hk_buffer_view_to_handle(view);
@@ -204,5 +214,6 @@ hk_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
    if (!view)
       return;
 
+   hk_apple9_remove_texture(device, view->apple9_index);
    vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
 }

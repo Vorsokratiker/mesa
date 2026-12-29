@@ -25,6 +25,8 @@ struct hk_image_view {
    /* The same as input attachment, which shaders read as an array. */
    uint8_t apple9_input[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
    struct agx_apple9_texture_info apple9_info;
+   /* Of both records in the table of the device */
+   uint32_t apple9_index, apple9_input_index;
 
    uint8_t plane_count;
    struct {

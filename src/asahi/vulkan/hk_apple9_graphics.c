@@ -116,10 +116,74 @@ hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader)
    shader->apple9_variants = NULL;
 }
 
-void
+static const struct agx_apple9_sampler fetch_sampler;
+
+VkResult
 hk_apple9_init_device(struct hk_device *dev)
 {
    simple_mtx_init(&dev->apple9.lock, mtx_plain);
+   if (!hk_is_apple9(&dev->dev))
+      return VK_SUCCESS;
+
+   VkResult result = hk_descriptor_table_init(
+      dev, &dev->apple9.textures, AGX_APPLE9_TEXTURE_TABLE_STRIDE,
+      1 << HK_APPLE9_TEXTURE_HEAP_BITS, 1 << HK_APPLE9_TEXTURE_HEAP_BITS);
+   if (result == VK_SUCCESS)
+      result = hk_descriptor_table_init(
+         dev, &dev->apple9.samplers, AGX_APPLE9_SAMPLER_TABLE_STRIDE,
+         1 << HK_APPLE9_SAMPLER_HEAP_BITS, 1 << HK_APPLE9_SAMPLER_HEAP_BITS);
+
+   uint32_t index;
+   uint8_t record[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
+   static_assert(sizeof(record) == AGX_APPLE9_SAMPLER_TABLE_STRIDE, "for both");
+   if (result == VK_SUCCESS) {
+      struct agx_texture_packed header;
+      agx_set_null_texture(&header);
+      agx_apple9_pack_texture(record, &(struct agx_apple9_texture){
+                                         .header = &header,
+                                         .address = AGX_ZERO_PAGE_ADDRESS,
+                                      });
+      result = hk_apple9_add_texture(dev, record, &index);
+      assert(result != VK_SUCCESS || index == 0);
+   }
+   if (result == VK_SUCCESS) {
+      agx_apple9_pack_sampler(record, &fetch_sampler);
+      result = hk_apple9_add_sampler(dev, record, &index);
+      assert(result != VK_SUCCESS || index == 0);
+   }
+   if (result != VK_SUCCESS)
+      hk_apple9_finish_device(dev);
+   return result;
+}
+
+VkResult
+hk_apple9_add_texture(struct hk_device *dev, const void *record,
+                      uint32_t *index)
+{
+   return hk_descriptor_table_add(dev, &dev->apple9.textures, record,
+                                  AGX_APPLE9_TEXTURE_TABLE_STRIDE, index);
+}
+
+void
+hk_apple9_remove_texture(struct hk_device *dev, uint32_t index)
+{
+   if (index)
+      hk_descriptor_table_remove(dev, &dev->apple9.textures, index);
+}
+
+VkResult
+hk_apple9_add_sampler(struct hk_device *dev, const void *record,
+                      uint32_t *index)
+{
+   return hk_descriptor_table_add(dev, &dev->apple9.samplers, record,
+                                  AGX_APPLE9_SAMPLER_TABLE_STRIDE, index);
+}
+
+void
+hk_apple9_remove_sampler(struct hk_device *dev, uint32_t index)
+{
+   if (index)
+      hk_descriptor_table_remove(dev, &dev->apple9.samplers, index);
 }
 
 void
@@ -128,6 +192,10 @@ hk_apple9_finish_device(struct hk_device *dev)
    free_variants(dev, dev->apple9.programs);
    if (dev->apple9.no_target)
       agx_va_free(&dev->dev, dev->apple9.no_target, true);
+   if (dev->apple9.textures.bo)
+      hk_descriptor_table_finish(dev, &dev->apple9.textures);
+   if (dev->apple9.samplers.bo)
+      hk_descriptor_table_finish(dev, &dev->apple9.samplers);
    simple_mtx_destroy(&dev->apple9.lock);
 }
 
@@ -1151,6 +1219,8 @@ struct stage_textures {
    const struct hk_buffer_view *buffers[16];
    uint16_t inputs; /* views that are input attachments */
    const struct hk_sampler *samplers[16];
+   /* Instead, the tables of the device */
+   bool heap, heap_inputs;
 };
 
 static const char *
@@ -1159,6 +1229,14 @@ read_descriptors(const struct hk_descriptor_state *desc,
                  struct agx_apple9_sampler_key keys[32])
 {
    const struct hk_apple9_bindings *bindings = &shader->info.bindings;
+
+   if (bindings->heap) {
+      /* All other state is in the descriptors, for the shader. */
+      out->heap = true;
+      out->heap_inputs = bindings->heap_inputs;
+      keys[0].seamless_cube_map = true;
+      return NULL;
+   }
 
    for (unsigned i = 0; i < bindings->texture_count + bindings->sampler_count;
         ++i) {
@@ -1239,6 +1317,13 @@ bind_textures(struct hk_cmd_buffer *cmd, const struct agx_apple9_render_stage *r
               const struct stage_textures *textures, unsigned stage,
               uint64_t *texture_table, uint64_t *sampler_table)
 {
+   if (textures->heap) {
+      const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      *texture_table = dev->apple9.textures.bo->va->addr;
+      *sampler_table = dev->apple9.samplers.bo->va->addr;
+      return;
+   }
+
    uint8_t table[17][AGX_APPLE9_TEXTURE_TABLE_STRIDE];
    unsigned count = 0;
    u_foreach_bit(i, rs->texture_mask) {
@@ -1286,6 +1371,10 @@ reads_written_zs(const struct hk_graphics_state *gfx,
 {
    const struct hk_image_view *z = gfx->render.depth_att.iview;
    const struct hk_image_view *s = gfx->render.stencil_att.iview;
+   /* Which images it reads is not known. */
+   if (textures->heap_inputs)
+      return (z && dyn->ds.depth.write_enable) ||
+             (s && dyn->ds.stencil.test_enable);
    u_foreach_bit(i, textures->inputs) {
       const struct vk_image *image = textures->views[i]->vk.image;
       if ((z && z->vk.image == image && dyn->ds.depth.write_enable) ||
