@@ -1978,6 +1978,10 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cfg.depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
       cfg.depth_clamp = !cfg.depth_clip;
       cfg.rasterizer_discard = discard;
+      /* Coverage from the pixel centre for all samples */
+      cfg.primitive_msaa =
+         record->object_type == AGX_OBJECT_TYPE_LINE &&
+         dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR;
    }
    static_assert(sizeof(cull) == sizeof(record->raster_control), "one word");
    memcpy(&record->raster_control, &cull, sizeof(cull));

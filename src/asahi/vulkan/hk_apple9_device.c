@@ -147,6 +147,8 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(KHR_maintenance9);
    KEEP(EXT_host_query_reset);
    KEEP(EXT_provoking_vertex);
+   KEEP(KHR_line_rasterization);
+   KEEP(EXT_line_rasterization);
    KEEP(KHR_pipeline_library);
    KEEP(EXT_graphics_pipeline_library);
    /* The vertex shader converts. */
@@ -281,6 +283,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(customBorderColorWithoutFormat);
    /* nonSeamlessCubeMap: wrong images, cause unknown. */
    KEEP(provokingVertexLast);
+   KEEP(bresenhamLines);
    KEEP(extendedDynamicState3ProvokingVertexMode);
    KEEP(multiViewport);
    KEEP(shaderOutputViewportIndex);
@@ -349,6 +352,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(extendedDynamicState3ColorBlendEquation);
    KEEP(extendedDynamicState3ColorWriteMask);
    KEEP(extendedDynamicState3DepthClipEnable);
+   KEEP(extendedDynamicState3LineRasterizationMode);
    if (dev->params.render_max_layers > 1)
       KEEP(multiview);
 #undef KEEP
