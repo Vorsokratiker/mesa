@@ -61,6 +61,8 @@ agx_g15_compute_select(const struct drm_asahi_params_global *params,
  *             (128 to 1024 bytes, powers of two)
  *   atomics   atomics whose returned value is used (a 4-byte per-thread
  *             atomic frame in the launch record)
+ *   tables    textures and samplers, and more than 18 buffers: the launch
+ *             takes tables instead of single addresses
  *   scratch   register spills and private arrays, up to the compiler's
  *             32 KiB per thread (per-thread frame sizes in the launch
  *             record, like the atomic frame) */
@@ -99,7 +101,9 @@ agx_g15_compute_shader_supported(const struct agx_apple9_compute_profile *p)
                 (p->resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_SHARED &&
                  agx_g15_compute_allowed("shared"));
    buffers = buffers && agx_g15_compute_allowed("buffers");
-   return p->abi == AGX_APPLE9_COMPUTE_ABI_DIRECT_BUFFERS &&
+   return (p->abi == AGX_APPLE9_COMPUTE_ABI_DIRECT_BUFFERS ||
+           (p->abi == AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES &&
+            agx_g15_compute_allowed("tables"))) &&
           (one_ssbo || buffers) &&
           ((!p->writes_global && !p->variable_local_size) ||
            agx_g15_compute_allowed("cl")) &&

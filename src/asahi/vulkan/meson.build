@@ -5,6 +5,7 @@ hk_files = files(
   'hk_apple9_device.c',
   'hk_apple9_dispatch.c',
   'hk_apple9_graphics.c',
+  'hk_apple9_image.c',
   'hk_apple9_shader.c',
   'hk_buffer.c',
   'hk_buffer.h',

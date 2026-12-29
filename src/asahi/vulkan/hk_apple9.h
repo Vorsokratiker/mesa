@@ -7,13 +7,16 @@
  * (src/asahi/lib/agx_apple9.h); these files connect them to Vulkan objects. */
 #pragma once
 
+#include "asahi/compiler/agx_compile_apple9.h"
 #include "agx_device.h"
 #include "libagx_dgc.h"
 #include "hk_private.h"
 
 #include "nir.h"
 
+struct agx_apple9_render_stage;
 struct agx_precompiled_shader;
+struct hk_image_view;
 struct hk_buffer;
 struct hk_cmd_buffer;
 struct hk_cs;
@@ -38,6 +41,15 @@ struct hk_apple9_image_descriptor {
    const struct hk_image_view *view;
    const struct hk_sampler *sampler;
 };
+
+/* Storage image descriptor, read by the shader. */
+struct hk_apple9_storage_image {
+   uint64_t address, layer_stride_B;
+   /* Rows of `pitch` tiles, or bytes in a linear image. */
+   uint32_t pitch, tile_w_log2, tile_h_log2;
+   uint32_t size[3];
+};
+#define HK_APPLE9_LINEAR 0xffffffffu
 
 static inline bool
 hk_is_apple9(const struct agx_device *dev)
@@ -68,6 +80,30 @@ struct hk_apple9_bindings;
 void hk_apple9_lower_textures(nir_shader *nir,
                               struct hk_apple9_bindings *bindings,
                               struct vk_descriptor_set_layout *const *layouts);
+void hk_apple9_lower_storage_images(
+   nir_shader *nir, struct hk_apple9_bindings *bindings,
+   struct vk_descriptor_set_layout *const *layouts);
+bool hk_apple9_is_storage_format(enum pipe_format format);
+void hk_apple9_fill_storage_image(struct hk_apple9_storage_image *out,
+                                  const struct hk_image_view *view);
+
+/* Compute shaders with textures are kept as NIR, too. samplers == NULL: check
+ * that the shader compiles, when it is created. */
+VkResult
+hk_apple9_get_compute(struct hk_device *dev, struct hk_shader *shader,
+                      const struct agx_apple9_sampler_key samplers[32],
+                      const struct agx_apple9_render_stage **stage,
+                      const struct agx_apple9_compute_profile **profile);
+
+struct hk_apple9_compute_textures {
+   const struct agx_apple9_render_stage *stage;
+   const struct agx_apple9_compute_profile *profile;
+   uint64_t textures, samplers, sysvals;
+};
+/* False: the command buffer has failed. */
+bool hk_apple9_bind_compute_textures(struct hk_cmd_buffer *cmd,
+                                     struct hk_shader *shader,
+                                     struct hk_apple9_compute_textures *out);
 VkResult hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
                                   struct hk_shader *shader);
 void hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader);

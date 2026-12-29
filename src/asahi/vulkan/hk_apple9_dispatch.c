@@ -41,7 +41,8 @@ hk_apple9_get_cdm(struct hk_cmd_buffer *cmd, struct hk_cs **ptr)
 static void
 dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
          const struct agx_apple9_compute_profile *profile, uint64_t root,
-         struct agx_grid grid, struct agx_workgroup local)
+         struct agx_grid grid, struct agx_workgroup local,
+         const struct hk_apple9_compute_textures *textures)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
@@ -67,6 +68,9 @@ dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
       addresses[i] =
          profile->resource_kind[i] == AGX_APPLE9_COMPUTE_RESOURCE_SHARED
             ? AGX_APPLE9_COMPUTE_SHARED_ROOT
+         : textures && profile->resource_binding[i] ==
+                          AGX_APPLE9_GRAPHICS_SYSVAL_BINDING
+            ? textures->sysvals
             : root;
    }
 
@@ -79,7 +83,8 @@ dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
    size_t size = 0;
    if (agx_apple9_prepare_compute_dispatch(
           &dev->dev, &cmd->apple9_pool, bo, profile, addresses,
-          profile->resource_binding_count, 0, 0, &geometry,
+          profile->resource_binding_count, textures ? textures->textures : 0,
+          textures ? textures->samplers : 0, &geometry,
           profile->preamble_size ? bo->va->addr + profile->preamble_offset : 0,
           &launch))
       size = agx_apple9_emit_dispatch(cs->current, launch, &geometry, 0, false,
@@ -103,10 +108,19 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 {
    if (s->info.apple9.empty)
       return;
+   assert(local.x && local.y && local.z);
 
-   dispatch(cmd, ptr, s->bo, &s->info.apple9.profile,
-            hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE),
-            grid, local);
+   uint64_t root =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+   if (s->info.apple9.textures) {
+      struct hk_apple9_compute_textures textures = {0};
+      if (hk_apple9_bind_compute_textures(cmd, s, &textures))
+         dispatch(cmd, ptr, textures.stage->bo, textures.profile, root, grid,
+                  local, &textures);
+      return;
+   }
+
+   dispatch(cmd, ptr, s->bo, &s->info.apple9.profile, root, grid, local, NULL);
 }
 
 void
@@ -115,5 +129,5 @@ hk_apple9_dispatch_precomp(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                            struct agx_grid grid, uint64_t data)
 {
    dispatch(cmd, ptr, prog->bo, &prog->apple9_profile, data, grid,
-            prog->b.workgroup);
+            prog->b.workgroup, NULL);
 }

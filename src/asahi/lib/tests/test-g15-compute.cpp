@@ -151,7 +151,7 @@ TEST(G15Compute, AdmitsQualifiedShadersAndRejectsTheRest)
    auto good = p;
 
    /* Qualified one after the other since the first profile. */
-   for (unsigned field = 0; field < 12; ++field) {
+   for (unsigned field = 0; field < 13; ++field) {
       SCOPED_TRACE(field);
       p = good;
       switch (field) {
@@ -167,6 +167,7 @@ TEST(G15Compute, AdmitsQualifiedShadersAndRejectsTheRest)
       case 9: p.preamble_size = 2; break;
       case 10: p.atomic_frame_size = 4; break;
       case 11: p.writes_global = true; break;
+      case 12: p.abi = AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES; break;
       }
       EXPECT_TRUE(agx_g15_compute_shader_supported(&p));
    }
@@ -176,7 +177,8 @@ TEST(G15Compute, AdmitsQualifiedShadersAndRejectsTheRest)
       SCOPED_TRACE(field);
       p = good;
       switch (field) {
-      case 0: p.abi = AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES; break;
+      case 0: p.abi = (enum agx_apple9_compute_abi)(
+                 AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES + 1); break;
       case 1: p.resource_binding_count = 0; break;
       case 2: p.resource_binding_count = AGX_APPLE9_COMPUTE_MAX_RESOURCES + 1; break;
       case 3:

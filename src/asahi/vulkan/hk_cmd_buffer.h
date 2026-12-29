@@ -529,12 +529,13 @@ struct hk_cmd_buffer {
    struct agx_apple9_uniform_draw apple9_previous;
    bool apple9_has_previous;
 
-   /* Apple9: last texture (0) and sampler (1) table per stage, for reuse */
+   /* Apple9: last texture (0) and sampler (1) table per stage
+    * (vertex, fragment, compute), for reuse */
    struct {
       uint64_t address;
       uint32_t size;
       uint8_t data[17 * AGX_APPLE9_TEXTURE_TABLE_STRIDE];
-   } apple9_tables[2][2];
+   } apple9_tables[3][2];
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,

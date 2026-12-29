@@ -337,6 +337,25 @@ lower_layer(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static VkResult
+store_nir(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true /* strip */);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   size_t size;
+   void *data;
+   blob_finish_get_buffer(&blob, &data, &size);
+   shader->code_ptr = data;
+   shader->code_size = size;
+   return VK_SUCCESS;
+}
+
 VkResult
 hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
                          struct hk_shader *shader)
@@ -367,20 +386,7 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
                              ~nir->info.perspective_varyings;
    }
 
-   struct blob blob;
-   blob_init(&blob);
-   nir_serialize(&blob, nir, true /* strip */);
-   if (blob.out_of_memory) {
-      blob_finish(&blob);
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   size_t size;
-   void *data;
-   blob_finish_get_buffer(&blob, &data, &size);
-   shader->code_ptr = data;
-   shader->code_size = size;
-   return VK_SUCCESS;
+   return store_nir(dev, nir, shader);
 }
 
 /* Whether the shader does anything visible, including through instructions the
@@ -410,6 +416,28 @@ hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
                           struct hk_shader *shader)
 {
    lower_root(nir);
+
+   const struct hk_apple9_bindings *bindings = &shader->info.bindings;
+   if (bindings->unsupported) {
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "G15: more than 16 textures or samplers, a dynamic "
+                       "texture index, a texel buffer, or an image without a "
+                       "format");
+   }
+   if (bindings->texture_count) {
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      if (!has_side_effects(nir)) {
+         shader->info.apple9.empty = true;
+         return VK_SUCCESS;
+      }
+      shader->info.apple9.textures = true;
+      /* Dispatches count threads with it. */
+      static_assert(sizeof(shader->b.info.workgroup_size) ==
+                       sizeof(nir->info.workgroup_size), "same type");
+      memcpy(shader->b.info.workgroup_size, nir->info.workgroup_size,
+             sizeof(nir->info.workgroup_size));
+      return store_nir(dev, nir, shader);
+   }
 
    struct agx_apple9_compute_profile *profile = &shader->info.apple9.profile;
    const char *reason = NULL;
@@ -442,6 +470,15 @@ hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
          profile->resource_binding[i] == HK_APPLE9_ROOT_BINDING;
    }
 
+   if ((!interface || !agx_g15_compute_shader_supported(profile)) &&
+       debug_get_bool_option("HK_G15_PRINT_FAILED", false)) {
+      fprintf(stderr, "Apple9 compute launch: abi %d, atomic frame %u:",
+              profile->abi, profile->atomic_frame_size);
+      for (unsigned i = 0; i < profile->resource_binding_count; ++i)
+         fprintf(stderr, " %u@%u", profile->resource_kind[i],
+                 profile->resource_binding[i]);
+      fprintf(stderr, "\n");
+   }
    if (textures || !interface || !agx_g15_compute_shader_supported(profile)) {
       free(shader->b.binary);
       shader->b.binary = NULL;
@@ -458,7 +495,8 @@ hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
 VkResult
 hk_apple9_upload_shader(struct hk_device *dev, struct hk_shader *shader)
 {
-   if (shader->info.stage != MESA_SHADER_COMPUTE || shader->info.apple9.empty)
+   if (shader->info.stage != MESA_SHADER_COMPUTE ||
+       shader->info.apple9.empty || shader->info.apple9.textures)
       return VK_SUCCESS;
 
    size_t size = shader->b.info.binary_size;

@@ -100,6 +100,10 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
                      (channel->pure_integer
                          ? 0
                          : VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
+      if (hk_apple9_is_storage_format(p_format))
+         features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
+      if (p_format == PIPE_FORMAT_R32_UINT || p_format == PIPE_FORMAT_R32_SINT)
+         features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
       return features;
    }
 

@@ -843,14 +843,16 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    /* Turn cache flushes into image coherency bits while we still have derefs */
    NIR_PASS(_, nir, nir_lower_memory_model);
 
-   NIR_PASS(_, nir, nir_lower_robust_access, should_lower_robust, NULL);
+   if (!hk_is_apple9(&dev->dev))
+      NIR_PASS(_, nir, nir_lower_robust_access, should_lower_robust, NULL);
 
    /* We must do early lowering before hk_nir_lower_descriptors, since this will
     * create lod_bias instructions.
     */
-   if (hk_is_apple9(&dev->dev))
+   if (hk_is_apple9(&dev->dev)) {
       hk_apple9_lower_textures(nir, bindings, set_layouts);
-   else
+      hk_apple9_lower_storage_images(nir, bindings, set_layouts);
+   } else
       NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);
 
    struct hk_instance *instance = hk_physical_device_instance(
@@ -1106,7 +1108,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       if (result != VK_SUCCESS)
          return result;
 
-      if (sw_stage == MESA_SHADER_COMPUTE) {
+      if (sw_stage == MESA_SHADER_COMPUTE && !shader->info.apple9.textures) {
          shader->code_ptr = shader->b.binary;
          shader->code_size = shader->b.info.binary_size;
       }
@@ -1115,6 +1117,11 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       result = hk_init_link_ht(shader, sw_stage);
       if (result != VK_SUCCESS)
          return vk_error(dev, result);
+      if (shader->info.apple9.textures) {
+         const struct agx_apple9_render_stage *stage;
+         const struct agx_apple9_compute_profile *profile;
+         return hk_apple9_get_compute(dev, shader, NULL, &stage, &profile);
+      }
       return hk_apple9_upload_shader(dev, shader);
    }
 

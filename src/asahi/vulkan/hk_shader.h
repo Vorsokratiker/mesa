@@ -129,6 +129,8 @@ struct hk_shader_info {
    struct {
       struct agx_apple9_compute_profile profile;
       bool empty;
+      /* Kept as NIR and compiled per sampler state. */
+      bool textures;
    } apple9;
 
    /* Fragment inputs by interpolation, for the vertex shader's outputs

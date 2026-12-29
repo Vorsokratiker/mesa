@@ -170,6 +170,16 @@ write_storage_image_view_desc(struct hk_descriptor_set *set,
       assert(view->plane_count == 1);
       uint8_t plane = 0;
 
+      if (view->vk.base.device &&
+          hk_is_apple9(&container_of(view->vk.base.device, struct hk_device,
+                                     vk)->dev)) {
+         struct hk_apple9_storage_image image;
+         static_assert(sizeof(image) <= sizeof(desc), "fits the descriptor");
+         hk_apple9_fill_storage_image(&image, view);
+         write_desc(set, binding, elem, &image, sizeof(image));
+         return;
+      }
+
       desc.tex = view->planes[plane].ro_storage;
       desc.pbe = view->planes[plane].storage;
    } else {
