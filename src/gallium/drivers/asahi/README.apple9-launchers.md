@@ -7,7 +7,7 @@ constructed from source. Coverage shaders use the same entry ABI as other
 fragment shaders. No executable fragments, carrier files, render seed or
 external division table are required at runtime.
 
-`agx_apple9_launch.c` accepts the USC entry offset, resource addresses,
+`src/asahi/lib/agx_apple9_launch.c` accepts the USC entry offset, resource addresses,
 compiler publication requirements, independent frame extents, tile layout and
 threadgroup-memory size. `agx_apple9.c` supplies those live parameters. The
 fragment importer, library parser, external loader and fragment exporter have

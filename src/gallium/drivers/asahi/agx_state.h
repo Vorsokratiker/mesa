@@ -33,7 +33,7 @@
 #include "util/rwlock.h"
 #include "util/u_range.h"
 #include "agx_bg_eot.h"
-#include "agx_apple9.h"
+#include "asahi/lib/agx_apple9.h"
 #include "agx_helpers.h"
 #include "agx_nir_texture.h"
 

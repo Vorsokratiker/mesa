@@ -59,7 +59,7 @@ static _Atomic uint64_t apple9_program_serial;
 #include "util/u_prim.h"
 #include "util/u_transfer.h"
 #include "util/u_upload_mgr.h"
-#include "agx_apple9.h"
+#include "asahi/lib/agx_apple9.h"
 #include "agx_bg_eot.h"
 #include "agx_bo.h"
 #include "agx_device.h"

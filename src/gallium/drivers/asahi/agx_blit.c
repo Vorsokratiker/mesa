@@ -27,7 +27,7 @@
 #include "util/u_surface.h"
 #include "agx_state.h"
 #include "compiler/nir/nir_format_convert.h"
-#include "agx_apple9.h"
+#include "asahi/lib/agx_apple9.h"
 #include "glsl_types.h"
 #include "nir.h"
 #include "nir_builder_opcodes.h"
