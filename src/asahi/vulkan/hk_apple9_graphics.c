@@ -32,7 +32,7 @@
 /* Uniform buffer with the first vertex (base vertex of an indexed draw), the
  * base instance at 4 and the draw index at 8. */
 struct draw_params {
-   uint32_t first_vertex, base_instance, draw_id;
+   uint32_t first_vertex, base_instance;
 };
 
 static void PRINTFLIKE(2, 3)
@@ -207,6 +207,45 @@ store_own_z(nir_shader *nir)
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+/* agx_nir_lower_cull_distance_vs writes a flag per half-space: 1 if the vertex
+ * is inside. A primitive is culled if one is 0 at all vertices, so it is 0 at
+ * the pixel and does not change around it. */
+static void
+lower_cull_flags(nir_shader *nir, const struct agx_apple9_varying_layout *in)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *culled = NULL;
+
+   for (unsigned i = 0; i < 8; ++i) {
+      const unsigned slot = VARYING_SLOT_CULL_PRIMITIVE + i / 4;
+      if (!(in->mask[slot] & BITFIELD_BIT(i & 3)))
+         continue;
+      nir_def *flag = nir_load_interpolated_input(
+         &b, 1, 32,
+         nir_load_barycentric_pixel(&b, 32,
+                                    .interp_mode = INTERP_MODE_NOPERSPECTIVE),
+         nir_imm_int(&b, 0), .component = i & 3,
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = slot, .num_slots = 1});
+      nir_def *zero = nir_iand(
+         &b, nir_feq_imm(&b, flag, 0),
+         nir_iand(&b, nir_feq_imm(&b, nir_ddx(&b, flag), 0),
+                  nir_feq_imm(&b, nir_ddy(&b, flag), 0)));
+      culled = culled ? nir_ior(&b, culled, zero) : zero;
+      nir->info.inputs_read |= BITFIELD64_BIT(slot);
+   }
+   if (!culled)
+      return;
+
+   nir_demote_if(&b, culled);
+   nir->info.fs.uses_discard = true;
+   nir->info.fs.needs_coarse_quad_helper_invocations = true;
+   BITSET_SET(nir->info.system_values_read,
+              SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL);
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 /* A vertex shader may be there for its stores only. The hardware wants a
  * position: one that is outside. */
 static void
@@ -241,6 +280,8 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
    struct agx_shader_part part = {0};
    struct agx_apple9_texture_mapping mapping;
    const char *reason = NULL;
+   if (fs)
+      lower_cull_flags(nir, &fs->varyings);
    if (fs && fs->late_zs)
       force_late_zs(nir);
    if (nir->info.stage == MESA_SHADER_VERTEX)
@@ -1003,12 +1044,15 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
 
    memset(key, 0, sizeof(*key));
    layout->draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING;
+   layout->clip_distance_enable = 0xff;
    layout->ignore_point_size =
       dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
    if (fs) {
       layout->outputs_flat = fs->info.fs_flat;
       layout->outputs_linear = fs->info.fs_linear;
    }
+   layout->outputs_linear |=
+      BITFIELD64_RANGE(VARYING_SLOT_CULL_PRIMITIVE, 2);
 
    unsigned slot = 0;
    u_foreach_bit(a, vs->info.vs.attribs_read) {
@@ -1304,8 +1348,7 @@ bind_buffers(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
          address = upload_sysvals(cmd, textures);
       } else if (binding == HK_APPLE9_DRAW_PARAMS_BINDING &&
                  agx_is_indirect(draw->b)) {
-         /* The first two members, in the draw command itself. The draw index
-          * is behind a feature that is not offered. */
+         /* In the draw command itself. */
          static_assert(offsetof(struct draw_params, first_vertex) == 0 &&
                           offsetof(struct draw_params, base_instance) == 4,
                        "order of the draw commands");
@@ -1317,9 +1360,10 @@ bind_buffers(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
          const struct draw_params params = {
             .first_vertex = draw->indexed ? draw->index_bias : draw->start,
             .base_instance = draw->start_instance,
-            .draw_id = draw_id,
          };
          address = hk_pool_upload(cmd, &params, sizeof(params), 16);
+      } else if (binding == HK_APPLE9_DRAW_ID_BINDING) {
+         address = hk_pool_upload(cmd, &draw_id, sizeof(draw_id), 16);
       } else if (!stage && binding >= 32 && binding < 32 + AGX_MAX_VBUFS) {
          address = gfx->vb[binding - 32].addr;
          address = address ? address & ~3ull : AGX_ZERO_PAGE_ADDRESS;

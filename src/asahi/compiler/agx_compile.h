@@ -133,6 +133,9 @@ agx_apple9_varying_supported(unsigned location)
           location == VARYING_SLOT_PRIMITIVE_ID ||
           location == VARYING_SLOT_CLIP_VERTEX ||
           location == VARYING_SLOT_CLIP_DIST0 || location == VARYING_SLOT_CLIP_DIST1 ||
+          /* From agx_nir_lower_cull_distance_vs. */
+          location == VARYING_SLOT_CULL_PRIMITIVE ||
+          location == VARYING_SLOT_CULL_PRIMITIVE + 1 ||
           (location >= VARYING_SLOT_VAR0 && location <= VARYING_SLOT_VAR31);
 }
 

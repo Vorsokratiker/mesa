@@ -32,6 +32,7 @@ struct vk_properties;
  * AGX_APPLE9_GRAPHICS_SYSVAL_BINDING belongs to the compiler. */
 #define HK_APPLE9_ROOT_BINDING        0
 #define HK_APPLE9_DRAW_PARAMS_BINDING 240
+#define HK_APPLE9_DRAW_ID_BINDING     241
 
 /* Apple9 texture instructions name slots of two tables per draw and stage.
  * The tables are filled while the draw is recorded, so image and sampler

@@ -198,7 +198,7 @@ hk_apple9_graphics_nir_options(void)
 static bool
 lower_draw_param(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
-   unsigned offset;
+   unsigned binding = HK_APPLE9_DRAW_PARAMS_BINDING, offset;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_base_vertex:
    case nir_intrinsic_load_first_vertex:
@@ -208,7 +208,9 @@ lower_draw_param(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
       offset = 4;
       break;
    case nir_intrinsic_load_draw_id:
-      offset = 8;
+      /* Not in the command of an indirect draw. */
+      binding = HK_APPLE9_DRAW_ID_BINDING;
+      offset = 0;
       break;
    default:
       return false;
@@ -216,7 +218,7 @@ lower_draw_param(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *value =
-      nir_load_ubo(b, 1, 32, nir_imm_int(b, HK_APPLE9_DRAW_PARAMS_BINDING),
+      nir_load_ubo(b, 1, 32, nir_imm_int(b, binding),
                    nir_imm_int(b, offset), .align_mul = 4,
                    .range_base = offset, .range = 4);
    nir_def_replace(&intr->def, nir_u2uN(b, value, intr->def.bit_size));
@@ -464,6 +466,15 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
    lower_root(nir);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_layer,
             nir_metadata_control_flow, NULL);
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      /* As in hk_lower_hw_vs: pointSizeRange. */
+      NIR_PASS(_, nir, nir_lower_point_size, 1.0f, 511.95f);
+      if (nir->info.cull_distance_array_size) {
+         NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL,
+                  NULL);
+         NIR_PASS(_, nir, agx_nir_lower_cull_distance_vs);
+      }
+   }
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    if (debug_get_bool_option("HK_G15_PRINT_FAILED", false) &&
