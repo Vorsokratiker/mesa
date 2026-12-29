@@ -571,6 +571,8 @@ struct hk_cmd_buffer {
 VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
 
+bool hk_rast_discard(struct hk_cmd_buffer *cmd);
+
 uint64_t hk_condition(struct hk_cmd_buffer *cmd, uint64_t args, unsigned words,
                       enum agx_barrier barrier);
 

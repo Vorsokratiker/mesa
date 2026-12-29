@@ -1298,11 +1298,11 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA)
       return "primitive topology";
    /* Without rasterization, pipelines leave this out. */
-   const bool discard = dyn->rs.rasterizer_discard_enable;
+   const bool discard = hk_rast_discard(cmd);
    if (!discard && MAX2(dyn->ms.rasterization_samples, 1) !=
                       gfx->render.tilebuffer.nr_samples)
       return "sample count other than that of the targets";
-   if (!dyn->vp.viewport_count && !dyn->rs.rasterizer_discard_enable)
+   if (!dyn->vp.viewport_count && !hk_rast_discard(cmd))
       return "number of viewports";
    if (dyn->ds.depth.bounds_test.enable)
       return "depth bounds test";
@@ -1386,7 +1386,8 @@ fill_vertex_layout(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
       return NULL;
 
    layout->check_elements =
-      features->robustBufferAccess || features->nullDescriptor;
+      features->robustBufferAccess || features->nullDescriptor ||
+      features->pipelineRobustness;
    if (layout->check_elements) {
       layout->count_ubo = HK_APPLE9_ROOT_BINDING;
       layout->count_offset = hk_root_descriptor_offset(draw.attrib_clamps);
@@ -1929,7 +1930,7 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       &cmd->vk.dynamic_graphics_state;
    const bool has_depth = cs->cr.depth.buffer != 0;
    const bool z_test = has_depth && dyn->ds.depth.test_enable;
-   const bool discard = dyn->rs.rasterizer_discard_enable;
+   const bool discard = hk_rast_discard(cmd);
 
    const bool has_stencil = cs->cr.stencil.buffer != 0;
    const bool s_test = has_stencil && dyn->ds.stencil.test_enable;
@@ -2102,7 +2103,7 @@ set_free_samples(struct hk_cmd_buffer *cmd)
       &cmd->vk.dynamic_graphics_state;
    const unsigned samples = MAX2(dyn->ms.rasterization_samples, 1);
 
-   if (dyn->rs.rasterizer_discard_enable ||
+   if (hk_rast_discard(cmd) ||
        samples == render->tilebuffer.nr_samples || render->depth_att.iview ||
        render->stencil_att.iview)
       return;
@@ -2144,7 +2145,7 @@ emit_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t draw_id,
    const enum mesa_prim prim = hk_rast_prim(cmd);
    const struct hk_shader *vs = hk_bound_hw_vs(gfx);
    const struct hk_shader *fs =
-      gfx->shaders[MESA_SHADER_FRAGMENT] && !dyn->rs.rasterizer_discard_enable
+      gfx->shaders[MESA_SHADER_FRAGMENT] && !hk_rast_discard(cmd)
          ? hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
          : NULL;
    const bool indirect = agx_is_indirect(draw.b);
@@ -2333,7 +2334,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    const enum mesa_prim prim = hk_rast_prim(cmd);
    struct hk_shader *vs = hk_bound_hw_vs(gfx);
    struct hk_shader *fs =
-      gfx->shaders[MESA_SHADER_FRAGMENT] && !dyn->rs.rasterizer_discard_enable
+      gfx->shaders[MESA_SHADER_FRAGMENT] && !hk_rast_discard(cmd)
          ? hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
          : NULL;
 
@@ -2344,7 +2345,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       counts_prims |= gfx->prims_query[i] != 0;
    if (!cmd->in_meta)
       hk_apple9_count_input(cmd, draw);
-   if (dyn->rs.rasterizer_discard_enable && !cmd->state.gfx.xfb_enabled &&
+   if (hk_rast_discard(cmd) && !cmd->state.gfx.xfb_enabled &&
        !stores &&
        !(prerast && (desc->root.draw.pipeline_stats_flags || counts_prims)))
       return;
@@ -2400,7 +2401,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
                  gfx->render.tilebuffer.nr_samples);
 
    const enum agx_visibility_mode query =
-      dyn->rs.rasterizer_discard_enable ? AGX_VISIBILITY_MODE_NONE
+      hk_rast_discard(cmd) ? AGX_VISIBILITY_MODE_NONE
                                         : gfx->occlusion.mode;
    bool split = false;
    if (query) {
@@ -2520,7 +2521,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
          return;
       /* The compute shaders had all other side effects. Transform feedback is
        * written by the hardware vertex shader. */
-      if (dyn->rs.rasterizer_discard_enable && !vs->info.writes_memory)
+      if (hk_rast_discard(cmd) && !vs->info.writes_memory)
          return;
    }
    for (unsigned i = 0; i < nr_passes; ++i)

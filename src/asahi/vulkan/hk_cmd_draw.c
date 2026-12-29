@@ -103,7 +103,7 @@ print_draw(struct agx_draw d, FILE *fp)
    fprintf(fp, "\n");
 }
 
-static bool
+bool
 hk_rast_discard(struct hk_cmd_buffer *cmd)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;

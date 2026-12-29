@@ -137,6 +137,11 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(EXT_attachment_feedback_loop_layout);
    KEEP(EXT_host_image_copy);
    KEEP(EXT_robustness2);
+   KEEP(EXT_pipeline_robustness);
+   KEEP(EXT_non_seamless_cube_map);
+   KEEP(EXT_image_2d_view_of_3d);
+   KEEP(KHR_pipeline_binary);
+   KEEP(KHR_shader_quad_control);
    KEEP(EXT_descriptor_indexing);
    KEEP(EXT_mutable_descriptor_type);
    KEEP(VALVE_mutable_descriptor_type);
@@ -281,7 +286,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(hostImageCopy);
    KEEP(customBorderColors);
    KEEP(customBorderColorWithoutFormat);
-   /* nonSeamlessCubeMap: wrong images, cause unknown. */
+   KEEP(nonSeamlessCubeMap);
    KEEP(provokingVertexLast);
    KEEP(bresenhamLines);
    KEEP(extendedDynamicState3ProvokingVertexMode);
@@ -337,6 +342,14 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(runtimeDescriptorArray);
    KEEP(mutableDescriptorType);
    KEEP(robustBufferAccess2);
+   KEEP(pipelineRobustness);
+   KEEP(image2DViewOf3D);
+   KEEP(sampler2DViewOf3D);
+   KEEP(pipelineBinaries);
+   KEEP(shaderQuadControl);
+   KEEP(extendedDynamicState2PatchControlPoints);
+   KEEP(extendedDynamicState3TessellationDomainOrigin);
+   KEEP(extendedDynamicState3RasterizationStream);
    KEEP(robustImageAccess2);
    KEEP(nullDescriptor);
    KEEP(colorWriteEnable);

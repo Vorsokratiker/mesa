@@ -307,14 +307,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    /* A null buffer is one of size zero, so it needs the checks. Without them
     * the G15 kernel counts every read of it as a GPU fault. */
-   if (hk_is_apple9(&pdev->dev) && dev->vk.enabled_features.nullDescriptor &&
-       dev->vk.robustness_state.storage_buffers ==
-          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
-      const VkPipelineRobustnessBufferBehaviorEXT robust =
-         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
-      dev->vk.robustness_state.storage_buffers = robust;
-      dev->vk.robustness_state.uniform_buffers = robust;
-   }
+   if (hk_is_apple9(&pdev->dev) && dev->vk.enabled_features.nullDescriptor)
+      dev->vk.always_check_buffers = true;
 
    dev->vk.shader_ops = &hk_device_shader_ops;
    dev->vk.command_dispatch_table = &dev->cmd_dispatch;
