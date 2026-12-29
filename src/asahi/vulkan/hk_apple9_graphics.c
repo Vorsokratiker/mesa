@@ -821,8 +821,6 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
 
    if (!gfx->render.cr.eot.main.usc)
       return "render pass";
-   if (agx_is_indirect(draw->b))
-      return "indirect draw";
    if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
        gfx->shaders[MESA_SHADER_GEOMETRY])
@@ -1162,6 +1160,17 @@ bind_buffers(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
          address = gfx->root;
       } else if (binding == AGX_APPLE9_GRAPHICS_SYSVAL_BINDING) {
          address = upload_sysvals(cmd, textures);
+      } else if (binding == HK_APPLE9_DRAW_PARAMS_BINDING &&
+                 agx_is_indirect(draw->b)) {
+         /* The first two members, in the draw command itself. The draw index
+          * is behind a feature that is not offered. */
+         static_assert(offsetof(struct draw_params, first_vertex) == 0 &&
+                          offsetof(struct draw_params, base_instance) == 4,
+                       "order of the draw commands");
+         address = draw->b.ptr +
+                   (draw->indexed
+                       ? offsetof(VkDrawIndexedIndirectCommand, vertexOffset)
+                       : offsetof(VkDrawIndirectCommand, firstVertex));
       } else if (binding == HK_APPLE9_DRAW_PARAMS_BINDING) {
          const struct draw_params params = {
             .first_vertex = draw->indexed ? draw->index_bias : draw->start,
@@ -1354,7 +1363,9 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
 
    /* No primitive, and no shader stage has side effects. */
    const enum agx_object_type object = object_type(dyn->ia.primitive_topology);
-   if (draw.b.count[0] < (object == AGX_OBJECT_TYPE_TRIANGLE ? 3
+   const bool indirect = agx_is_indirect(draw.b);
+   if (!indirect &&
+       draw.b.count[0] < (object == AGX_OBJECT_TYPE_TRIANGLE ? 3
                           : object == AGX_OBJECT_TYPE_LINE   ? 2
                                                              : 1))
       return;
@@ -1461,11 +1472,12 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    pipeline.flatshade_first = true;
    pipeline.primitive = hw_primitive(dyn->ia.primitive_topology);
 
-   const unsigned count = draw.b.count[0], instances = draw.b.count[1];
+   const unsigned count = indirect ? 0 : draw.b.count[0];
+   const unsigned instances = indirect ? 0 : draw.b.count[1];
    if (draw.indexed) {
       const struct hk_index_buffer_state *index = &gfx->index;
       const unsigned size = agx_index_size_to_B(index->size);
-      const uint64_t start = (uint64_t)draw.start * size;
+      const uint64_t start = indirect ? 0 : (uint64_t)draw.start * size;
       if (start >= index->buffer.range) {
          unsupported(cmd, "indices outside the index buffer");
          return;
@@ -1473,7 +1485,8 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       pipeline.index_size = size;
       pipeline.index_buffer = index->buffer.addr + start;
       pipeline.index_extent =
-         MIN2(index->buffer.range - start, (uint64_t)count * size);
+         indirect ? index->buffer.range
+                  : MIN2(index->buffer.range - start, (uint64_t)count * size);
       pipeline.primitive_restart = draw.restart;
       pipeline.restart_index = draw.restart ? index->restart : 0;
    }
@@ -1493,9 +1506,11 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
 
    hk_ensure_cs_has_space(cmd, cs, 0x200);
    uint8_t *start = cs->current;
-   uint8_t *end = agx_apple9_emit_direct_draw(
-      start, &pipeline, count, instances,
-      draw.indexed ? draw.index_bias : draw.start);
+   uint8_t *end =
+      indirect ? agx_apple9_emit_indirect_draw(start, &pipeline, draw.b.ptr)
+               : agx_apple9_emit_direct_draw(
+                    start, &pipeline, count, instances,
+                    draw.indexed ? draw.index_bias : draw.start);
    if (dev->dev.apple9_trace) {
       fprintf(stderr, "APPLE9_VDM bytes=");
       for (const uint8_t *p = start; p < end; ++p)
@@ -1511,6 +1526,9 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       u_decomposed_prims_for_vertices(
          vk_topology_to_mesa(dyn->ia.primitive_topology), count) *
       (uint64_t)instances;
+   /* An unknown number: as for a large draw. */
+   if (indirect)
+      cs->apple9_prims += dev->dev.g15_long_list_prims + 1;
 }
 
 /*

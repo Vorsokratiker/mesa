@@ -434,7 +434,8 @@ agx_apple9_prepare_compute_dispatch(
    if (agx_g15_runs_compute(dev) &&
        (!agx_g15_compute_shader_supported(profile) || !resources[0] ||
         ((textures || samplers) && !agx_g15_compute_allowed("tables")) ||
-        geometry->mode != AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT ||
+        (geometry->mode != AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT &&
+         !agx_g15_compute_allowed("indirect")) ||
         (!agx_g15_compute_allowed("grid") &&
          (geometry->threads[0] != geometry->local[0] ||
           geometry->threads[1] != geometry->local[1] ||

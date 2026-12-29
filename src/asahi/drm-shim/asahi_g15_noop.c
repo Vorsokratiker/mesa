@@ -326,16 +326,30 @@ check_compute(const struct drm_asahi_cmd_compute *c)
          break;
       if (w[0] >> 29)
          REJECT("dispatch %u: unknown record %08x", count, w[0]);
-      if (at + sizeof(w) >= end || !gpu_read(at, w, sizeof(w)))
+      const uint32_t mode = (w[0] >> 27) & 3;
+      if (mode > 1)
+         REJECT("dispatch %u: indirect local size", count);
+      const size_t size =
+         mode ? AGX_APPLE9_COMPUTE_INDIRECT_CDM_RECORD_SIZE : sizeof(w);
+      if (at + size >= end || !gpu_read(at, w, size))
          REJECT("dispatch %u: record runs past the end", count);
-      if (w[0] & 0x18000000)
-         REJECT("dispatch %u: indirect", count);
+      if (mode) {
+         /* Checked like the direct record. The counts may be written by an
+          * earlier dispatch, so they are not known here. */
+         uint64_t groups = (uint64_t)w[4] << 32 | w[5];
+         if (groups & 3 || !mapped(groups, 12, DRM_ASAHI_BIND_READ))
+            REJECT("dispatch %u: group counts at %#" PRIx64 " are not mapped",
+                   count, groups);
+         w[10] = w[9];
+         memmove(&w[7], &w[6], 12);
+         memcpy(&w[4], &w[7], 12);
+      }
       if ((w[10] & 0x60000000) != 0x60000000)
          REJECT("dispatch %u: no barrier word (%08x)", count, w[10]);
       int ret = check_dispatch(w, count);
       if (ret)
          return ret;
-      at += sizeof(w);
+      at += size;
    }
    if (at + 4 != end)
       REJECT("compute stream ends %" PRId64 " bytes after its terminator",
@@ -381,28 +395,47 @@ check_draw(const uint32_t *w, unsigned index, unsigned *words)
       REJECT("draw %u: launch record %#" PRIx64 " is not mapped", index,
              launch);
 
-   if (!indexed) {
+   /* Indirect draws have an address in place of counts and offsets. */
+   const uint32_t type = indexed ? d[2] : d[0];
+   const bool indirect = (type & 0xff000000) == 0x64000000;
+   uint32_t extent = indexed ? d[indirect ? 6 : 7] : 0;
+   if (indirect) {
+      if ((type & (indexed ? 0xfff000ff : 0xffff00ff)) !=
+             (indexed ? 0x64300000 : 0x64040000) ||
+          (indexed && d[7] != 1))
+         REJECT("draw %u: unknown indirect draw %08x", index, type);
+      const uint32_t *ptr = d + (indexed ? 4 : 1);
+      uint64_t args = (uint64_t)ptr[0] << 32 | ptr[1];
+      if (args & 3 || !mapped(args, indexed ? 20 : 16, DRM_ASAHI_BIND_READ))
+         REJECT("draw %u: draw command at %#" PRIx64 " is not mapped", index,
+                args);
+   } else if (!indexed) {
       if ((d[0] & 0xffff00ff) != 0x61c40000 || !d[1] || !d[2])
          REJECT("draw %u: %08x, %u vertices, %u instances", index, d[0], d[1],
                 d[2]);
    } else {
-      uint64_t start = USC_BASE + d[3];
       if ((d[2] & 0xfff000ff) != 0x61f00000 || !d[4] || !d[5] || d[8] != 1)
          REJECT("draw %u: %08x, %u indices, %u instances", index, d[2], d[4],
                 d[5]);
+   }
+   if (indexed) {
+      uint64_t start = USC_BASE + d[3];
       if (start < params.usc_window_start ||
-          !mapped(start & ~3ull, (d[7] + 1ull) * 4, DRM_ASAHI_BIND_READ))
+          !mapped(start & ~3ull, (extent + 1ull) * 4, DRM_ASAHI_BIND_READ))
          REJECT("draw %u: indices at %#" PRIx64 " are not mapped", index,
                 start);
    }
 
-   if (verbose)
+   if (verbose && indirect)
+      fprintf(stderr, "asahi shim:   draw %u: indirect%s\n", index,
+              indexed ? ", indexed" : "");
+   else if (verbose)
       fprintf(stderr,
               "asahi shim:   draw %u: %u %s, %u instances, state %#" PRIx64
               ", launch %#" PRIx64 "\n",
               index, indexed ? d[4] : d[1], indexed ? "indices" : "vertices",
               indexed ? d[5] : d[2], ppp, launch);
-   *words = indexed ? 34 : 29;
+   *words = 25 + (indirect ? (indexed ? 8 : 3) : indexed ? 9 : 4);
    if (dump)
       dump_words("vdm", w, *words * 4);
    dump_memory("state", ppp, 0x100);
@@ -437,7 +470,7 @@ check_vdm(uint64_t at, unsigned *draws)
          at = CONTEXT_BASE + w[1];
          continue;
       }
-      if (!gpu_read(at, w, sizeof(w)) && !gpu_read(at, w, 29 * 4))
+      if (!gpu_read(at, w, sizeof(w)) && !gpu_read(at, w, 28 * 4))
          REJECT("draw %u is not mapped", *draws);
       unsigned words;
       int ret = check_draw(w, *draws, &words);

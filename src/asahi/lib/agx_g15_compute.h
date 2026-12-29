@@ -63,6 +63,7 @@ agx_g15_compute_select(const struct drm_asahi_params_global *params,
  *             atomic frame in the launch record)
  *   tables    textures and samplers, and more than 18 buffers: the launch
  *             takes tables instead of single addresses
+ *   indirect  group counts read from a buffer by the GPU
  *   scratch   register spills and private arrays, up to the compiler's
  *             32 KiB per thread (per-thread frame sizes in the launch
  *             record, like the atomic frame) */

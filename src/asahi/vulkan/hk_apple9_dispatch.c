@@ -46,13 +46,15 @@ dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (grid.mode != AGX_CDM_MODE_DIRECT) {
+   /* Group counts in memory; no internal program has its local size there. */
+   const bool indirect = grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL;
+   if (!indirect && grid.mode != AGX_CDM_MODE_DIRECT) {
       vk_command_buffer_set_error(
          &cmd->vk, vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                             "indirect dispatch is not supported on G15 yet"));
+                             "local sizes in memory are not supported on G15"));
       return;
    }
-   if (!grid.count[0] || !grid.count[1] || !grid.count[2])
+   if (!indirect && (!grid.count[0] || !grid.count[1] || !grid.count[2]))
       return;
 
    struct hk_cs *cs = hk_apple9_get_cdm(cmd, ptr);
@@ -76,9 +78,14 @@ dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
 
    struct agx_apple9_compute_geometry geometry = {
       .mode = AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT,
-      .threads = {grid.count[0], grid.count[1], grid.count[2]},
       .local = {local.x, local.y, local.z},
    };
+   if (indirect) {
+      geometry.mode = AGX_APPLE9_COMPUTE_GEOMETRY_INDIRECT;
+      geometry.group_counts = grid.ptr;
+   } else {
+      memcpy(geometry.threads, grid.count, sizeof(geometry.threads));
+   }
    uint64_t launch;
    size_t size = 0;
    if (agx_apple9_prepare_compute_dispatch(
@@ -87,8 +94,8 @@ dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
           textures ? textures->samplers : 0, &geometry,
           profile->preamble_size ? bo->va->addr + profile->preamble_offset : 0,
           &launch))
-      size = agx_apple9_emit_dispatch(cs->current, launch, &geometry, 0, false,
-                                      profile);
+      size = agx_apple9_emit_dispatch(cs->current, launch, &geometry,
+                                      indirect ? grid.ptr : 0, false, profile);
    if (!size) {
       vk_command_buffer_set_error(
          &cmd->vk, vk_errorf(dev, VK_ERROR_UNKNOWN,
