@@ -968,6 +968,7 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    const bool coefficients =
       pipeline->vertex.varying_components ||
       pipeline->fragment.apple9_reads_z ||
+      pipeline->fragment.apple9_reads_w ||
       pipeline->fragment.reads_point_coord ||
       pipeline->fragment.reads_primitive_id;
    if (dev->g15_graphics && !coefficients) {

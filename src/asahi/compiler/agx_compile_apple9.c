@@ -915,7 +915,7 @@ struct apple9_dag_lower {
    uint32_t perspective_reciprocal;
    struct agx_apple9_interp_mask linear_mask, flat_mask;
    bool perspective_ready;
-   bool reads_z;
+   bool reads_z, reads_w;
    bool writes_z;
    bool reads_point_coord;
    bool reads_primitive_id;
@@ -2223,6 +2223,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
           nir_def_as_intrinsic(scalar.def)->intrinsic == nir_intrinsic_load_frag_coord_w) {
          /* Coefficient zero is interpolated reciprocal clip W. */
+         lower->reads_w = true;
          value = apple9_dag_emit(lower, AGX_APPLE9_VIR_ITER,
                                  AGX_APPLE9_ENC_ITER, NULL, 0, 0);
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
@@ -6029,6 +6030,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    out->info.stage = nir->info.stage;
    out->info.apple9_linear_mask = lower.linear_mask;
    out->info.apple9_reads_z = lower.reads_z;
+   out->info.apple9_reads_w = lower.reads_w;
    out->info.apple9_reads_primitive_id = lower.reads_primitive_id;
    out->info.depth_layout = lower.writes_z ? FRAG_DEPTH_LAYOUT_ANY
                                           : FRAG_DEPTH_LAYOUT_UNCHANGED;

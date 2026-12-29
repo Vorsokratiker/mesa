@@ -67,6 +67,7 @@ struct agx_apple9_render_stage {
    struct agx_apple9_varying_layout varyings;
    struct agx_apple9_interp_mask apple9_linear_mask, apple9_flat_mask;
    bool apple9_reads_z;
+   bool apple9_reads_w;
    bool reads_primitive_id;
    bool writes_point_size;
    bool writes_layer_viewport;
@@ -301,14 +302,14 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
       t.reads_point_coord = false;
    }
 
-   /* gl_FragCoord.z and gl_PrimitiveID, one coefficient each. Not run on a
-    * G15 since the fix of the table address that crashed the firmware.
-    * ASAHI_G15_FRAGMENT_INPUTS=1 admits them. */
+   /* gl_FragCoord.z and gl_PrimitiveID, one coefficient each. The depth is
+    * run on a J613 through Vulkan, the primitive ID is not.
+    * ASAHI_G15_FRAGMENT_INPUTS=0 admits none, =all both. */
    const char *inputs = AGX_ENV("ASAHI_G15_FRAGMENT_INPUTS");
-   if (inputs && !strcmp(inputs, "1")) {
+   if (!(inputs && !strcmp(inputs, "0")))
       t.apple9_reads_z = false;
+   if (inputs && !strcmp(inputs, "all"))
       t.reads_primitive_id = false;
-   }
 
    /* The layer written by the vertex shader: only the Vulkan driver has
     * renders with layers, and only if the kernel takes them. */

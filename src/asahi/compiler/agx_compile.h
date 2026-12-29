@@ -162,6 +162,7 @@ struct agx_shader_info {
     * preshader configuration used by earlier generations. */
    uint32_t apple9_preamble_offset, apple9_preamble_size;
    bool apple9_reads_z;
+   bool apple9_reads_w;
    bool apple9_reads_primitive_id;
    bool apple9_reads_tile;
    bool apple9_writes_point_size;
