@@ -485,6 +485,14 @@ struct hk_cmd_buffer {
    struct {
       struct hk_graphics_state gfx;
       struct hk_compute_state cs;
+
+      /* VK_EXT_conditional_rendering, see hk_condition(). */
+      struct {
+         uint64_t address;
+         bool inverted;
+         /* Inside of vkCmdClearAttachments of the application */
+         bool clear;
+      } condition;
    } state;
 
    struct {
@@ -557,6 +565,9 @@ struct hk_cmd_buffer {
 
 VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
+
+uint64_t hk_condition(struct hk_cmd_buffer *cmd, uint64_t args, unsigned words,
+                      enum agx_barrier barrier);
 
 extern const struct vk_command_buffer_ops hk_cmd_buffer_ops;
 

@@ -897,8 +897,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          .layerCount = render->view_mask ? 1 : render->layer_count,
       };
 
+      /* The clear of a load operation has no condition. */
+      const uint64_t condition = cmd->state.condition.address;
+      cmd->state.condition.address = 0;
       hk_CmdClearAttachments(hk_cmd_buffer_to_handle(cmd), clear_count,
                              clear_att, 1, &clear_rect);
+      cmd->state.condition.address = condition;
    } else {
       /* If a tile is empty, we do not want to process it, as the redundant
        * roundtrip of memory-->tilebuffer-->memory wastes a tremendous amount of
@@ -3673,6 +3677,59 @@ hk_apple9_count_input(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       hk_ia_update(cmd, draw, stat[0], stat[1], stat[2], stat[3], stat[4]);
 }
 
+/* VK_EXT_conditional_rendering, G15 only: commands of the application get
+ * indirect arguments, which are zeros if the condition does not hold. Copies
+ * and clears of the driver itself always run. Returns the address of the
+ * arguments to use, and 0 if there is no condition. */
+uint64_t
+hk_condition(struct hk_cmd_buffer *cmd, uint64_t args, unsigned words,
+             enum agx_barrier barrier)
+{
+   if (!cmd->state.condition.address ||
+       (cmd->in_meta && !cmd->state.condition.clear))
+      return 0;
+
+   uint64_t patched = hk_pool_alloc(cmd, words * sizeof(uint32_t), 8).gpu;
+   if (!patched)
+      return 0;
+
+   libagx_conditional_args(cmd, agx_1d(1), barrier, patched, args,
+                           cmd->state.condition.address, words,
+                           cmd->state.condition.inverted);
+   return patched;
+}
+
+static struct agx_draw
+hk_conditional_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+{
+   if (!cmd->state.condition.address ||
+       (cmd->in_meta && !cmd->state.condition.clear))
+      return draw;
+
+   uint64_t args = draw.b.ptr;
+   if (!agx_is_indirect(draw.b)) {
+      const uint32_t indexed[] = {draw.b.count[0], draw.b.count[1], draw.start,
+                                  draw.index_bias, draw.start_instance};
+      const uint32_t array[] = {draw.b.count[0], draw.b.count[1], draw.start,
+                                draw.start_instance};
+      args = draw.indexed ? hk_pool_upload(cmd, indexed, sizeof(indexed), 4)
+                          : hk_pool_upload(cmd, array, sizeof(array), 4);
+   }
+
+   uint64_t patched = args ? hk_condition(cmd, args, draw.indexed ? 5 : 4,
+                                          AGX_BARRIER_ALL | AGX_PREGFX)
+                           : 0;
+   if (!patched) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return draw;
+   }
+   return draw.indexed
+             ? agx_draw_indexed_indirect(patched, draw.index_buffer,
+                                         draw.index_buffer_range_B,
+                                         draw.index_size, draw.restart)
+             : agx_draw_indirect(patched);
+}
+
 static void
 hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
 {
@@ -3684,6 +3741,7 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
        (draw_.b.count[0] == 0 || draw_.b.count[1] == 0))
       return;
 
+   draw_ = hk_conditional_draw(cmd, draw_);
    draw_.restart = dyn->ia.primitive_restart_enable && draw_.indexed;
    draw_.index_size = cmd->state.gfx.index.size;
 
@@ -4188,11 +4246,18 @@ hk_CmdBeginConditionalRenderingEXT(
    VkCommandBuffer commandBuffer,
    const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
 {
-   UNREACHABLE("stub");
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_buffer, buffer, pConditionalRenderingBegin->buffer);
+
+   cmd->state.condition.address =
+      hk_buffer_address_ro(buffer, pConditionalRenderingBegin->offset);
+   cmd->state.condition.inverted = pConditionalRenderingBegin->flags &
+                                   VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
 }
 
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 {
-   UNREACHABLE("stub");
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.condition.address = 0;
 }

@@ -29,6 +29,21 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
    }
 }
 
+/* VK_EXT_conditional_rendering: copy the arguments of a draw or dispatch, or
+ * zero them if it is not to run.
+ */
+KERNEL(1)
+libagx_conditional_args(global uint32_t *out, constant uint32_t *in,
+                        constant uint32_t *condition, uint32_t words,
+                        uint32_t inverted)
+{
+   bool enabled = (*condition != 0) != (inverted != 0);
+
+   for (uint i = 0; i < words; ++i) {
+      out[i] = enabled ? in[i] : 0;
+   }
+}
+
 /* vkCmdDrawIndirectByteCountEXT */
 KERNEL(1)
 libagx_draw_byte_count(global VkDrawIndirectCommand *out,

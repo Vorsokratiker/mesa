@@ -159,6 +159,8 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    if (dev->params.render_max_layers > 1)
       KEEP(KHR_multiview);
 #undef KEEP
+   /* Only here, see hk_condition(). */
+   ext->EXT_conditional_rendering = true;
 }
 
 void
@@ -343,6 +345,8 @@ hk_apple9_limit_features(const struct agx_device *dev,
    if (dev->params.render_max_layers > 1)
       KEEP(multiview);
 #undef KEEP
+   features->conditionalRendering = true;
+   features->inheritedConditionalRendering = true;
 }
 
 void
