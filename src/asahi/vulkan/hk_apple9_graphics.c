@@ -1027,8 +1027,9 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
       if (dyn->vi->bindings[binding].input_rate ==
           VK_VERTEX_INPUT_RATE_INSTANCE) {
          layout->divisor[slot] = dyn->vi->bindings[binding].divisor;
+         /* All instances read the element of the first one. */
          if (!layout->divisor[slot])
-            return "vertex divisor 0";
+            layout->divisor[slot] = UINT32_MAX;
       }
       slot++;
    }

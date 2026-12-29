@@ -76,6 +76,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(shaderUniformBufferArrayDynamicIndexing);
    KEEP(shaderStorageBufferArrayDynamicIndexing);
    KEEP(logicOp);
+   KEEP(dualSrcBlend);
    KEEP(multiDrawIndirect);
    KEEP(drawIndirectFirstInstance);
    KEEP(shaderStorageImageExtendedFormats);
@@ -104,6 +105,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(timelineSemaphore);
    KEEP(uniformBufferStandardLayout);
    KEEP(vertexAttributeInstanceRateDivisor);
+   KEEP(vertexAttributeInstanceRateZeroDivisor);
    if (dev->params.render_max_layers > 1)
       KEEP(multiview);
 #undef KEEP
