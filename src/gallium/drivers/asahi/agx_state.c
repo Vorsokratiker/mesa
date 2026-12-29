@@ -734,10 +734,14 @@ agx_pack_texture(void *out, struct agx_resource *rsrc,
       cfg.compressed = rsrc->layout.compressed;
       cfg.extended = cfg.compressed;
 
-      cfg.address = agx_map_texture_gpu(rsrc, first_layer);
+      /* Apple9 descriptors only take the first words of this one, and their own
+       * address can be larger than this field. */
+      if (!agx_device(rsrc->base.screen)->g15_graphics) {
+         cfg.address = agx_map_texture_gpu(rsrc, first_layer);
 
-      if (state->target == PIPE_BUFFER)
-         cfg.address += state->u.buf.offset;
+         if (state->target == PIPE_BUFFER)
+            cfg.address += state->u.buf.offset;
+      }
 
       if (rsrc->layout.compressed) {
          cfg.acceleration_buffer =
@@ -2502,6 +2506,21 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       so->info.inputs_flat_shaded = nir->info.inputs_read &
                                     ~nir->info.linear_varyings &
                                     ~nir->info.perspective_varyings;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
+               continue;
+            nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
+            if (bary && nir_intrinsic_has_interp_mode(bary) &&
+                nir_intrinsic_interp_mode(bary) != INTERP_MODE_NONE)
+               so->info.colors_qualified |=
+                  VARYING_BITS_COLOR &
+                  BITFIELD64_BIT(nir_intrinsic_io_semantics(intr).location);
+         }
+      }
 
       /* Interpolate varyings at fp16 and write to the tilebuffer at fp16. As an
        * exception, interpolate flat shaded at fp32. This works around a
@@ -2970,7 +2989,8 @@ agx_apple9_varying_key(struct agx_context *ctx,
       layout->outputs_linear = fs->info.inputs_linear_shaded;
    }
    if (ctx->rast->base.flatshade)
-      layout->outputs_flat |= VARYING_BITS_COLOR;
+      layout->outputs_flat |=
+         VARYING_BITS_COLOR & ~(fs ? fs->info.colors_qualified : 0);
 }
 
 static bool

@@ -295,6 +295,8 @@ struct agx_uncompiled_shader {
       uint64_t inputs_read;
       uint64_t inputs_flat_shaded;
       uint64_t inputs_linear_shaded;
+      /* Colours with an explicit qualifier, which glShadeModel leaves alone */
+      uint64_t colors_qualified;
       uint8_t cull_distance_size;
       bool has_edgeflags;
       bool uses_draw_id;
