@@ -506,6 +506,44 @@ apple9_shared_pair(struct apple9_shared_ra *ra,
    return collect->dest[0];
 }
 
+/* NIR can contain blocks without predecessors, for example after an if whose
+ * two sides both jump. They still have successors, so their edges would bring
+ * undefined values into phis. Same problem as in agx_remove_unreachable_blocks
+ * for the older ISA. */
+static bool *
+apple9_reachable_blocks(struct apple9_shared_ra *ra)
+{
+   struct agx_apple9_vir_program *p = ra->program;
+   bool *reachable = rzalloc_array(ra->ctx, bool, p->last_block->index + 1);
+   if (!reachable)
+      return NULL;
+   reachable[p->blocks->index] = true;
+
+   bool progress;
+   do {
+      progress = false;
+      for (struct agx_apple9_block *block = p->blocks; block;
+           block = block->next) {
+         if (!reachable[block->index])
+            continue;
+         struct agx_apple9_block *succ[2] = {NULL, NULL};
+         if (block->nir) {
+            for (unsigned s = 0; s < 2; ++s)
+               succ[s] = apple9_nir_block(ra, block->nir->successors[s]);
+         } else {
+            succ[0] = block->next;
+            while (succ[0] && !succ[0]->nir)
+               succ[0] = succ[0]->next;
+         }
+         for (unsigned s = 0; s < 2; ++s) {
+            if (succ[s] && !reachable[succ[s]->index])
+               progress = reachable[succ[s]->index] = true;
+         }
+      }
+   } while (progress);
+   return reachable;
+}
+
 static bool
 apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
                        const char **reason)
@@ -582,10 +620,14 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       ra->blocks[block->index] = common;
    }
 
+   const bool *reachable = apple9_reachable_blocks(ra);
+   if (!reachable)
+      return false;
+
    for (struct agx_apple9_block *block = p->blocks; block;
         block = block->next) {
       agx_block *common = apple9_shared_block(ra, block);
-      if (!common)
+      if (!common || !reachable[block->index])
          continue;
       if (block->nir) {
          for (unsigned s = 0; s < 2; ++s) {
@@ -613,6 +655,8 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       if (ins->op != AGX_APPLE9_VIR_PHI)
          continue;
       agx_block *block = apple9_shared_block(ra, ins->phi_block);
+      if (block && !reachable[ins->phi_block->index])
+         continue;
       if (!block || !agx_num_predecessors(block)) {
          *reason = "Apple9 shared allocation requires a logical phi CFG";
          return false;
@@ -637,6 +681,13 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
          }
          continue;
       }
+      /* An unreachable block runs with every thread masked off. Only its mask
+       * and branch instructions matter, since they are nested with those of
+       * other blocks. */
+      bool dead = !reachable[owner->index];
+      if (dead && (ins->dest_components || ins->nr_srcs) &&
+          !apple9_after_logical_end(ins))
+         continue;
       if (ins->op == AGX_APPLE9_VIR_PHI_SRC) {
          agx_instr *phi = ra->phis[ins->target];
          struct agx_apple9_vir_instr const *definition =
@@ -676,7 +727,15 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       for (unsigned s = 0; s < ins->nr_srcs;) {
          unsigned width = apple9_source_width(ins, s);
          first_source[nr_srcs] = s;
-         if (width == 1) {
+         if (dead) {
+            /* The value has no definition that reaches this block. */
+            if (width != 1) {
+               *reason = "Apple9 mask instruction with a wide source";
+               return false;
+            }
+            sources[nr_srcs] = agx_temp(ctx, AGX_SIZE_32);
+            agx_mov_imm_to(&b, sources[nr_srcs], 0);
+         } else if (width == 1) {
             sources[nr_srcs] = ra->values[ins->src[s]];
          } else {
             agx_index vector = ra->vectors[ins->src[s]];

@@ -3391,6 +3391,62 @@ apple9_counted_loop_shader(bool with_continue)
    return b.shader;
 }
 
+/* Both sides of the last if leave the loop, so the end of its body cannot be
+ * reached, but it is still a predecessor of the loop header. */
+static nir_shader *
+apple9_unreachable_latch_shader(bool nested_if)
+{
+   nir_builder b = apple9_compute_builder("apple9_unreachable_latch");
+   nir_def *gid = apple9_global_id_x(&b);
+   nir_def *initial = nir_iadd_imm(&b, gid, 5);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *entry = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   nir_block *header = nir_loop_first_block(loop);
+   nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+   nir_phi_instr_add_src(phi, entry, initial);
+
+   apple9_store_output(&b, gid, nir_imul_imm(&b, &phi->def, 3));
+   nir_def *next = nir_ixor(&b, &phi->def, gid);
+   nir_def *odd = nir_ine_imm(&b, nir_iand_imm(&b, next, 1), 0);
+   nir_if *nif = nir_push_if(&b, odd);
+   apple9_store_output(&b, gid, next);
+   nir_jump(&b, nir_jump_break);
+   nir_push_else(&b, nif);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, nif);
+   if (nested_if) {
+      nir_def *dead = nir_iadd_imm(&b, next, 9);
+      nir_if *inner = nir_push_if(&b, nir_ult_imm(&b, dead, 7));
+      apple9_store_output(&b, gid, dead);
+      nir_pop_if(&b, inner);
+   }
+   nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+   nir_pop_loop(&b, loop);
+
+   b.cursor = nir_after_phis(header);
+   nir_builder_instr_insert(&b, &phi->instr);
+   nir_validate_shader(b.shader, "Apple9 unreachable latch test");
+   return b.shader;
+}
+
+TEST(Apple9Compiler, UnreachableLoopLatch)
+{
+   for (bool nested_if : {false, true}) {
+      SCOPED_TRACE(nested_if);
+      nir_shader *nir = apple9_unreachable_latch_shader(nested_if);
+      struct agx_shader_part compiled = {};
+      struct agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      EXPECT_TRUE(
+         agx_compile_apple9_tiny(nir, &compiled, &profile, &reason))
+         << (reason ? reason : "unknown");
+      free(compiled.binary);
+      ralloc_free(nir);
+   }
+}
+
 static nir_shader *
 apple9_nested_loop_shader()
 {
