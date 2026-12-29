@@ -161,6 +161,8 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
 #undef KEEP
    /* Only here, see hk_condition(). */
    ext->EXT_conditional_rendering = true;
+   /* Secondaries are replayed, at any depth. */
+   ext->EXT_nested_command_buffer = true;
 }
 
 void
@@ -347,6 +349,9 @@ hk_apple9_limit_features(const struct agx_device *dev,
 #undef KEEP
    features->conditionalRendering = true;
    features->inheritedConditionalRendering = true;
+   features->nestedCommandBuffer = true;
+   features->nestedCommandBufferRendering = true;
+   features->nestedCommandBufferSimultaneousUse = true;
 }
 
 void
@@ -379,6 +384,7 @@ hk_apple9_limit_properties(struct vk_properties *p)
    p->maxDescriptorSetInputAttachments = 8;
    /* The kernel takes no timestamps on G15. */
    p->timestampComputeAndGraphics = false;
+   p->maxCommandBufferNestingLevel = UINT32_MAX;
    /* agx_apple9_compute_grid_supported */
    p->maxComputeWorkGroupCount[0] = 65535;
    /* Texel buffers are linear textures. */
