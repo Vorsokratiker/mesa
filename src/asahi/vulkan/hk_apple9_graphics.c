@@ -99,7 +99,7 @@ struct compute_key {
 enum internal_program {
    PROGRAM_TILE_VS,
    PROGRAM_TILE_FS,
-   PROGRAM_QUERY_FS,
+   PROGRAM_EMPTY_FS,
 };
 
 struct internal_key {
@@ -730,7 +730,7 @@ get_internal(struct hk_device *dev, enum internal_program program,
    struct internal_key key;
    memset(&key, 0, sizeof(key));
    key.program = program;
-   if (program == PROGRAM_QUERY_FS) {
+   if (program == PROGRAM_EMPTY_FS) {
       key.fs = *query;
    } else if (program != PROGRAM_TILE_VS) {
       key.fs.varyings = *varyings;
@@ -756,9 +756,9 @@ get_internal(struct hk_device *dev, enum internal_program program,
       nir_shader *nir;
       if (program == PROGRAM_TILE_VS) {
          nir = agx_apple9_tile_vertex_shader(options);
-      } else if (program == PROGRAM_QUERY_FS) {
+      } else if (program == PROGRAM_EMPTY_FS) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, options, "occlusion query");
+            MESA_SHADER_FRAGMENT, options, "empty");
          nir = b.shader;
       } else {
          nir = agx_apple9_tile_fragment_shader(options, tile);
@@ -2428,8 +2428,9 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       if (fs) {
          result = get_variant(dev, fs, NULL, &pass->key, NULL, &v);
          pass->fragment = v ? &v->stage : NULL;
-      } else if (pass->key.query) {
-         result = get_internal(dev, PROGRAM_QUERY_FS, NULL, NULL, &pass->key,
+      } else if (pass->key.query || pass->key.blend[0].disabled_samples) {
+         /* Counts samples or removes those outside of the sample mask. */
+         result = get_internal(dev, PROGRAM_EMPTY_FS, NULL, NULL, &pass->key,
                                &pass->fragment);
       } else {
          /* A tile program without targets is an empty shader. */
