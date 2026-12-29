@@ -666,14 +666,16 @@ apple9_texture_supported(const nir_tex_instr *tex)
         tex->component > 3 || (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
                                tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)))
       return false;
+   bool cube_array = tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+                     !(tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY);
    bool array = tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
    bool volume = array || tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
                  tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
    if ((!explicit_lod && !gradient && tex->op != nir_texop_tex) ||
-       (!volume && tex->sampler_dim != GLSL_SAMPLER_DIM_2D) || (tex->is_array && !array) ||
+       (!volume && tex->sampler_dim != GLSL_SAMPLER_DIM_2D) || (tex->is_array && !array && !cube_array) ||
        (tex->is_shadow && tex->sampler_dim == GLSL_SAMPLER_DIM_3D) ||
        (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && gradient) ||
-       tex->coord_components != (volume ? 3 : 2) || tex->def.bit_size != 32 ||
+       tex->coord_components != (cube_array ? 4 : volume ? 3 : 2) || tex->def.bit_size != 32 ||
        (tex->def.num_components != 4 && !(tex->is_shadow && tex->def.num_components == 1) &&
         !(query && tex->def.num_components == 2)) ||
        (tex->dest_type != nir_type_float32 && tex->dest_type != nir_type_int32 &&
@@ -1973,8 +1975,15 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          sources[1] = apple9_dag_imm(lower, 0xffff);
          coords[2] = apple9_dag_emit(lower, AGX_APPLE9_VIR_IAND,
             AGX_APPLE9_ENC_LOGIC_EXTENDED, sources, 2, 0);
+         if (tex->is_array) {
+            /* The layer is in bits 0..11, the face above it. */
+            sources[0] = apple9_dag_shift_imm(lower, nir_op_ishl, coords[2], 12);
+            sources[1] = coords[3];
+            coords[2] = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR,
+               AGX_APPLE9_ENC_LOGIC_EXTENDED, sources, 2, 0);
+         }
       }
-      uint32_t layer_or_face = tex->coord_components == 3 ? coords[2] : 0;
+      uint32_t layer_or_face = tex->coord_components >= 3 ? coords[2] : 0;
       if (tex->is_shadow) {
          int comparator = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
          coords[2] = apple9_lower_dag_scalar(lower,
@@ -2028,7 +2037,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          uint32_t packed_lod = apple9_lower_dag_scalar(
             lower, nir_get_scalar(tex->src[lod_source].src.ssa, 0));
          bool fetch = tex->op == nir_texop_txf;
-         if (tex->coord_components == 3 || tex->is_shadow) {
+         if (tex->coord_components >= 3 || tex->is_shadow) {
             if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE || tex->is_array) {
                uint32_t fields[] = {packed_lod, layer_or_face};
                packed_lod = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR,
@@ -2037,6 +2046,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             result = agx_apple9_vir_emit_texture_volume(&lower->program, coords,
                packed_lod, texture,
                util_bitcount(lower->sampler_mask & BITFIELD_MASK(tex->sampler_index)),
+               tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? 4 :
                (tex->is_array || (tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY)) ? 2 :
                   tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? 1 :
                   tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 0,
@@ -7201,6 +7211,15 @@ apple9_lower_texture_lod_query(nir_builder *b, nir_instr *instr, void *data)
                       nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
                                nir_imm_float(b, 0)));
    }
+   if (tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+       tex->coord_components == 3) {
+      /* All cubes of the array have the same levels. */
+      b->cursor = nir_before_instr(instr);
+      int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      tex->coord_components = 4;
+      nir_src_rewrite(&tex->src[coord].src,
+                      nir_pad_vector_imm_int(b, tex->src[coord].src.ssa, 0, 4));
+   }
    if (data && tex->sampler_index < 32) {
       const struct agx_apple9_sampler_key *key = data;
       b->cursor = nir_after_instr(instr);
@@ -7561,18 +7580,20 @@ apple9_lower_texture_queries_and_layers(nir_builder *b, nir_instr *instr, void *
       nir_instr_remove(instr);
       return true;
    }
-   if (tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
-       tex->op != nir_texop_txf) {
+   if (tex->is_array && tex->op != nir_texop_txf &&
+       (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+        tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)) {
+      const unsigned c = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? 3 : 2;
       int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
       if (coord < 0)
          return false;
       nir_def *xyz = tex->src[coord].src.ssa;
       nir_def *layer = nir_f2u32(b, nir_fmax(b,
-         nir_fround_even(b, nir_channel(b, xyz, 2)), nir_imm_float(b, 0)));
+         nir_fround_even(b, nir_channel(b, xyz, c)), nir_imm_float(b, 0)));
       layer = nir_umin(b, layer,
          nir_iadd_imm(b, apple9_texture_info(b, tex->texture_index, 2), -1));
       nir_src_rewrite(&tex->src[coord].src,
-         nir_vec3(b, nir_channel(b, xyz, 0), nir_channel(b, xyz, 1), layer));
+                      nir_vector_insert_imm(b, xyz, layer, c));
       return true;
    }
    return false;

@@ -782,7 +782,7 @@ agx_apple9_vir_emit_texture_volume(struct agx_apple9_vir_program *program,
                                   unsigned dimension, bool bias, bool shadow)
 {
    if (!program || !coords || coords[2] >= program->value_count ||
-       (shadow ? dimension > 2 : (dimension != 1 && dimension != 2 && dimension != 3)))
+       (shadow ? dimension > 4 || dimension == 3 : !dimension || dimension > 4))
       return AGX_APPLE9_VREG_INVALID;
    uint32_t result = apple9_vir_emit_texture(program, coords, packed_lod,
       texture, sampler, true, bias);
@@ -6683,10 +6683,15 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       } else if (!gradient && instruction->texture_dimension == 1) {
          bytes[6] = instruction->immediate ? 0x14 : 0x00;
          bytes[7] = instruction->immediate ? 0x00 : 0x03;
+      } else if (!gradient && instruction->texture_dimension == 4) {
+         /* A cube array: the layer, the face from bit 12 and the level. */
+         bytes[6] = instruction->immediate ? 0x18 : 0x08;
+         bytes[7] = instruction->immediate ? 0x00 : 0x03;
       }
       if (instruction->texture_fetch) {
          if (!lod || instruction->texture_shadow || instruction->immediate ||
-             instruction->texture_dimension == 1)
+             instruction->texture_dimension == 1 ||
+             instruction->texture_dimension == 4)
             return false;
          bytes[6] = instruction->texture_dimension == 2 ? 0xa0 :
                     instruction->texture_dimension == 3 ? 0x98 : 0x80;
@@ -6723,7 +6728,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       if (instruction->texture_offset) {
          if (!extended || multisampled || instruction->texture_fetch ||
              instruction->texture_lod_query || instruction->texture_gather ||
-             instruction->texture_dimension == 1)
+             instruction->texture_dimension == 1 ||
+             instruction->texture_dimension == 4)
             return false;
          /* The modes with an offset in the instruction, by operands (level,
           * bias, gradients) and dimension (2D, array, 3D). */
@@ -6745,17 +6751,19 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       if (instruction->texture_gather) {
          if (!lod || !instruction->immediate || multisampled ||
              instruction->texture_fetch || instruction->texture_lod_query ||
-             instruction->texture_dimension > 2 ||
+             instruction->texture_dimension == 3 ||
              instruction->texture_gather > 4 || mask != 0xf)
             return false;
          /* A gather reads level zero. It has the operands of the biased
           * sample, but the implicit level mode: the bias field of the last
           * word is not used. A coordinate offset is in the same word, X in
           * bits 12..15 and Y in bits 28..31. */
-         bytes[6] = (instruction->texture_dimension == 1 ? 0x10 : 0) |
+         bytes[6] = (instruction->texture_dimension == 1 ||
+                     instruction->texture_dimension == 4 ? 0x10 : 0) |
                     (instruction->texture_shadow ? 0x20 : 0) |
                     (instruction->texture_gather_offset ? 0x40 : 0);
-         bytes[7] = instruction->texture_dimension == 2 ? 4 : 0;
+         bytes[7] = instruction->texture_dimension == 2 ||
+                    instruction->texture_dimension == 4 ? 4 : 0;
          bytes[10] = 0;
          /* The component takes the place of the result selector. */
          set_bits(bytes, 26, 1, 1);

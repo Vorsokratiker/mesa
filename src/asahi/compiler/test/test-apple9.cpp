@@ -7338,7 +7338,7 @@ TEST(Apple9Compiler, VertexTextureSamplingUsesExplicitLod)
 
 TEST(Apple9Compiler, VolumeCubeArrayAndShadowAcceptDynamicCoordinatesAndLod)
 {
-   for (unsigned kind = 0; kind < 5; ++kind)
+   for (unsigned kind = 0; kind < 6; ++kind)
    for (auto op : {nir_texop_txl, nir_texop_txb})
    for (bool reverse : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
@@ -7351,12 +7351,13 @@ TEST(Apple9Compiler, VolumeCubeArrayAndShadowAcceptDynamicCoordinatesAndLod)
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, shadow ? 3 : 2);
       tex->op = op;
       tex->sampler_dim = kind == 0 ? GLSL_SAMPLER_DIM_3D :
-                         kind == 1 ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D;
+                         kind == 1 || kind == 5 ? GLSL_SAMPLER_DIM_CUBE
+                                                : GLSL_SAMPLER_DIM_2D;
       tex->dest_type = nir_type_float32;
       tex->is_shadow = shadow;
-      tex->is_array = kind == 4;
+      tex->is_array = kind >= 4;
       tex->is_new_style_shadow = scalar;
-      tex->coord_components = shadow ? 2 : 3;
+      tex->coord_components = shadow ? 2 : kind == 5 ? 4 : 3;
       tex->texture_index = 3;
       tex->sampler_index = 7;
       unsigned c = reverse ? 1 : 0;

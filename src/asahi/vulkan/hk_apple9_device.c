@@ -88,6 +88,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    features->vertexPipelineStoresAndAtomics = true;
    KEEP(depthBiasClamp);
    KEEP(depthClamp);
+   KEEP(imageCubeArray);
    KEEP(fullDrawIndexUint32);
    KEEP(independentBlend);
    KEEP(shaderImageGatherExtended);

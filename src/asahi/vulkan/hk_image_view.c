@@ -528,6 +528,7 @@ init_apple9_texture(struct hk_image_view *view)
    const bool linear = layout->tiling == AIL_TILING_LINEAR;
    const bool volume = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D;
    const bool array = hk_image_view_type_is_array(view->vk.view_type);
+   const bool cubes = view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
    const unsigned level = view->vk.base_mip_level;
    /* An uncompressed view of a compressed image is a texture of its own, the
     * size of the level in blocks. */
@@ -542,6 +543,7 @@ init_apple9_texture(struct hk_image_view *view)
          (blocks ? ail_get_level_offset_B(layout, level) : 0),
       .linear_stride_B = linear ? layout->linear_stride_B : 0,
       .layers = volume  ? layout->depth_px
+                : cubes ? view->vk.layer_count / 6
                 : array ? view->vk.layer_count
                         : 0,
       .page_aligned_layers = layout->page_aligned_layers,
@@ -563,8 +565,9 @@ init_apple9_texture(struct hk_image_view *view)
    view->apple9_info = (struct agx_apple9_texture_info){
       .width = DIV_ROUND_UP(u_minify(layout->width_px, level), denom.x),
       .height = DIV_ROUND_UP(u_minify(layout->height_px, level), denom.y),
-      .depth =
-         volume ? u_minify(layout->depth_px, level) : view->vk.layer_count,
+      .depth = volume  ? u_minify(layout->depth_px, level)
+               : cubes ? view->vk.layer_count / 6
+                       : view->vk.layer_count,
       .levels = view->vk.level_count,
       .samples = MAX2(layout->sample_count_sa, 1),
    };
