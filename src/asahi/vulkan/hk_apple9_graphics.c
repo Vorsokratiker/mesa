@@ -1788,18 +1788,25 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       const struct hk_index_buffer_state *index = &gfx->index;
       const unsigned size = agx_index_size_to_B(index->size);
       const uint64_t start = indirect ? 0 : (uint64_t)draw.start * size;
-      if (start >= index->buffer.range) {
-         /* Every index reads zero, which covers nothing but a point. */
-         if (object == AGX_OBJECT_TYPE_POINT_SPRITE_UV01 ||
-             vs->info.writes_memory)
-            unsupported(cmd, "indices outside the index buffer");
-         return;
-      }
       pipeline.index_size = size;
-      pipeline.index_buffer = index->buffer.addr + start;
-      pipeline.index_extent =
-         indirect ? index->buffer.range
-                  : MIN2(index->buffer.range - start, (uint64_t)count * size);
+      if (start < index->buffer.range) {
+         pipeline.index_buffer = index->buffer.addr + start;
+         pipeline.index_extent =
+            indirect ? index->buffer.range
+                     : MIN2(index->buffer.range - start, (uint64_t)count * size);
+      } else {
+         /* Every index reads zero, also in a missing index buffer. The hardware
+          * takes care of that behind the first word. */
+         struct agx_ptr zero =
+            agx_pool_alloc_aligned(&cmd->apple9_pool, 4, 4);
+         if (!zero.cpu) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+         memset(zero.cpu, 0, 4);
+         pipeline.index_buffer = zero.gpu;
+         pipeline.index_extent = 4;
+      }
       pipeline.primitive_restart = draw.restart;
       pipeline.restart_index = draw.restart ? index->restart : 0;
    }

@@ -75,7 +75,8 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT |
                 VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
-                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
       if (util_format_is_depth_or_stencil(p_format) ||
           !util_is_power_of_two_nonzero(util_format_get_blocksize(p_format)) ||
           !ail_pixel_format[p_format].texturable ||
@@ -87,7 +88,8 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
       VkFormatFeatureFlags2 features = VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
                                        VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
                                        VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
-                                       VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+                                       VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                                       VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
       const struct util_format_channel_description *channel =
          &util_format_description(p_format)->channel[0];
       if (!channel->pure_integer &&

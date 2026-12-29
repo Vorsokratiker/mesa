@@ -523,6 +523,8 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_layer,
             nir_metadata_control_flow, NULL);
    if (nir->info.stage == MESA_SHADER_VERTEX) {
+      /* maintenance5; dropped where nothing draws points. */
+      NIR_PASS(_, nir, nir_lower_default_point_size);
       /* As in hk_lower_hw_vs: pointSizeRange. */
       NIR_PASS(_, nir, nir_lower_point_size, 1.0f, 511.95f);
       if (nir->info.cull_distance_array_size) {

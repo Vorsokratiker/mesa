@@ -120,6 +120,23 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(KHR_workgroup_memory_explicit_layout);
    KEEP(KHR_swapchain_mutable_format);
    KEEP(EXT_image_robustness);
+   KEEP(KHR_maintenance5);
+   KEEP(KHR_maintenance6);
+   KEEP(KHR_maintenance7);
+   KEEP(KHR_maintenance8);
+   KEEP(EXT_multi_draw);
+   KEEP(KHR_swapchain_maintenance1);
+   KEEP(EXT_swapchain_maintenance1);
+   KEEP(KHR_present_id);
+   KEEP(KHR_present_id2);
+   KEEP(KHR_present_wait);
+   KEEP(KHR_present_wait2);
+   KEEP(EXT_hdr_metadata);
+   KEEP(EXT_map_memory_placed);
+   KEEP(EXT_shader_module_identifier);
+   KEEP(EXT_dynamic_rendering_unused_attachments);
+   KEEP(EXT_attachment_feedback_loop_layout);
+   KEEP(EXT_host_image_copy);
    KEEP(EXT_robustness2);
    KEEP(KHR_robustness2);
    KEEP(EXT_custom_border_color);
@@ -208,6 +225,22 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(largePoints);
    KEEP(shaderRelaxedExtendedInstruction);
    KEEP(shaderReplicatedComposites);
+   KEEP(maintenance5);
+   KEEP(maintenance6);
+   KEEP(maintenance7);
+   KEEP(maintenance8);
+   KEEP(multiDraw);
+   KEEP(swapchainMaintenance1);
+   KEEP(presentId);
+   KEEP(presentId2);
+   KEEP(presentWait);
+   KEEP(presentWait2);
+   KEEP(memoryMapPlaced);
+   KEEP(memoryUnmapReserve);
+   KEEP(shaderModuleIdentifier);
+   KEEP(dynamicRenderingUnusedAttachments);
+   KEEP(attachmentFeedbackLoopLayout);
+   KEEP(hostImageCopy);
    KEEP(customBorderColors);
    KEEP(customBorderColorWithoutFormat);
    /* nonSeamlessCubeMap: wrong images, cause unknown. */
@@ -283,6 +316,7 @@ hk_apple9_limit_properties(struct vk_properties *p)
    p->shaderDenormFlushToZeroFloat32 = false;
    p->shaderRoundingModeRTEFloat16 = false;
    p->shaderRoundingModeRTEFloat32 = false;
+   p->polygonModePointSize = true;
    /* The largest render the kernel takes. */
    p->maxFramebufferWidth = p->maxFramebufferHeight = 8192;
    p->maxViewportDimensions[0] = p->maxViewportDimensions[1] = 8192;
