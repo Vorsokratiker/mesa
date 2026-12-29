@@ -183,7 +183,8 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
       if (!(modes & nir_var_image))
          return false;
-      nir_intrinsic_set_memory_modes(intr, modes | nir_var_mem_global);
+      nir_intrinsic_set_memory_modes(
+         intr, (modes & ~nir_var_image) | nir_var_mem_global);
       return true;
    }
    case nir_intrinsic_image_deref_load:

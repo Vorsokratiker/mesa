@@ -22,6 +22,8 @@ struct hk_image_view {
 
    /* Apple9: for the texture table and the shader's size queries */
    uint8_t apple9_texture[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
+   /* The same as input attachment, which shaders read as an array. */
+   uint8_t apple9_input[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
    struct agx_apple9_texture_info apple9_info;
 
    uint8_t plane_count;

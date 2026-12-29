@@ -530,7 +530,7 @@ init_apple9_texture(struct hk_image_view *view)
    const bool array = hk_image_view_type_is_array(view->vk.view_type);
    const unsigned level = view->vk.base_mip_level;
 
-   const struct agx_apple9_texture texture = {
+   struct agx_apple9_texture texture = {
       .header = &view->planes[0].sampled,
       .address =
          hk_image_base_address(image, plane) +
@@ -547,6 +547,13 @@ init_apple9_texture(struct hk_image_view *view)
       .srgb = util_format_is_srgb(format_for_plane(view, 0)),
    };
    agx_apple9_pack_texture(view->apple9_texture, &texture);
+
+   memcpy(view->apple9_input, view->apple9_texture, sizeof(view->apple9_input));
+   if (!volume && !linear) {
+      texture.header = &view->planes[0].ia;
+      texture.layers = view->vk.layer_count;
+      agx_apple9_pack_texture(view->apple9_input, &texture);
+   }
 
    view->apple9_info = (struct agx_apple9_texture_info){
       .width = u_minify(layout->width_px, level),

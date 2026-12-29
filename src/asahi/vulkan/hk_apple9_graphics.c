@@ -977,6 +977,7 @@ hk_apple9_get_compute(struct hk_device *dev, struct hk_shader *shader,
 /* Images and samplers of one stage. */
 struct stage_textures {
    const struct hk_image_view *views[16];
+   uint16_t inputs; /* views that are input attachments */
    const struct hk_sampler *samplers[16];
 };
 
@@ -1016,6 +1017,8 @@ read_descriptors(const struct hk_descriptor_state *desc,
          if (!d.view)
             return "missing image";
          out->views[slot] = d.view;
+         if (bindings->textures[slot].input)
+            out->inputs |= BITFIELD_BIT(slot);
          if (d.view->vk.format == VK_FORMAT_D16_UNORM)
             keys[slot].flags |= AGX_APPLE9_CLAMP_SHADOW_REFERENCE;
       }
@@ -1057,7 +1060,10 @@ bind_textures(struct hk_cmd_buffer *cmd, const struct agx_apple9_render_stage *r
    uint8_t table[17][AGX_APPLE9_TEXTURE_TABLE_STRIDE];
    unsigned count = 0;
    u_foreach_bit(i, rs->texture_mask) {
-      memcpy(table[count++], textures->views[i]->apple9_texture,
+      memcpy(table[count++],
+             textures->inputs & BITFIELD_BIT(i)
+                ? textures->views[i]->apple9_input
+                : textures->views[i]->apple9_texture,
              AGX_APPLE9_TEXTURE_TABLE_STRIDE);
    }
    *texture_table =

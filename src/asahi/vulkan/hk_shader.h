@@ -65,6 +65,7 @@ hk_tess_info_merge(struct hk_tess_info a, struct hk_tess_info b)
 /* Apple9: descriptors behind the texture and sampler slots of a shader. */
 struct hk_apple9_binding {
    uint32_t set, offset_B;
+   bool input; /* a texture that is an input attachment */
 };
 
 struct hk_apple9_bindings {

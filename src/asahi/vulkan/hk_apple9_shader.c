@@ -292,6 +292,15 @@ lower_texture_slot(nir_builder *b, nir_tex_instr *tex, void *data)
                                bindings->samplers, &bindings->sampler_count,
                                ARRAY_SIZE(bindings->samplers));
    }
+   if (slot >= 0) {
+      nir_variable *var =
+         nir_deref_instr_get_variable(nir_def_as_deref(texture));
+      bindings->textures[slot].input =
+         var &&
+         vk_to_hk_descriptor_set_layout(ctx->layouts[var->data.descriptor_set])
+               ->binding[var->data.binding]
+               .type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+   }
    if (slot < 0 || sampler_slot < 0 ||
        (plane && nir_src_as_uint(nir_src_for_ssa(plane))))
       bindings->unsupported = true;
