@@ -353,7 +353,6 @@ hk_apple9_limit_properties(struct vk_properties *p)
    p->shaderDenormFlushToZeroFloat32 = false;
    p->shaderRoundingModeRTEFloat16 = false;
    p->shaderRoundingModeRTEFloat32 = false;
-   p->polygonModePointSize = true;
    /* The largest render the kernel takes. */
    p->maxFramebufferWidth = p->maxFramebufferHeight = 8192;
    p->maxViewportDimensions[0] = p->maxViewportDimensions[1] = 8192;

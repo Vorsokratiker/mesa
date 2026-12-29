@@ -995,7 +995,8 @@ view_image(const struct hk_image_view *view)
    return container_of(view->vk.image, struct hk_image, vk);
 }
 
-/* One level of the given size, with enough layers for the render. */
+/* One level with enough layers for the render. The render is as large as the
+ * largest attachment; the hardware clips the others to their size. */
 static bool
 target_view(const struct hk_image_view *view, unsigned plane, unsigned width,
             unsigned height, unsigned layers, unsigned samples)
@@ -1007,8 +1008,10 @@ target_view(const struct hk_image_view *view, unsigned plane, unsigned width,
           !layout->compressed &&
           (layout->tiling == AIL_TILING_GPU ||
            (image->mip_levels == 1 && image->array_layers == 1)) &&
-          u_minify(layout->width_px, level) == width &&
-          u_minify(layout->height_px, level) == height &&
+          (layout->tiling == AIL_TILING_GPU
+              ? (u_minify(layout->width_px, level) <= width &&
+                 u_minify(layout->height_px, level) <= height)
+              : (layout->width_px == width && layout->height_px == height)) &&
           !view_image(view)->planes[plane].sparse_map;
 }
 
@@ -1025,7 +1028,10 @@ zs_view(const struct hk_image_view *view, unsigned plane, unsigned width,
 {
    const struct ail_layout *layout = &view_image(view)->planes[plane].layout;
    /* The hardware counts the distance of the layers in pages. */
+   const unsigned level = view->vk.base_mip_level;
    return target_view(view, plane, width, height, layers, samples) &&
+          u_minify(layout->width_px, level) == width &&
+          u_minify(layout->height_px, level) == height &&
           (layers == 1 || layout->page_aligned_layers) &&
           layout->tiling == AIL_TILING_GPU;
 }
@@ -2461,7 +2467,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
 void
 hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
                       struct drm_asahi_cmd_render *c,
-                      struct drm_asahi_attachment att[HK_MAX_RTS + 2],
+                      struct drm_asahi_attachment att[HK_MAX_RTS + 3],
                       unsigned *att_count)
 {
    memset(c, 0, sizeof(*c));
@@ -2477,10 +2483,21 @@ hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
       if (cs->apple9_color[rt].size)
          att[(*att_count)++] = cs->apple9_color[rt];
    }
-   if (!*att_count) {
-      att[(*att_count)++] = (struct drm_asahi_attachment){
+   /* The kernel compares the first one with the size of the render. The order
+    * has no other meaning. */
+   const uint64_t whole =
+      agx_g15_graphics_target_stride(cs->cr.width) * cs->cr.height;
+   for (unsigned i = 1; i < *att_count; ++i) {
+      if (att[i].size > att[0].size)
+         SWAP(att[0], att[i]);
+   }
+   if (!*att_count || att[0].size < whole) {
+      if (*att_count)
+         att[*att_count] = att[0];
+      ++*att_count;
+      att[0] = (struct drm_asahi_attachment){
          .pointer = no_target_address(dev),
-         .size = agx_g15_graphics_target_stride(cs->cr.width) * cs->cr.height,
+         .size = whole,
       };
    }
    if (cs->cr.depth.buffer || cs->cr.stencil.buffer) {
