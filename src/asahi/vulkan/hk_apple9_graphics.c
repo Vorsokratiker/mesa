@@ -749,6 +749,40 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
 /*
  * Draws
  */
+static enum agx_primitive
+hw_primitive(VkPrimitiveTopology topology)
+{
+   switch (topology) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+      return AGX_PRIMITIVE_POINTS;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+      return AGX_PRIMITIVE_LINES;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      return AGX_PRIMITIVE_LINE_STRIP;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+      return AGX_PRIMITIVE_TRIANGLE_STRIP;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+      return AGX_PRIMITIVE_TRIANGLE_FAN;
+   default:
+      /* The runtime gives rectangles as two triangles. */
+      return AGX_PRIMITIVE_TRIANGLES;
+   }
+}
+
+static enum agx_object_type
+object_type(VkPrimitiveTopology topology)
+{
+   switch (topology) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+      return AGX_OBJECT_TYPE_POINT_SPRITE_UV01;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      return AGX_OBJECT_TYPE_LINE;
+   default:
+      return AGX_OBJECT_TYPE_TRIANGLE;
+   }
+}
+
 static const char *
 unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
 {
@@ -766,9 +800,7 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
       return "geometry and tessellation shaders";
    if (!gfx->shaders[MESA_SHADER_VERTEX])
       return "pipeline without a vertex shader";
-   if (dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
-       dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
-       dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
+   if (dyn->ia.primitive_topology > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA)
       return "primitive topology";
    /* The first vertex of each triangle of a fan differs from Vulkan's. */
@@ -843,7 +875,8 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
 
    memset(key, 0, sizeof(*key));
    layout->draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING;
-   layout->ignore_point_size = true;
+   layout->ignore_point_size =
+      dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
    if (fs) {
       layout->outputs_flat = fs->info.fs_flat;
       layout->outputs_linear = fs->info.fs_linear;
@@ -1135,7 +1168,10 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                            (s_test ? 3u << 18 : 0) |
                            (discard ? 1u << 21 : 0);
 
-   if (dyn->rs.depth_bias.enable) {
+   record->object_type = object_type(dyn->ia.primitive_topology);
+
+   if (dyn->rs.depth_bias.enable &&
+       record->object_type == AGX_OBJECT_TYPE_TRIANGLE) {
       struct agx_depth_bias_packed bias;
       agx_pack(&bias, DEPTH_BIAS, cfg) {
          cfg.slope_scale = dyn->rs.depth_bias.slope_factor;
@@ -1215,7 +1251,10 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    }
 
    /* No primitive, and no shader stage has side effects. */
-   if (draw.b.count[0] < 3)
+   const enum agx_object_type object = object_type(dyn->ia.primitive_topology);
+   if (draw.b.count[0] < (object == AGX_OBJECT_TYPE_TRIANGLE ? 3
+                          : object == AGX_OBJECT_TYPE_LINE   ? 2
+                                                             : 1))
       return;
 
    struct hk_shader *vs = &gfx->shaders[MESA_SHADER_VERTEX]
@@ -1312,15 +1351,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
          pipeline.color_targets[rt] = hk_image_base_address(view_image(view), 0);
    }
    pipeline.flatshade_first = true;
-   pipeline.primitive =
-      /* The runtime gives rectangles as two triangles. */
-      dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
-            dyn->ia.primitive_topology ==
-               VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA
-         ? AGX_PRIMITIVE_TRIANGLES
-      : dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
-         ? AGX_PRIMITIVE_TRIANGLE_STRIP
-         : AGX_PRIMITIVE_TRIANGLE_FAN;
+   pipeline.primitive = hw_primitive(dyn->ia.primitive_topology);
 
    const unsigned count = draw.b.count[0], instances = draw.b.count[1];
    if (draw.indexed) {
