@@ -961,6 +961,7 @@ fill_blend(const struct vk_dynamic_graphics_state *dyn,
 
    blend->format = format;
    blend->samples = samples;
+   blend->single_sample_mask = true;
    if (samples > 1) {
       blend->disabled_samples = ~dyn->ms.sample_mask & BITFIELD_MASK(samples);
       blend->alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;

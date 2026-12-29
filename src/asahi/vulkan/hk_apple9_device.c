@@ -32,6 +32,7 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(KHR_copy_commands2);
    KEEP(KHR_create_renderpass2);
    KEEP(KHR_dedicated_allocation);
+   KEEP(KHR_depth_stencil_resolve);
    KEEP(KHR_descriptor_update_template);
    KEEP(KHR_driver_properties);
    KEEP(KHR_dynamic_rendering);
@@ -77,6 +78,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(shaderStorageBufferArrayDynamicIndexing);
    KEEP(logicOp);
    KEEP(dualSrcBlend);
+   KEEP(sampleRateShading);
    KEEP(multiDrawIndirect);
    KEEP(drawIndirectFirstInstance);
    KEEP(shaderStorageImageExtendedFormats);

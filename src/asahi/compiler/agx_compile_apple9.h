@@ -93,6 +93,8 @@ struct agx_apple9_blend {
    uint8_t alpha_to_coverage : 1;
    uint8_t alpha_to_one : 1;
    uint8_t multisample_disabled : 1;
+   /* The shader's sample mask counts with one sample too (Vulkan). */
+   uint8_t single_sample_mask : 1;
    uint8_t logicop_enable : 1;
    uint8_t advanced_mode, advanced_overlap;
    uint8_t src_premultiplied, dst_premultiplied;

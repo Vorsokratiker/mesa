@@ -929,6 +929,8 @@ struct apple9_dag_lower {
    bool tile_access;
    bool tile_coords;
    uint32_t coverage_control;
+   /* The depth and stencil tests of all samples share one transaction. */
+   bool hold_tests;
    uint32_t coverage_mask;
    struct apple9_scalar_load *loads;
    unsigned load_count;
@@ -3780,6 +3782,7 @@ apple9_emit_coverage(struct apple9_dag_lower *lower, uint32_t affected,
    uint32_t publish[] = {control, control};
    control = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR,
       AGX_APPLE9_ENC_LOGIC_EXPORT, publish, 2, 0);
+   tests &= !lower->hold_tests;
    return control != AGX_APPLE9_VREG_INVALID &&
       (!tests || agx_apple9_vir_emit_side_effect(&lower->program,
          AGX_APPLE9_VIR_TILE_ACCESS, AGX_APPLE9_ENC_TILE_ACCESS, NULL, 0, 1)) &&
@@ -4081,12 +4084,14 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             value = agx_apple9_vir_emit_publication_pair(&lower->program, fields);
             uint32_t pair[] = {value, value + 1};
             if (value == AGX_APPLE9_VREG_INVALID ||
-                !agx_apple9_vir_emit_side_effect(&lower->program,
-                   AGX_APPLE9_VIR_TILE_ACCESS, AGX_APPLE9_ENC_TILE_ACCESS, NULL, 0, 1) ||
+                (!lower->hold_tests &&
+                 !agx_apple9_vir_emit_side_effect(&lower->program,
+                    AGX_APPLE9_VIR_TILE_ACCESS, AGX_APPLE9_ENC_TILE_ACCESS, NULL, 0, 1)) ||
                 !agx_apple9_vir_emit_side_effect(&lower->program,
                    AGX_APPLE9_VIR_DEPTH_STORE, AGX_APPLE9_ENC_DEPTH_STORE, pair, 2, 0) ||
-                !agx_apple9_vir_emit_side_effect(&lower->program,
-                   AGX_APPLE9_VIR_TILE_FENCE, AGX_APPLE9_ENC_TILE_FENCE, NULL, 0, 1))
+                (!lower->hold_tests &&
+                 !agx_apple9_vir_emit_side_effect(&lower->program,
+                    AGX_APPLE9_VIR_TILE_FENCE, AGX_APPLE9_ENC_TILE_FENCE, NULL, 0, 1)))
                return false;
             lower->writes_z = true;
             continue;
@@ -5776,6 +5781,15 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
                      op == nir_intrinsic_load_tile_pixel_agx;
             lower.tile_coords |= op == nir_intrinsic_load_tile_pixel_agx;
             writes |= op == nir_intrinsic_store_local_pixel_agx;
+            /* Only the loop over the samples has tests in it. */
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const bool tests =
+               op == nir_intrinsic_store_zs_agx ||
+               (op == nir_intrinsic_sample_mask_agx &&
+                !(nir_src_is_const(intr->src[1]) && !nir_src_as_uint(intr->src[1])));
+            for (nir_cf_node *node = block->cf_node.parent; tests && node;
+                 node = node->parent)
+               lower.hold_tests |= node->type == nir_cf_node_loop;
          }
       }
       if (reads || writes || image_mask || has_texture || nir->info.fs.uses_discard) {
@@ -5786,6 +5800,11 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
             goto fail;
          lower.tile_access = true;
       }
+      if (lower.hold_tests &&
+          !agx_apple9_vir_emit_side_effect(
+             &lower.program, AGX_APPLE9_VIR_TILE_ACCESS,
+             AGX_APPLE9_ENC_TILE_ACCESS, NULL, 0, 1))
+         goto fail;
       if ((reads || writes) && !lower.tile_coords) {
          if (!agx_apple9_vir_emit_side_effect(&lower.program,
                 AGX_APPLE9_VIR_TILE_ACCESS, AGX_APPLE9_ENC_TILE_ACCESS,
@@ -5815,6 +5834,12 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       *reason = "Apple9 render requires complete position";
       goto fail;
    }
+
+   if (lower.hold_tests &&
+       !agx_apple9_vir_emit_side_effect(
+          &lower.program, AGX_APPLE9_VIR_TILE_FENCE, AGX_APPLE9_ENC_TILE_FENCE,
+          NULL, 0, 1))
+      goto fail;
 
    /* Finalize tile writes once after all color outputs. The release marks
     * completion of the fragment's tile transaction, including MRT stores. */
@@ -7086,6 +7111,58 @@ apple9_lower_sample_state(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    b->cursor = nir_before_instr(&intr->instr);
    nir_def_replace(&intr->def, nir_imm_intN_t(b, value, intr->def.bit_size));
    return true;
+}
+
+/* A pixel whose samples are all killed writes nothing any more. If some are
+ * left, the hardware still takes colour, depth and tests for the killed ones:
+ * leave them out here. */
+static bool
+apple9_protect_killed_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_variable *killed = data;
+   const bool coverage = intr->intrinsic == nir_intrinsic_sample_mask_agx;
+   if (!coverage && intr->intrinsic != nir_intrinsic_store_zs_agx &&
+       intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src *src =
+      &intr->src[intr->intrinsic == nir_intrinsic_store_local_pixel_agx ? 1 : 0];
+   nir_def *before = nir_load_var(b, killed);
+   nir_def *mask = nir_iand(
+      b, src->ssa, nir_u2uN(b, nir_inot(b, before), src->ssa->bit_size));
+   if (coverage) {
+      nir_def *dead = nir_iand(b, src->ssa, nir_inot(b, intr->src[1].ssa));
+      nir_store_var(b, killed, nir_ior(b, before, nir_u2u32(b, dead)), 1);
+   }
+   nir_src_rewrite(src, mask);
+   return true;
+}
+
+static void
+apple9_protect_killed_samples(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool kills = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         kills |= intr->intrinsic == nir_intrinsic_sample_mask_agx &&
+                  !(nir_src_is_const(intr->src[1]) &&
+                    (nir_src_as_uint(intr->src[1]) & 0xf) == 0xf);
+      }
+   }
+   if (!kills)
+      return;
+
+   nir_variable *killed =
+      nir_local_variable_create(impl, glsl_uint_type(), "killed samples");
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_store_var(&b, killed, nir_imm_int(&b, 0), 1);
+   nir_shader_intrinsics_pass(nir, apple9_protect_killed_sample,
+                              nir_metadata_control_flow, killed);
 }
 
 /* This backend emits complete fragment programs, so the common coverage pass
@@ -8420,6 +8497,84 @@ apple9_lower_point_coord(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* The coefficient of an input is part of the instruction: read all elements of
+ * an array and select one. */
+static bool
+apple9_lower_indirect_input(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input &&
+       intr->intrinsic != nir_intrinsic_load_interpolated_input)
+      return false;
+   nir_src *offset = nir_get_io_offset_src(intr);
+   const unsigned slots = nir_intrinsic_io_semantics(intr).num_slots;
+   if (nir_src_is_const(*offset) || !slots)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *index = offset->ssa, *result = NULL;
+   for (unsigned i = 0; i < slots; ++i) {
+      nir_instr *clone = nir_instr_clone(b->shader, &intr->instr);
+      nir_intrinsic_instr *load = nir_instr_as_intrinsic(clone);
+      nir_builder_instr_insert(b, clone);
+      b->cursor = nir_before_instr(clone);
+      nir_src_rewrite(nir_get_io_offset_src(load), nir_imm_int(b, i));
+      b->cursor = nir_after_instr(clone);
+      result = result ? nir_bcsel(b, nir_ieq_imm(b, index, i), &load->def, result)
+                      : &load->def;
+   }
+   nir_def_replace(&intr->def, result);
+   return true;
+}
+
+/* On the screen, 1/w and the inputs divided by w are planes. Take them and
+ * their slopes at the centre and go from there to the offset. The slopes are
+ * taken at the start of the shader, where all invocations of a quad run. */
+static bool
+apple9_lower_at_offset(nir_builder *b, nir_intrinsic_instr *intr,
+                       UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
+      return false;
+   nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
+   if (!bary || bary->intrinsic != nir_intrinsic_load_barycentric_at_offset ||
+       !nir_src_is_const(intr->src[1]))
+      return false;
+
+   const enum glsl_interp_mode mode = nir_intrinsic_interp_mode(bary);
+   const bool linear = mode == INTERP_MODE_NOPERSPECTIVE;
+   b->cursor = nir_before_impl(b->impl);
+   nir_def *value = nir_load_interpolated_input(
+      b, intr->def.num_components, 32,
+      nir_load_barycentric_pixel(b, 32, .interp_mode = mode),
+      nir_imm_int(b, nir_src_as_uint(intr->src[1])),
+      .base = nir_intrinsic_base(intr),
+      .component = nir_intrinsic_component(intr),
+      .dest_type = nir_type_float32,
+      .io_semantics = nir_intrinsic_io_semantics(intr));
+   nir_def *rhw = NULL, *rhw_x = NULL, *rhw_y = NULL;
+   if (!linear) {
+      rhw = nir_load_frag_coord_w(b);
+      rhw_x = nir_ddx(b, rhw);
+      rhw_y = nir_ddy(b, rhw);
+      value = nir_fmul(b, value, rhw);
+   }
+   nir_def *value_x = nir_ddx(b, value), *value_y = nir_ddy(b, value);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *x = nir_channel(b, bary->src[0].ssa, 0);
+   nir_def *y = nir_channel(b, bary->src[0].ssa, 1);
+   nir_def *result = nir_fadd(
+      b, value, nir_fadd(b, nir_fmul(b, value_x, x), nir_fmul(b, value_y, y)));
+   if (!linear) {
+      nir_def *w = nir_fadd(
+         b, rhw, nir_fadd(b, nir_fmul(b, rhw_x, x), nir_fmul(b, rhw_y, y)));
+      result = nir_fdiv(b, result, w);
+   }
+   nir_def_replace(&intr->def, result);
+   return true;
+}
+
 static bool
 apple9_lower_unwritten_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -8773,7 +8928,11 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
          nir_lower_single_sampled(nir, &options);
          nir->info.fs.uses_sample_shading = false;
       }
-      agx_nir_lower_sample_intrinsics(nir, true);
+      nir_shader_intrinsics_pass(nir, apple9_lower_indirect_input,
+                                 nir_metadata_control_flow, NULL);
+      nir_shader_intrinsics_pass(nir, apple9_lower_at_offset,
+                                 nir_metadata_control_flow, NULL);
+      agx_nir_lower_sample_intrinsics(nir, !(blend && blend[0].single_sample_mask));
       nir_shader_intrinsics_pass(nir, apple9_lower_sample_state,
                                  nir_metadata_control_flow, (void *)blend);
       struct apple9_color_lower color = {
@@ -8789,6 +8948,8 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       agx_nir_lower_discard_zs_emit(nir);
       agx_nir_lower_monolithic_msaa(nir, samples);
+      if (samples > 1)
+         apple9_protect_killed_samples(nir);
       nir_lower_vars_to_ssa(nir);
       nir_lower_all_phis_to_scalar(nir);
       nir_shader_intrinsics_pass(nir, apple9_lower_coverage_sysval,
