@@ -1088,7 +1088,11 @@ agx_upload_depth_bias(struct agx_batch *batch,
       util_dynarray_grow_bytes(&batch->depth_bias, 1, AGX_DEPTH_BIAS_LENGTH);
 
    agx_pack(ptr, DEPTH_BIAS, cfg) {
-      cfg.depth_bias = rast->offset_units * 2.0f;
+      /* DBIAS_IS_INT is set for Z16: the hardware then adds the number to the
+       * depth as it is, instead of counting steps. */
+      const bool z16 = batch->key.zsbuf.texture &&
+                       batch->key.zsbuf.texture->format == PIPE_FORMAT_Z16_UNORM;
+      cfg.depth_bias = rast->offset_units * (z16 ? 1.0f / (1 << 15) : 2.0f);
       cfg.slope_scale = rast->offset_scale;
       cfg.clamp = rast->offset_clamp;
    }

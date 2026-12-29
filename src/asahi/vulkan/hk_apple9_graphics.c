@@ -1298,11 +1298,17 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (dyn->rs.depth_bias.enable &&
        record->object_type == AGX_OBJECT_TYPE_TRIANGLE) {
+      /* With DBIAS_IS_INT, the hardware adds the constant to the depth as it
+       * is. As with floats, one unit is two steps, to make a difference at
+       * every depth. */
+      const bool d16 =
+         cmd->state.gfx.render.depth_att.vk_format == VK_FORMAT_D16_UNORM;
       struct agx_depth_bias_packed bias;
       agx_pack(&bias, DEPTH_BIAS, cfg) {
          cfg.slope_scale = dyn->rs.depth_bias.slope_factor;
          cfg.clamp = dyn->rs.depth_bias.clamp;
-         cfg.depth_bias = dyn->rs.depth_bias.constant_factor;
+         cfg.depth_bias =
+            dyn->rs.depth_bias.constant_factor * (d16 ? 1.0f / (1 << 15) : 1.0f);
       }
       unsigned count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
       const uint8_t *entries = cs->depth_bias.data;
@@ -1315,7 +1321,7 @@ set_raster_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       record->depth_bias_index = count - 1;
       /* The same for all draws of the render pass. */
-      if (cmd->state.gfx.render.depth_att.vk_format == VK_FORMAT_D16_UNORM)
+      if (d16)
          cs->cr.dbias_is_int = U_TRISTATE_YES;
       record->depth_control |= 1u << 17;
    }
