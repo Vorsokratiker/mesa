@@ -36,6 +36,7 @@ hk_apple9_limit_extensions(struct vk_device_extension_table *ext)
    KEEP(KHR_maintenance3);
    KEEP(KHR_relaxed_block_layout);
    KEEP(KHR_storage_buffer_storage_class);
+   KEEP(KHR_swapchain);
    KEEP(EXT_physical_device_drm);
 #undef KEEP
 }

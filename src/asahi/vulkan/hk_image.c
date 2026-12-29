@@ -15,6 +15,7 @@
 #include "vulkan/vulkan_core.h"
 
 #include "agx_bo.h"
+#include "agx_g15_graphics.h"
 #include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_device.h"
@@ -919,6 +920,19 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       };
 
       ail_make_miptree(&image->planes[plane].layout);
+
+      /* The G15 kernel driver checks the size of a render target as if it
+       * were linear. Narrow tiled images are smaller, so pad them, as the
+       * OpenGL driver does (agx_resource_create_with_modifiers).
+       */
+      struct ail_layout *layout = &image->planes[plane].layout;
+      if (hk_is_apple9(&dev->dev) && layout->tiling != AIL_TILING_LINEAR &&
+          (image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+         uint64_t need = layout->level_offsets_B[0] +
+                         agx_g15_graphics_target_stride(layout->width_px) *
+                            (uint64_t)layout->height_px;
+         layout->size_B = MAX2(layout->size_B, align64(need, AIL_CACHELINE));
+      }
    }
 
    return VK_SUCCESS;
