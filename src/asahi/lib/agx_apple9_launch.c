@@ -55,14 +55,13 @@ encode_allocation(uint8_t out[8], enum agx_apple9_launch_stage stage,
       out[6] = v >> 16;
    } else if (stage == AGX_APPLE9_LAUNCH_FRAGMENT) {
       unsigned units = (params->tile_bytes + 7) / 8;
-      if (params->samples == 4) {
+      const unsigned utile =
+         agx_apple9_utile_px(params->samples, params->tile_bytes);
+      if (params->samples == 4)
          out[2] = 0xaa;
-         out[3] = 2 * units;
-         out[4] = 0x43;
-      } else {
-         out[3] = (params->samples == 1 ? 0x41 : 0x40) + 2 * units;
-         out[4] = 0x4b;
-      }
+      out[3] = (utile == 32 * 32 ? 0x40 : 0) + (params->samples == 1) +
+               2 * units;
+      out[4] = utile == 32 * 32 ? 0x4b : utile == 32 * 16 ? 0x43 : 0x41;
    }
 }
 
@@ -153,9 +152,9 @@ agx_apple9_launch_build(uint8_t *out, size_t capacity,
                            AGX_APPLE9_LAUNCH_TARGET_G15_ABSOLUTE))) ||
        (compute && !agx_apple9_launch_call_offset(stage, params->resource_count)) ||
        (stage == AGX_APPLE9_LAUNCH_FRAGMENT &&
-        (params->tile_bytes > (params->samples == 1 ? 128 : 64) ||
-         (params->samples != 1 && params->samples != 2 &&
-          params->samples != 4))))
+        ((params->samples != 1 && params->samples != 2 &&
+          params->samples != 4) ||
+         !agx_apple9_utile_px(params->samples, params->tile_bytes))))
       return false;
 
    /* Build privately so even an encoder failure cannot publish partial code. */

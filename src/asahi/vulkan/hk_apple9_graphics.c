@@ -695,7 +695,8 @@ hk_apple9_is_target_format(enum pipe_format format, bool linear)
 
 /* The tile layout of the Apple9 programs: whole words, in API order. */
 static bool
-set_tile_layout(struct agx_tilebuffer_layout *tib,
+set_tile_layout(const struct agx_device *dev,
+                struct agx_tilebuffer_layout *tib,
                 const enum pipe_format *formats, unsigned count)
 {
    unsigned bytes = 0;
@@ -705,9 +706,9 @@ set_tile_layout(struct agx_tilebuffer_layout *tib,
       bytes += 4 * agx_apple9_color_words(formats[rt]);
    }
    tib->sample_size_B = ALIGN_POT(bytes, 8);
-   tib->tile_size = tib->nr_samples == 4 ? 32 * 16 : 32 * 32;
-   return tib->sample_size_B * tib->nr_samples <=
-          agx_g15_max_tile_bytes(tib->nr_samples);
+   tib->tile_size = agx_apple9_utile_px(tib->nr_samples, bytes);
+   return tib->tile_size == (tib->nr_samples == 4 ? 32 * 16 : 32 * 32) ||
+          (tib->tile_size && dev->params.render_max_pixel_bytes >= 128);
 }
 
 bool
@@ -814,10 +815,13 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       agx_apple9_pack_texture(source[rt], &texture);
       agx_apple9_pack_image(destination[rt], &image);
    }
-   if (!set_tile_layout(&render->tilebuffer, tile.formats, count)) {
-      unsupported(cmd, "%u bytes per pixel in all colour targets are not "
-                       "supported on G15 yet",
-                  render->tilebuffer.sample_size_B);
+   if (!set_tile_layout(&hk_cmd_buffer_device(cmd)->dev, &render->tilebuffer,
+                        tile.formats, count)) {
+      unsupported(cmd, "%u bytes per sample in all colour targets are not "
+                       "supported on G15 with %u samples (kernel limit: %u "
+                       "bytes per pixel)",
+                  render->tilebuffer.sample_size_B, samples,
+                  hk_cmd_buffer_device(cmd)->dev.params.render_max_pixel_bytes);
       return false;
    }
 

@@ -852,7 +852,7 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    for (unsigned rt = 0; rt < pipeline->fragment.render_targets; rt++)
       tile_bytes += 4 * agx_apple9_color_words(pipeline->color_formats[rt]);
    unsigned samples = MAX2(pipeline->samples, 1);
-   if (tile_bytes > (samples == 1 ? 128 : 64)) {
+   if (!agx_apple9_utile_px(samples, tile_bytes)) {
       fprintf(stderr, "Apple9 draw: unsupported tile allocation %u bytes, %u samples\n",
               tile_bytes, samples);
       return false;

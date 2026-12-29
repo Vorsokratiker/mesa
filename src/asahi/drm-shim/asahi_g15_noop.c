@@ -63,6 +63,7 @@ static const struct drm_asahi_params_global params = {
    .render_context_start = 0x1004000000ull,
    .render_context_end = 0x1100000000ull,
    .render_max_layers = 2048,
+   .render_max_pixel_bytes = 128,
 };
 
 struct binding {
@@ -566,10 +567,11 @@ check_render(const struct drm_asahi_cmd_render *c,
       REJECT("render size %ux%ux%u", c->width_px, c->height_px, c->layers);
 
    const bool tile_ok =
-      (c->samples <= 2 && c->utile_width_px == 32 &&
-       c->utile_height_px == 32) ||
-      (c->samples == 4 && c->utile_width_px == 32 && c->utile_height_px == 16);
-   if (!tile_ok || c->sample_size_B < 8 || c->sample_size_B > 32 ||
+      (c->utile_width_px == 32 && c->utile_height_px == 32 &&
+       c->samples <= 2) ||
+      ((c->utile_width_px == 32 || c->utile_width_px == 16) &&
+       c->utile_height_px == 16 && c->samples <= 4 && c->samples != 3);
+   if (!tile_ok || c->sample_size_B < 8 || c->sample_size_B > 128 ||
        c->sample_size_B % 8 ||
        /* The kernel rounds the sample size up. */
        util_next_power_of_two(c->sample_size_B) * c->utile_width_px * c->utile_height_px *

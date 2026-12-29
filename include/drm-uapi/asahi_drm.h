@@ -215,8 +215,12 @@ struct drm_asahi_params_global {
 	 */
 	__u32 render_max_layers;
 
-	/** @pad: MBZ */
-	__u32 pad;
+	/**
+	 * @render_max_pixel_bytes: Most tile-buffer bytes of a pixel of a G15
+	 * render command, over all its samples. 0 if the kernel takes only
+	 * 32x32 utiles (32x16 with 4 samples), that is 32 (64) bytes.
+	 */
+	__u32 render_max_pixel_bytes;
 };
 
 /**

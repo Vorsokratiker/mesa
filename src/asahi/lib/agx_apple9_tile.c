@@ -6,6 +6,7 @@
 #include "agx_apple9_tile.h"
 
 #include "asahi/compiler/agx_compile_apple9.h"
+#include "agx_apple9_layout.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_format_convert.h"
 #include "util/format/u_format.h"
@@ -67,10 +68,14 @@ agx_apple9_tile_fragment_shader(const nir_shader_compiler_options *options,
    }
    if (key->store) {
       b.shader->info.num_images = key->count;
+      unsigned bytes = 0;
+      for (unsigned rt = 0; rt < key->count; ++rt)
+         bytes += 4 * agx_apple9_color_words(key->formats[rt]);
+      const unsigned utile = agx_apple9_utile_px(key->samples, bytes);
       nir_def *group = nir_load_workgroup_id(&b);
       nir_def *xy = nir_vec2(
-         &b, nir_imul_imm(&b, nir_channel(&b, group, 0), 32),
-         nir_imul_imm(&b, nir_channel(&b, group, 1), key->samples == 4 ? 16 : 32));
+         &b, nir_imul_imm(&b, nir_channel(&b, group, 0), utile >= 32 * 16 ? 32 : 16),
+         nir_imul_imm(&b, nir_channel(&b, group, 1), utile == 32 * 32 ? 32 : 16));
       unsigned offset = 0;
       for (unsigned rt = 0; rt < key->count; ++rt) {
          if (key->mask & BITFIELD_BIT(rt)) {
