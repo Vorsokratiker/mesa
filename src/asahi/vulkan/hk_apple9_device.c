@@ -83,6 +83,9 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(shaderStorageImageReadWithoutFormat);
    KEEP(shaderStorageImageWriteWithoutFormat);
    KEEP(textureCompressionBC);
+   KEEP(fragmentStoresAndAtomics);
+   /* Vertex shaders run once, unlike on the older chips. */
+   features->vertexPipelineStoresAndAtomics = true;
    KEEP(depthBiasClamp);
    KEEP(depthClamp);
    KEEP(fullDrawIndexUint32);
@@ -113,6 +116,19 @@ hk_apple9_limit_properties(struct vk_properties *p)
    const unsigned minor = debug_get_num_option("HK_G15_TEST_API_MINOR", 0);
    p->apiVersion = VK_MAKE_VERSION(1, MIN2(minor, 3), VK_HEADER_VERSION);
    p->conformanceVersion = (VkConformanceVersion){0};
+   /* Not proven: how shaders treat denormals and signed zeros, and the
+    * operations between invocations. */
+   p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   p->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+   p->subgroupQuadOperationsInAllStages = false;
+   p->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+   p->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+   p->shaderSignedZeroInfNanPreserveFloat16 = false;
+   p->shaderSignedZeroInfNanPreserveFloat32 = false;
+   p->shaderDenormPreserveFloat16 = false;
+   p->shaderDenormFlushToZeroFloat32 = false;
+   p->shaderRoundingModeRTEFloat16 = false;
+   p->shaderRoundingModeRTEFloat32 = false;
    /* The kernel takes no timestamps on G15. */
    p->timestampComputeAndGraphics = false;
    /* agx_apple9_compute_grid_supported */

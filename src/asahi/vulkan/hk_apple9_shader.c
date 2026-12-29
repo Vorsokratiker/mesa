@@ -368,26 +368,22 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    if (debug_get_bool_option("HK_G15_PRINT_FAILED", false) &&
-       (shader->info.bindings.unsupported || nir->info.writes_memory)) {
+       shader->info.bindings.unsupported) {
       nir_print_shader(nir, stderr);
-      fprintf(stderr, "Apple9 refused: %s\n",
-              nir->info.writes_memory ? "stores" : "bindings");
+      fprintf(stderr, "Apple9 refused: bindings\n");
    }
    if (shader->info.bindings.unsupported) {
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                        "G15: more than 16 textures or samplers, a dynamic "
                        "index, or a multi-plane format");
    }
-   if (nir->info.writes_memory) {
-      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "stores in vertex and fragment shaders are not "
-                       "supported on G15 yet");
-   }
+   shader->info.writes_memory = nir->info.writes_memory;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs_colors =
          (nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xff;
       if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR))
          shader->info.fs_colors |= 1;
+      shader->info.fs_early_tests = nir->info.fs.early_fragment_tests;
       shader->info.fs_linear = nir->info.linear_varyings;
       shader->info.fs_flat = nir->info.inputs_read &
                              ~nir->info.linear_varyings &

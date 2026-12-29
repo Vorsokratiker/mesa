@@ -7083,9 +7083,21 @@ apple9_lower_sample_state(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static bool
 apple9_lower_coverage_sysval(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_load_helper_invocation) {
+      /* The primitive covers no sample. */
+      nir_def_replace(&intr->def,
+                      nir_ieq_imm(b, nir_load_sample_mask_in(b), 0));
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_load_sample_mask) {
+      /* Only read before anything is discarded. */
+      nir_def_replace(&intr->def, nir_u2uN(b, nir_load_sample_mask_in(b),
+                                           intr->def.bit_size));
+      return true;
+   }
    if (intr->intrinsic != nir_intrinsic_load_shader_part_tests_zs_agx)
       return false;
-   b->cursor = nir_before_instr(&intr->instr);
    nir_def_rewrite_uses(&intr->def, nir_imm_intN_t(b, ~0u, intr->def.bit_size));
    nir_instr_remove(&intr->instr);
    return true;
@@ -8693,6 +8705,11 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
     * masked regions with one backedge before instruction selection. */
    nir_lower_continue_constructs(nir);
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      /* Helper invocations run like the others. Discarded ones, too: this has
+       * to see the discards before they are lowered. */
+      if (nir->info.writes_memory)
+         nir_lower_helper_writes(nir, true);
+      nir_lower_is_helper_invocation(nir);
       if (nir->info.fs.early_fragment_tests) {
          agx_nir_lower_discard_zs_emit(nir);
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -8868,8 +8885,11 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    }
    if (!apple9_compile_dag(nir, out, NULL, &varyings, reason))
       return false;
-   /* Alpha-to-coverage demotes samples in the epilogue: a real discard. */
+   /* Alpha-to-coverage demotes samples in the epilogue: a real discard. Early
+    * tests before stores take the same instructions. */
    out->info.apple9_actual_discard = uses_discard || writes_sample_mask ||
+      (nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.writes_memory &&
+       nir->info.fs.early_fragment_tests) ||
                                     (blend && (blend[0].disabled_samples ||
                                                blend[0].alpha_to_coverage));
    return true;

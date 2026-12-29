@@ -422,6 +422,7 @@ struct hk_cs {
    struct drm_asahi_attachment apple9_color[HK_MAX_RTS], apple9_depth,
       apple9_stencil;
    uint64_t apple9_prims;
+   bool apple9_writes_memory; /* a vertex or fragment shader stores */
 };
 
 /*

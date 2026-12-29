@@ -139,6 +139,8 @@ struct hk_shader_info {
     */
    uint64_t fs_flat, fs_linear;
    uint8_t fs_colors; /* mask of written colour outputs */
+   bool writes_memory; /* vertex and fragment shaders (Apple9) */
+   bool fs_early_tests;
 
    struct hk_apple9_bindings bindings;
 

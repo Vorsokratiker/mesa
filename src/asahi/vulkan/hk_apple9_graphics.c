@@ -77,6 +77,8 @@ struct fragment_key {
    struct agx_apple9_sampler_key samplers[32];
    /* Depth and stencil tests after the shader, see reads_written_zs(). */
    bool late_zs;
+   /* The same for shaders that store, see store_own_z(). */
+   bool own_z;
 };
 
 struct compute_key {
@@ -184,6 +186,27 @@ force_late_zs(nir_shader *nir)
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+/* The stores of a fragment happen even if it fails the tests. The hardware
+ * drops no fragment before the shader if that writes the depth. */
+static void
+store_own_z(nir_shader *nir)
+{
+   const uint64_t depth = BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+   if (nir->info.outputs_written & depth)
+      return;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_lower_returns(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_store_output(&b, nir_load_frag_coord_z(&b), nir_imm_int(&b, 0),
+                    .write_mask = 1,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = FRAG_RESULT_DEPTH,
+                                     .num_slots = 1});
+   nir->info.outputs_written |= depth;
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 /* Takes ownership of nir. */
 static VkResult
 compile_variant(struct hk_device *dev, nir_shader *nir,
@@ -200,6 +223,8 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
    const char *reason = NULL;
    if (fs && fs->late_zs)
       force_late_zs(nir);
+   if (fs && fs->own_z)
+      store_own_z(nir);
    bool ok = agx_nir_lower_apple9_sampler_state(
       nir,
       fs   ? fs->samplers
@@ -873,10 +898,12 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
       return "triangle fan with flat inputs";
    if (dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
       return "polygon mode";
-   if (MAX2(dyn->ms.rasterization_samples, 1) !=
-       gfx->render.tilebuffer.nr_samples)
+   /* Without rasterization, pipelines leave this out. */
+   const bool discard = dyn->rs.rasterizer_discard_enable;
+   if (!discard && MAX2(dyn->ms.rasterization_samples, 1) !=
+                      gfx->render.tilebuffer.nr_samples)
       return "sample count other than that of the targets";
-   if (gfx->render.tilebuffer.nr_samples == 1 &&
+   if (!discard && gfx->render.tilebuffer.nr_samples == 1 &&
        (dyn->ms.alpha_to_coverage_enable || dyn->ms.alpha_to_one_enable ||
         !(dyn->ms.sample_mask & 1)))
       return "single-sampled multisample state";
@@ -1143,6 +1170,23 @@ reads_written_zs(const struct hk_graphics_state *gfx,
          return true;
    }
    return false;
+}
+
+static bool
+own_z(const struct hk_graphics_state *gfx,
+      const struct vk_dynamic_graphics_state *dyn, const struct hk_shader *fs)
+{
+   return fs && fs->info.writes_memory && !fs->info.fs_early_tests &&
+          ((gfx->render.depth_att.iview && dyn->ds.depth.test_enable) ||
+           (gfx->render.stencil_att.iview && dyn->ds.stencil.test_enable));
+}
+
+static bool
+never_passes(const struct hk_graphics_state *gfx,
+             const struct vk_dynamic_graphics_state *dyn)
+{
+   return gfx->render.depth_att.iview && dyn->ds.depth.test_enable &&
+          dyn->ds.depth.compare_op == VK_COMPARE_OP_NEVER;
 }
 
 static uint64_t
@@ -1431,9 +1475,17 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   /* Nothing of it is visible: no stage stores, and transform feedback and
-    * queries are refused where they begin. */
+   struct hk_shader *vs = &gfx->shaders[MESA_SHADER_VERTEX]
+                              ->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs =
+      gfx->shaders[MESA_SHADER_FRAGMENT] && !dyn->rs.rasterizer_discard_enable
+         ? hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+         : NULL;
+
+   /* Nothing of it is visible: transform feedback and queries are refused
+    * where they begin. */
    if (dyn->rs.rasterizer_discard_enable && !cmd->state.gfx.xfb_enabled &&
+       !vs->info.writes_memory &&
        gfx->occlusion.mode == AGX_VISIBILITY_MODE_NONE)
       return;
 
@@ -1443,21 +1495,15 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       return;
    }
 
-   /* No primitive, and no shader stage has side effects. */
+   /* No primitive, and the vertex shader has no side effects. */
    const enum agx_object_type object = object_type(dyn->ia.primitive_topology);
    const bool indirect = agx_is_indirect(draw.b);
-   if (!indirect &&
+   if (!indirect && !vs->info.writes_memory &&
        draw.b.count[0] < (object == AGX_OBJECT_TYPE_TRIANGLE ? 3
                           : object == AGX_OBJECT_TYPE_LINE   ? 2
                                                              : 1))
       return;
 
-   struct hk_shader *vs = &gfx->shaders[MESA_SHADER_VERTEX]
-                              ->variants[HK_VS_VARIANT_HW];
-   struct hk_shader *fs =
-      gfx->shaders[MESA_SHADER_FRAGMENT]
-         ? hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
-         : NULL;
    struct vertex_key vs_key;
    struct stage_textures vs_textures = {0}, fs_textures = {0};
    struct fragment_key fs_key;
@@ -1472,16 +1518,21 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       return;
    }
    const struct agx_apple9_render_stage *vertex, *fragment = NULL;
+   bool never = false;
    struct hk_apple9_variant *v = NULL;
    VkResult result = get_variant(dev, vs, &vs_key, NULL, NULL, &v);
    if (result == VK_SUCCESS) {
       vertex = &v->stage;
       fs_key.varyings = vertex->varyings;
       fs_key.late_zs = fs && reads_written_zs(gfx, dyn, &fs_textures);
+      fs_key.own_z = own_z(gfx, dyn, fs);
+      never = fs_key.own_z && never_passes(gfx, dyn);
       fs_key.nr_targets = MAX2(gfx->render.color_att_count, 1);
       for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt)
          fill_blend(dyn, &fs_key.blend[rt], rt, target_format(gfx, rt),
                     gfx->render.tilebuffer.nr_samples);
+      for (unsigned rt = 0; never && rt < fs_key.nr_targets; ++rt)
+         fs_key.blend[rt].colormask = 0;
       if (fs) {
          result = get_variant(dev, fs, NULL, &fs_key, NULL, &v);
          fragment = v ? &v->stage : NULL;
@@ -1521,12 +1572,33 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       desc->root_dirty = false;
    }
 
+   cs->apple9_writes_memory |=
+      vs->info.writes_memory || (fs && fs->info.writes_memory);
+
    struct agx_apple9_uniform_draw record;
    set_viewport(cmd, cs, &record);
    set_raster_state(cmd, cs, &record);
    /* An opaque draw removes what is behind it, so it has to write the whole
     * pixel. */
    record.reads_tile = fragment->reads_tile;
+   /* It must not remove fragments whose shader stores, either. */
+   record.reads_tile |= fs && fs->info.writes_memory;
+   if (never) {
+      /* The hardware drops these draws, whatever the shader does. Let all
+       * pass instead, without an effect but that of a failed depth test. */
+      for (unsigned face = 0; face < 2; ++face) {
+         struct agx_fragment_stencil_packed packed;
+         static_assert(sizeof(packed) == sizeof(record.stencil[face]), "word");
+         memcpy(&packed, &record.stencil[face], sizeof(packed));
+         agx_unpack(NULL, &packed, FRAGMENT_STENCIL, stencil);
+         stencil.depth_pass = stencil.depth_fail;
+         agx_pack(&packed, FRAGMENT_STENCIL, cfg) {
+            cfg = stencil;
+         }
+         memcpy(&record.stencil[face], &packed, sizeof(packed));
+         record.depth_face[face] |= VK_COMPARE_OP_ALWAYS << 24 | 1u << 21;
+      }
+   }
    for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt) {
       if (fs_key.blend[rt].format != PIPE_FORMAT_NONE)
          record.reads_tile |= fs_key.blend[rt].colormask != 0xf ||

@@ -26,6 +26,7 @@
 #include "hk_shader.h"
 
 #include "libagx_dgc.h"
+#include "libagx_shaders.h"
 #include "pool.h"
 #include "shader_enums.h"
 #include "vk_pipeline_layout.h"
@@ -305,6 +306,30 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* On G15, a render leaves the stores of its shaders in a cache of the GPU, and
+ * the CPU does not see them. A compute stream after it writes them back. */
+static void
+flush_render_stores(struct hk_cmd_buffer *cmd)
+{
+   if (!hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev))
+      return;
+
+   bool pending = false;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM)
+         pending |= cs->apple9_writes_memory;
+      else if (cs->stats.cmds)
+         pending = false;
+   }
+   if (!pending)
+      return;
+
+   uint64_t address = hk_pool_alloc(cmd, 16, 16).gpu;
+   if (address)
+      libagx_fill_uint4(cmd, agx_1d(1), AGX_BARRIER_ALL, address, 0, 0, 0, 0,
+                        0);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -314,6 +339,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           "must end rendering before ending the command buffer");
 
    perf_debug(cmd, "End command buffer");
+   flush_render_stores(cmd);
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
 
