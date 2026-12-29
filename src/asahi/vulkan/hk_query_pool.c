@@ -245,7 +245,9 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    /* On Apple9, shaders count into ordinary memory. */
    bool occlusion = pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION &&
                     !hk_is_apple9(&dev->dev);
-   bool timestamp = pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP;
+   /* The kernel takes no timestamps on G15, see hk_CmdWriteTimestamp2. */
+   bool timestamp = pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP &&
+                    !hk_is_apple9(&dev->dev);
    unsigned occlusion_queries = occlusion ? pCreateInfo->queryCount : 0;
 
    pool =
@@ -379,6 +381,16 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (hk_is_apple9(&dev->dev)) {
+      /* timestampValidBits is 0, so an application may not get here. If it
+       * does, a value without valid bits is better than a refused submission.
+       */
+      emit_zero_queries(cmd, pool, query,
+                        MAX2(util_bitcount(cmd->state.gfx.render.view_mask), 1),
+                        true);
+      return;
+   }
 
    uint64_t report_addr = hk_query_report_addr(dev, pool, query);
    bool after_gfx = cmd->current_cs.gfx != NULL;
