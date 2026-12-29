@@ -252,6 +252,35 @@ TEST(Apple9Packer, PerspectiveMultiplyNamesCoefficientAndBoundsRegisters)
       AGX_APPLE9_ENC_FLOAT2_PROJECT, AGX_APPLE9_OPERAND_SRC0, 63, 16));
 }
 
+TEST(Apple9Packer, InterpolationPositionKeepsALiveSource)
+{
+   /* Bit 0 of the last byte ends the life of the source. */
+   const uint8_t phys[] = {3, 8};
+   agx_apple9_vir_instr position = {
+      .op = AGX_APPLE9_VIR_INTERPOLATION_POSITION,
+      .encoding = AGX_APPLE9_ENC_INTERPOLATION_POSITION,
+      .dest = 0,
+      .dest_components = 1,
+      .src = {1},
+      .nr_srcs = 1,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+   };
+   for (unsigned sample = 0; sample < 2; ++sample) {
+      for (unsigned live = 0; live < 2; ++live) {
+         position.immediate = sample;
+         position.live_after_mask = live;
+         agx_apple9_packed_instruction packed = {};
+         const char *reason = nullptr;
+         ASSERT_TRUE(
+            agx_apple9_pack_vir_instruction(&position, phys, &packed, &reason));
+         const uint8_t expected[] = {0xaf, 0x04, 0x54, 0x06, 0x03, 0x20, 0x0a,
+                                     (uint8_t)(sample * 2 + !live)};
+         ASSERT_EQ(packed.length, sizeof(expected));
+         EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
+      }
+   }
+}
+
 TEST(Apple9Packer, ReciprocalPacksHandoffLifetimeAndNativeResultHint)
 {
    const uint8_t phys[] = {18, 7};

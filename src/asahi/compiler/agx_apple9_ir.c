@@ -6471,7 +6471,9 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
          return false;
       /* Centroid consumes raster coverage; sample mode consumes a sample
-       * index. Both produce a packed position for coefficient evaluation. */
+       * index. Both produce a packed position for coefficient evaluation.
+       * Bit 0 of the last byte ends the life of the source: a loop counter
+       * used as the sample index must survive, or the loop never ends. */
       const uint8_t bytes[] = {0xaf,
                                0x04,
                                0x54,
@@ -6479,7 +6481,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
                                0x03,
                                (phys[instruction->src[0]] & 63) << 2,
                                0x0a | (phys[instruction->src[0]] >> 6),
-                               instruction->immediate ? 0x03 : 0x01};
+                               (instruction->immediate ? 0x02 : 0) |
+                                  !(instruction->live_after_mask & 1)};
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
