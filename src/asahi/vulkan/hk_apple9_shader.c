@@ -12,6 +12,7 @@
 #include "hk_device.h"
 #include "hk_shader.h"
 
+#include "hk_descriptor_set_layout.h"
 #include "nir_builder.h"
 #include "nir_serialize.h"
 #include "util/blob.h"
@@ -230,6 +231,85 @@ hk_apple9_lower_draw_params(nir_shader *nir)
             nir_metadata_control_flow, NULL);
 }
 
+static int
+find_slot(nir_deref_instr *deref, struct vk_descriptor_set_layout *const *layouts,
+          struct hk_apple9_binding *slots, uint8_t *count, unsigned max)
+{
+   unsigned index = 0;
+   if (deref->deref_type == nir_deref_type_array) {
+      if (!nir_src_is_const(deref->arr.index))
+         return -1;
+      index = nir_src_as_uint(deref->arr.index);
+      deref = nir_deref_instr_parent(deref);
+   }
+   if (deref->deref_type != nir_deref_type_var)
+      return -1;
+
+   const unsigned set = deref->var->data.descriptor_set;
+   const struct hk_descriptor_set_binding_layout *binding =
+      &vk_to_hk_descriptor_set_layout(layouts[set])
+          ->binding[deref->var->data.binding];
+   index = MIN2(index, binding->array_size - 1);
+   const uint32_t offset = binding->offset + index * binding->stride;
+
+   for (unsigned i = 0; i < *count; ++i) {
+      if (slots[i].set == set && slots[i].offset_B == offset)
+         return i;
+   }
+   if (*count >= max)
+      return -1;
+   slots[*count].set = set;
+   slots[*count].offset_B = offset;
+   return (*count)++;
+}
+
+struct texture_ctx {
+   struct hk_apple9_bindings *bindings;
+   struct vk_descriptor_set_layout *const *layouts;
+};
+
+static bool
+lower_texture_slot(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   struct texture_ctx *ctx = data;
+   struct hk_apple9_bindings *bindings = ctx->bindings;
+   nir_def *texture = nir_steal_tex_src(tex, nir_tex_src_texture_deref);
+   nir_def *sampler = nir_steal_tex_src(tex, nir_tex_src_sampler_deref);
+   nir_def *plane = nir_steal_tex_src(tex, nir_tex_src_plane);
+   if (!texture)
+      return false;
+
+   if (tex->op == nir_texop_lod || tex->op == nir_texop_tg4 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
+      bindings->uses_sampler_state = true;
+
+   int slot = find_slot(nir_def_as_deref(texture), ctx->layouts,
+                        bindings->textures, &bindings->texture_count,
+                        ARRAY_SIZE(bindings->textures));
+   int sampler_slot = 0;
+   if (sampler) {
+      sampler_slot = find_slot(nir_def_as_deref(sampler), ctx->layouts,
+                               bindings->samplers, &bindings->sampler_count,
+                               ARRAY_SIZE(bindings->samplers));
+   }
+   if (slot < 0 || sampler_slot < 0 ||
+       (plane && nir_src_as_uint(nir_src_for_ssa(plane))))
+      bindings->unsupported = true;
+   tex->texture_index = MAX2(slot, 0);
+   tex->sampler_index = MAX2(sampler_slot, 0);
+   return true;
+}
+
+void
+hk_apple9_lower_textures(nir_shader *nir, struct hk_apple9_bindings *bindings,
+                         struct vk_descriptor_set_layout *const *layouts)
+{
+   struct texture_ctx ctx = {.bindings = bindings, .layouts = layouts};
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_shader_tex_pass, lower_texture_slot,
+            nir_metadata_control_flow, &ctx);
+}
+
 VkResult
 hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
                          struct hk_shader *shader)
@@ -237,6 +317,11 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
    lower_root(nir);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   if (shader->info.bindings.unsupported) {
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "G15: more than 16 textures or samplers, a dynamic "
+                       "index, or a multi-plane format");
+   }
    if (nir->info.writes_memory) {
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                        "stores in vertex and fragment shaders are not "

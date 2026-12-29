@@ -18,6 +18,7 @@
 #include "hk_device.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_sampler.h"
 #include "hk_shader.h"
 
 #include "asahi/compiler/agx_compile_apple9.h"
@@ -63,11 +64,13 @@ struct hk_apple9_variant {
 
 struct vertex_key {
    struct agx_apple9_vertex_layout layout;
+   struct agx_apple9_sampler_key samplers[32];
 };
 
 struct fragment_key {
    struct agx_apple9_varying_layout varyings;
    struct agx_apple9_blend blend;
+   struct agx_apple9_sampler_key samplers[32];
 };
 
 /* Programs of the driver itself, kept by the device. */
@@ -135,10 +138,14 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
 {
    static uint64_t serial;
    struct agx_shader_part part = {0};
+   struct agx_apple9_texture_mapping mapping;
    const char *reason = NULL;
-   bool ok;
+   bool ok = agx_nir_lower_apple9_sampler_state(
+      nir, fs ? fs->samplers : vs->samplers, &mapping, &reason);
 
-   if (fs) {
+   if (!ok) {
+      /* reported below */
+   } else if (fs) {
       const nir_lower_single_sampled_options options = {0};
       NIR_PASS(_, nir, nir_lower_single_sampled, &options);
       ok = agx_compile_apple9_fragment_mrt(nir, &fs->varyings, &fs->blend, 1,
@@ -189,6 +196,7 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
       .texture_mask = info->apple9_texture_mask,
       .image_mask = info->apple9_image_mask,
       .sampler_mask = info->apple9_sampler_mask,
+      .texture_mapping = mapping,
       .uses_texel_fetch = info->apple9_uses_texel_fetch,
    };
    static_assert(sizeof(v->stage.resource_binding) ==
@@ -353,6 +361,9 @@ hk_apple9_alloc_vdm(struct hk_cmd_buffer *cmd, size_t size)
 void
 hk_apple9_init_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   /* The command buffer's memory may have been reset since the last draw. */
+   memset(cmd->apple9_tables, 0, sizeof(cmd->apple9_tables));
+
    uint8_t *out = cs->current;
    agx_push(out, VDM_BARRIER_G16, cfg) {
       cfg.unk_0 = true;
@@ -433,6 +444,12 @@ init_record(struct agx_apple9_uniform_draw *record, float x, float y, float w,
    record->viewport_scale[2] = depth;
 }
 
+/* Integer fetches still use the sampler's level range. */
+static const struct agx_apple9_sampler fetch_sampler = {
+   .mip_filter = AGX_MIP_FILTER_NEAREST,
+   .max_lod = 14,
+};
+
 /* Fragment launch of a background or end-of-tile program. The hardware starts
  * it once per tile; its triangle is not drawn. */
 static uint32_t
@@ -474,10 +491,7 @@ prepare_tile_program(struct hk_cmd_buffer *cmd, enum internal_program program,
    }
    if (fs->uses_texel_fetch) {
       uint8_t sampler[AGX_APPLE9_SAMPLER_TABLE_STRIDE];
-      agx_apple9_pack_sampler(sampler, &(struct agx_apple9_sampler){
-                                          .mip_filter = AGX_MIP_FILTER_NEAREST,
-                                          .max_lod = 14,
-                                       });
+      agx_apple9_pack_sampler(sampler, &fetch_sampler);
       record.sampler_table[1] = hk_pool_upload(cmd, sampler, sizeof(sampler), 64);
    }
 
@@ -573,7 +587,8 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       struct hk_image_view *z = render->depth_att.iview;
       const struct ail_layout *zl = &view_image(z)->planes[0].layout;
       if (!plain_view(z, width, height) || zl->tiling != AIL_TILING_GPU ||
-          zl->format != PIPE_FORMAT_Z32_FLOAT) {
+          (zl->format != PIPE_FORMAT_Z32_FLOAT &&
+           zl->format != PIPE_FORMAT_Z16_UNORM)) {
          unsupported(cmd, "depth buffer cannot be used on G15 yet");
          return false;
       }
@@ -726,8 +741,112 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
    return NULL;
 }
 
+/* Images and samplers of one stage. */
+struct stage_textures {
+   const struct hk_image_view *views[16];
+   const struct hk_sampler *samplers[16];
+};
+
+static const char *
+read_descriptors(struct hk_cmd_buffer *cmd, const struct hk_shader *shader,
+                 struct stage_textures *out,
+                 struct agx_apple9_sampler_key keys[32])
+{
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   const struct hk_apple9_bindings *bindings = &shader->info.bindings;
+
+   for (unsigned i = 0; i < bindings->texture_count + bindings->sampler_count;
+        ++i) {
+      const bool is_sampler = i >= bindings->texture_count;
+      const unsigned slot = is_sampler ? i - bindings->texture_count : i;
+      const unsigned set = is_sampler ? bindings->samplers[slot].set
+                                      : bindings->textures[slot].set;
+      const unsigned offset = is_sampler ? bindings->samplers[slot].offset_B
+                                         : bindings->textures[slot].offset_B;
+      const uint8_t *data = desc->sets[set]   ? desc->sets[set]->mapped_ptr
+                            : desc->push[set] ? desc->push[set]->data
+                                              : NULL;
+      if (!data)
+         return "missing descriptor set";
+
+      struct hk_apple9_image_descriptor d;
+      memcpy(&d, data + offset, sizeof(d));
+      if (is_sampler) {
+         if (!d.sampler || d.sampler->apple9_unsupported)
+            return "missing sampler or unnormalized coordinates";
+         out->samplers[slot] = d.sampler;
+         const uint32_t flags = keys[slot].flags;
+         if (bindings->uses_sampler_state)
+            keys[slot] = d.sampler->apple9_key;
+         keys[slot].flags = flags;
+         keys[slot].seamless_cube_map = true;
+      } else {
+         if (!d.view)
+            return "missing image";
+         out->views[slot] = d.view;
+         if (d.view->vk.format == VK_FORMAT_D16_UNORM)
+            keys[slot].flags |= AGX_APPLE9_CLAMP_SHADOW_REFERENCE;
+      }
+   }
+   return NULL;
+}
+
 static uint64_t
-upload_sysvals(struct hk_cmd_buffer *cmd)
+upload_table(struct hk_cmd_buffer *cmd, unsigned stage, unsigned kind,
+             const void *data, uint32_t size)
+{
+   __typeof__(cmd->apple9_tables[0][0]) *last =
+      &cmd->apple9_tables[stage][kind];
+   if (!size)
+      return 0;
+   if (last->address && last->size == size && !memcmp(last->data, data, size))
+      return last->address;
+
+   last->address = hk_pool_upload(cmd, data, size, 64);
+   if (hk_cmd_buffer_device(cmd)->dev.apple9_trace) {
+      for (unsigned i = 0; i < size / 4; ++i) {
+         if (i % 8 == 0)
+            fprintf(stderr, "%sAPPLE9_%s stage=%u slot=%u", i ? "\n" : "",
+                    kind ? "SAMPLER" : "TEXTURE", stage, i / 8);
+         fprintf(stderr, " %08x", ((const uint32_t *)data)[i]);
+      }
+      fprintf(stderr, "\n");
+   }
+   last->size = size;
+   memcpy(last->data, data, size);
+   return last->address;
+}
+
+static void
+bind_textures(struct hk_cmd_buffer *cmd, const struct agx_apple9_render_stage *rs,
+              const struct stage_textures *textures, unsigned stage,
+              struct agx_apple9_uniform_draw *record)
+{
+   uint8_t table[17][AGX_APPLE9_TEXTURE_TABLE_STRIDE];
+   unsigned count = 0;
+   u_foreach_bit(i, rs->texture_mask) {
+      memcpy(table[count++], textures->views[i]->apple9_texture,
+             AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+   }
+   record->texture_table[stage] =
+      upload_table(cmd, stage, 0, table, count * AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+
+   static_assert(AGX_APPLE9_SAMPLER_TABLE_STRIDE ==
+                    AGX_APPLE9_TEXTURE_TABLE_STRIDE, "one buffer for both");
+   count = 0;
+   u_foreach_bit(i, rs->sampler_mask) {
+      memcpy(table[count++], textures->samplers[i]->apple9_record,
+             AGX_APPLE9_SAMPLER_TABLE_STRIDE);
+   }
+   if (rs->uses_texel_fetch) {
+      agx_apple9_pack_sampler(table[count++], &fetch_sampler);
+   }
+   record->sampler_table[stage] =
+      upload_table(cmd, stage, 1, table, count * AGX_APPLE9_SAMPLER_TABLE_STRIDE);
+}
+
+static uint64_t
+upload_sysvals(struct hk_cmd_buffer *cmd, const struct stage_textures *textures)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
@@ -738,19 +857,26 @@ upload_sysvals(struct hk_cmd_buffer *cmd)
    memset(out, 0, sizeof(*out));
    memcpy(out->blend_constant, dyn->cb.blend_constants,
           sizeof(out->blend_constant));
+   for (unsigned i = 0; i < ARRAY_SIZE(textures->views); ++i) {
+      if (textures->views[i])
+         out->textures[i] = textures->views[i]->apple9_info;
+      if (textures->samplers[i])
+         out->sampler_bias[i] = textures->samplers[i]->apple9_key.lod_bias;
+   }
    return ptr.gpu;
 }
 
 static bool
 bind_buffers(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
              unsigned draw_id, const struct agx_apple9_render_stage *rs,
-             unsigned stage, struct agx_apple9_uniform_draw *record)
+             const struct stage_textures *textures, unsigned stage,
+             struct agx_apple9_uniform_draw *record)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
-   if (rs->texture_mask || rs->image_mask || rs->sampler_mask ||
-       rs->uses_texel_fetch || rs->resource_ssbo_mask) {
-      unsupported(cmd, "textures and images are not supported on G15 yet");
+   if (rs->image_mask || rs->resource_ssbo_mask ||
+       rs->texture_mapping.white_samplers || rs->texture_mapping.seamful_cubes) {
+      unsupported(cmd, "storage images are not supported on G15 yet");
       return false;
    }
 
@@ -762,7 +888,7 @@ bind_buffers(struct hk_cmd_buffer *cmd, const struct agx_draw *draw,
       if (binding == HK_APPLE9_ROOT_BINDING) {
          address = gfx->root;
       } else if (binding == AGX_APPLE9_GRAPHICS_SYSVAL_BINDING) {
-         address = upload_sysvals(cmd);
+         address = upload_sysvals(cmd, textures);
       } else if (binding == HK_APPLE9_DRAW_PARAMS_BINDING) {
          const struct draw_params params = {
             .first_vertex = draw->indexed ? draw->index_bias : draw->start,
@@ -946,7 +1072,14 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       hk_format_to_pipe_format(gfx->render.color_att[0].vk_format);
 
    struct vertex_key vs_key;
+   struct stage_textures vs_textures = {0}, fs_textures = {0};
+   struct fragment_key fs_key;
+   memset(&fs_key, 0, sizeof(fs_key));
    reason = fill_vertex_key(cmd, vs, fs, &vs_key);
+   if (!reason)
+      reason = read_descriptors(cmd, vs, &vs_textures, vs_key.samplers);
+   if (!reason)
+      reason = read_descriptors(cmd, fs, &fs_textures, fs_key.samplers);
    if (reason) {
       unsupported(cmd, "%s: not supported on G15 yet", reason);
       return;
@@ -954,8 +1087,6 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    const struct agx_apple9_render_stage *vertex, *fragment = NULL;
    VkResult result = get_variant(dev, vs, &vs_key, NULL, &vertex);
    if (result == VK_SUCCESS) {
-      struct fragment_key fs_key;
-      memset(&fs_key, 0, sizeof(fs_key));
       fs_key.varyings = vertex->varyings;
       fs_key.blend.format = format;
       fs_key.blend.samples = 1;
@@ -996,9 +1127,11 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    record.writes_depth = fragment->writes_depth;
    record.disable_tri_merging = fragment->disable_tri_merging;
 
-   if (!bind_buffers(cmd, &draw, draw_id, vertex, 0, &record) ||
-       !bind_buffers(cmd, &draw, draw_id, fragment, 1, &record))
+   if (!bind_buffers(cmd, &draw, draw_id, vertex, &vs_textures, 0, &record) ||
+       !bind_buffers(cmd, &draw, draw_id, fragment, &fs_textures, 1, &record))
       return;
+   bind_textures(cmd, vertex, &vs_textures, 0, &record);
+   bind_textures(cmd, fragment, &fs_textures, 1, &record);
 
    pipeline.samples = 1;
    pipeline.color_formats[0] = format;

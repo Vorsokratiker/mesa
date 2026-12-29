@@ -29,6 +29,16 @@ struct vk_properties;
 #define HK_APPLE9_ROOT_BINDING        0
 #define HK_APPLE9_DRAW_PARAMS_BINDING 240
 
+/* Apple9 texture instructions name slots of two tables per draw and stage.
+ * The tables are filled while the draw is recorded, so image and sampler
+ * descriptors only hold these pointers, in the place of the older GPU records.
+ * Vulkan does not allow to change them between recording and execution without
+ * features that are not offered. */
+struct hk_apple9_image_descriptor {
+   const struct hk_image_view *view;
+   const struct hk_sampler *sampler;
+};
+
 static inline bool
 hk_is_apple9(const struct agx_device *dev)
 {
@@ -53,6 +63,11 @@ VkResult hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
  * compiled when a draw needs them. */
 const nir_shader_compiler_options *hk_apple9_graphics_nir_options(void);
 void hk_apple9_lower_draw_params(nir_shader *nir);
+struct vk_descriptor_set_layout;
+struct hk_apple9_bindings;
+void hk_apple9_lower_textures(nir_shader *nir,
+                              struct hk_apple9_bindings *bindings,
+                              struct vk_descriptor_set_layout *const *layouts);
 VkResult hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
                                   struct hk_shader *shader);
 void hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader);

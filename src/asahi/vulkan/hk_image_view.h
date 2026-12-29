@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "agx_apple9.h"
 #include "agx_pack.h"
 #include "hk_private.h"
 #include "vk_image.h"
@@ -18,6 +19,10 @@ struct hk_device;
 
 struct hk_image_view {
    struct vk_image_view vk;
+
+   /* Apple9: for the texture table and the shader's size queries */
+   uint8_t apple9_texture[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
+   struct agx_apple9_texture_info apple9_info;
 
    uint8_t plane_count;
    struct {

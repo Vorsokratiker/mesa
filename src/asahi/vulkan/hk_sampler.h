@@ -16,6 +16,9 @@
 
 #include "vk_format.h"
 
+#include "asahi/compiler/agx_compile_apple9.h"
+#include "asahi/lib/agx_apple9_descriptor.h"
+
 struct hk_sampler {
    struct vk_sampler vk;
    VkClearColorValue custom_border;
@@ -23,6 +26,11 @@ struct hk_sampler {
 
    uint8_t plane_count;
    uint16_t lod_bias_fp16;
+
+   /* Apple9 */
+   struct agx_apple9_sampler_key apple9_key;
+   uint8_t apple9_record[AGX_APPLE9_SAMPLER_TABLE_STRIDE];
+   bool apple9_unsupported;
 
    struct {
       struct hk_rc_sampler *hw;

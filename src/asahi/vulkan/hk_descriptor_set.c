@@ -10,6 +10,7 @@
 #include "vulkan/vulkan_core.h"
 
 #include "agx_helpers.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_descriptor_set_layout.h"
@@ -58,6 +59,24 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
                               uint32_t binding, uint32_t elem,
                               VkDescriptorType descriptor_type)
 {
+   struct hk_device *dev =
+      container_of(set->layout->vk.base.device, struct hk_device, vk);
+   if (hk_is_apple9(&dev->dev)) {
+      const struct hk_descriptor_set_binding_layout *layout =
+         &set->layout->binding[binding];
+      struct hk_apple9_image_descriptor desc = {0};
+
+      if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER && info)
+         desc.view = hk_image_view_from_handle(info->imageView);
+      if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+          descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+         desc.sampler = layout->immutable_samplers
+                           ? layout->immutable_samplers[elem]
+                           : hk_sampler_from_handle(info->sampler);
+      write_desc(set, binding, elem, &desc, sizeof(desc));
+      return;
+   }
+
    struct hk_sampled_image_descriptor desc[3] = {};
 
    /* "Zero" initialize */

@@ -6,6 +6,7 @@
  */
 #include "hk_sampler.h"
 
+#include "hk_apple9.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
@@ -13,6 +14,8 @@
 
 #include "vk_format.h"
 #include "vk_sampler.h"
+
+#include "pipe/p_defines.h"
 
 #include "asahi/genxml/agx_pack.h"
 
@@ -171,6 +174,77 @@ pack_sampler(const struct hk_physical_device *pdev,
    }
 }
 
+static enum pipe_tex_wrap
+translate_wrap(VkSamplerAddressMode mode)
+{
+   switch (mode) {
+   case VK_SAMPLER_ADDRESS_MODE_REPEAT:
+      return PIPE_TEX_WRAP_REPEAT;
+   case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT:
+      return PIPE_TEX_WRAP_MIRROR_REPEAT;
+   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
+      return PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   default:
+      return PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   }
+}
+
+static void
+init_apple9_sampler(struct hk_sampler *sampler,
+                    const VkSamplerCreateInfo *info)
+{
+   const float anisotropy = info->anisotropyEnable ? info->maxAnisotropy : 1;
+   struct agx_apple9_sampler_key *key = &sampler->apple9_key;
+
+   *key = (struct agx_apple9_sampler_key){
+      .wrap = {translate_wrap(info->addressModeU),
+               translate_wrap(info->addressModeV),
+               translate_wrap(info->addressModeW)},
+      .min_filter = info->minFilter == VK_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                        : PIPE_TEX_FILTER_NEAREST,
+      .mag_filter = info->magFilter == VK_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR
+                                                        : PIPE_TEX_FILTER_NEAREST,
+      .mip_filter = info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR
+                       ? PIPE_TEX_MIPFILTER_LINEAR
+                       : PIPE_TEX_MIPFILTER_NEAREST,
+      /* Same order in both APIs. */
+      .compare_func = info->compareEnable ? info->compareOp : 0,
+      .seamless_cube_map = true,
+      .min_lod = info->minLod,
+      .max_lod = info->maxLod,
+      .lod_bias = CLAMP(info->mipLodBias, -16.0f, 16.0f),
+      .max_anisotropy = util_next_power_of_two(MAX2(anisotropy, 1)),
+   };
+
+   const struct agx_apple9_sampler record = {
+      .min_linear = info->minFilter == VK_FILTER_LINEAR,
+      .mag_linear = info->magFilter == VK_FILTER_LINEAR,
+      .mip_filter = translate_mipfilter(info->mipmapMode),
+      .min_lod = info->minLod,
+      .max_lod = info->maxLod,
+      .wrap_s = translate_address_mode(info->addressModeU),
+      .wrap_t = translate_address_mode(info->addressModeV),
+      .wrap_r = translate_address_mode(info->addressModeW),
+      .max_anisotropy = key->max_anisotropy,
+      .border = !uses_border(info) ? AGX_APPLE9_BORDER_TRANSPARENT_BLACK
+                                   : (enum agx_apple9_border)
+                                        translate_border_color(
+                                           info->borderColor, false, false),
+      .compare = info->compareEnable,
+      .compare_func = (enum compare_func)info->compareOp,
+   };
+   static_assert((unsigned)AGX_BORDER_COLOUR_TRANSPARENT_BLACK ==
+                    AGX_APPLE9_BORDER_TRANSPARENT_BLACK, "same numbers");
+   static_assert((unsigned)AGX_BORDER_COLOUR_OPAQUE_BLACK ==
+                    AGX_APPLE9_BORDER_OPAQUE_BLACK, "same numbers");
+   static_assert((unsigned)AGX_BORDER_COLOUR_OPAQUE_WHITE ==
+                    AGX_APPLE9_BORDER_OPAQUE_WHITE, "same numbers");
+   agx_apple9_pack_sampler(sampler->apple9_record, &record);
+
+   /* TODO: divide by the texture size in the shader */
+   sampler->apple9_unsupported = info->unnormalizedCoordinates;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateSampler(VkDevice device,
                  const VkSamplerCreateInfo *info /* pCreateInfo */,
@@ -292,6 +366,9 @@ hk_CreateSampler(VkDevice device,
       sampler->custom_border = bc;
       sampler->has_border = true;
    }
+
+   if (hk_is_apple9(&dev->dev))
+      init_apple9_sampler(sampler, info);
 
    *pSampler = hk_sampler_to_handle(sampler);
 

@@ -31,6 +31,7 @@
 #include "vulkan/vulkan_core.h"
 
 #include "asahi/lib/agx_apple9.h"
+#include "asahi/lib/agx_apple9_descriptor.h"
 #include "vk_command_buffer.h"
 
 #include <stdio.h>
@@ -526,6 +527,13 @@ struct hk_cmd_buffer {
    /* Apple9: the draw before in the same control stream, for reuse */
    struct agx_apple9_uniform_draw apple9_previous;
    bool apple9_has_previous;
+
+   /* Apple9: last texture (0) and sampler (1) table per stage, for reuse */
+   struct {
+      uint64_t address;
+      uint32_t size;
+      uint8_t data[17 * AGX_APPLE9_TEXTURE_TABLE_STRIDE];
+   } apple9_tables[2][2];
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,

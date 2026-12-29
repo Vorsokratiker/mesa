@@ -62,6 +62,22 @@ hk_tess_info_merge(struct hk_tess_info a, struct hk_tess_info b)
    return out;
 }
 
+/* Apple9: descriptors behind the texture and sampler slots of a shader. */
+struct hk_apple9_binding {
+   uint32_t set, offset_B;
+};
+
+struct hk_apple9_bindings {
+   /* A descriptor access that has no slot: too many, a dynamic index, or a
+    * plane of a multi-plane format. */
+   bool unsupported;
+   /* Offsets and level queries are lowered with the sampler's state, which
+    * makes a variant per sampler. */
+   bool uses_sampler_state;
+   uint8_t texture_count, sampler_count;
+   struct hk_apple9_binding textures[16], samplers[16];
+};
+
 struct hk_shader_info {
    union {
       struct {
@@ -119,6 +135,8 @@ struct hk_shader_info {
     * (Apple9).
     */
    uint64_t fs_flat, fs_linear;
+
+   struct hk_apple9_bindings bindings;
 
    /* XXX: is there a less goofy way to do this? I really don't want dynamic
     * allocation here.
@@ -370,6 +388,7 @@ VkResult hk_compile_shader(struct hk_device *dev,
                            struct vk_shader_compile_info *info,
                            const struct vk_graphics_pipeline_state *state,
                            const struct vk_features *features,
+                           const struct hk_apple9_bindings *apple9_bindings,
                            const VkAllocationCallbacks *pAllocator,
                            struct hk_api_shader **shader_out);
 

@@ -793,7 +793,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
              const struct vk_pipeline_robustness_state *rs, bool is_multiview,
              uint32_t set_layout_count,
              struct vk_descriptor_set_layout *const *set_layouts,
-             enum hk_feature_key features)
+             enum hk_feature_key features,
+             struct hk_apple9_bindings *bindings)
 {
    if (HK_PERF(dev, NOROBUST)) {
       rs = &vk_robustness_disabled;
@@ -847,7 +848,10 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    /* We must do early lowering before hk_nir_lower_descriptors, since this will
     * create lod_bias instructions.
     */
-   NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);
+   if (hk_is_apple9(&dev->dev))
+      hk_apple9_lower_textures(nir, bindings, set_layouts);
+   else
+      NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);
 
    struct hk_instance *instance = hk_physical_device_instance(
       (struct hk_physical_device *)dev->vk.physical);
@@ -1335,10 +1339,14 @@ VkResult
 hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                   const struct vk_graphics_pipeline_state *state,
                   const struct vk_features *vk_features,
+                  const struct hk_apple9_bindings *apple9_bindings,
                   const VkAllocationCallbacks *pAllocator,
                   struct hk_api_shader **shader_out)
 {
    VkResult result;
+   struct hk_apple9_bindings bindings = {0};
+   if (apple9_bindings)
+      bindings = *apple9_bindings;
    enum hk_feature_key features = hk_make_feature_key(vk_features);
 
    /* We consume the NIR, regardless of success or failure */
@@ -1356,7 +1364,11 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
    if (!nir->info.io_lowered) {
       hk_lower_nir(dev, nir, info->robustness, false, info->set_layout_count,
-                   info->set_layouts, features);
+                   info->set_layouts, features, &bindings);
+   }
+
+   hk_foreach_variant(obj, shader) {
+      shader->info.bindings = bindings;
    }
 
    mesa_shader_stage sw_stage = nir->info.stage;
@@ -1589,6 +1601,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 {
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
    nir_shader *shaders[shader_count];
+   struct hk_apple9_bindings bindings[shader_count];
+   memset(bindings, 0, sizeof(bindings));
 
    /* Lower shaders, notably lowering I/O. This is a prerequisite for
     * intershader optimization.
@@ -1601,7 +1615,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       nir_shader *nir = info->nir;
 
       hk_lower_nir(dev, nir, info->robustness, is_multiview,
-                   info->set_layout_count, info->set_layouts, hk_features);
+                   info->set_layout_count, info->set_layouts, hk_features,
+                   &bindings[i]);
 
       if (nir->xfb_info) {
          /* Fold constant offset srcs for IO. */
@@ -1618,7 +1633,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    for (uint32_t i = 0; i < shader_count; i++) {
       VkResult result =
-         hk_compile_shader(dev, &infos[i], state, features, pAllocator,
+         hk_compile_shader(dev, &infos[i], state, features, &bindings[i], pAllocator,
                            (struct hk_api_shader **)&shaders_out[i]);
       if (result != VK_SUCCESS) {
          /* Clean up all the shaders before this point */
