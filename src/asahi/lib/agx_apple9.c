@@ -842,7 +842,8 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
            (pipeline->color_formats[0] == PIPE_FORMAT_B8G8R8A8_UNORM ||
             pipeline->color_formats[0] == PIPE_FORMAT_B8G8R8X8_UNORM ||
             pipeline->color_formats[0] == PIPE_FORMAT_R8G8B8X8_UNORM ||
-            agx_g15_extra_rt_format(pipeline->color_formats[0]))))))
+            agx_g15_extra_rt_format(pipeline->color_formats[0]) ||
+            agx_apple9_more_rt_format(pipeline->color_formats[0]))))))
       return false;
    const struct agx_apple9_render_stage *stages[] = {&pipeline->vertex,
                                                      &pipeline->fragment};

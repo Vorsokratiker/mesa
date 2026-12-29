@@ -579,15 +579,15 @@ zs_view(const struct hk_image_view *view, unsigned plane, unsigned width,
           view->vk.base_mip_level == 0 && layout->tiling == AIL_TILING_GPU;
 }
 
-/* Colour formats that are proven as targets, besides RGBA8: those of the
- * OpenGL driver. */
+/* Colour formats that are proven as targets. */
 bool
 hk_apple9_is_target_format(enum pipe_format format, bool linear)
 {
    format = util_format_linear(format);
    return format == PIPE_FORMAT_R8G8B8A8_UNORM ||
           format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-          (agx_g15_extra_rt_format(format) &&
+          ((agx_g15_extra_rt_format(format) ||
+            agx_apple9_more_rt_format(format)) &&
            (!linear || util_format_get_blocksize(format) == 4));
 }
 

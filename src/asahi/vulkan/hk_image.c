@@ -83,8 +83,10 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
       if (hk_apple9_is_target_format(p_format,
                                      tiling == VK_IMAGE_TILING_LINEAR))
          features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
-                     VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |
-                     VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
+                     VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
+                     (channel->pure_integer
+                         ? 0
+                         : VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
       return features;
    }
 
