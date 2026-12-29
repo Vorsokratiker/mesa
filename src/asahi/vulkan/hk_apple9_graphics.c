@@ -545,15 +545,20 @@ view_image(const struct hk_image_view *view)
    return container_of(view->vk.image, struct hk_image, vk);
 }
 
+/* One layer of one level of the given size. */
 static bool
-plain_view(const struct hk_image_view *view, unsigned width, unsigned height)
+target_view(const struct hk_image_view *view, unsigned width, unsigned height)
 {
    const struct vk_image *image = view->vk.image;
    const struct ail_layout *layout = &view_image(view)->planes[0].layout;
+   const unsigned level = view->vk.base_mip_level;
    return view->plane_count == 1 && image->image_type == VK_IMAGE_TYPE_2D &&
-          image->samples == 1 && image->mip_levels == 1 &&
-          image->array_layers == 1 && !layout->compressed &&
-          layout->width_px == width && layout->height_px == height &&
+          image->samples == 1 && view->vk.layer_count == 1 &&
+          !layout->compressed &&
+          (layout->tiling == AIL_TILING_GPU ||
+           (image->mip_levels == 1 && image->array_layers == 1)) &&
+          u_minify(layout->width_px, level) == width &&
+          u_minify(layout->height_px, level) == height &&
           !view_image(view)->planes[0].sparse_map;
 }
 
@@ -638,7 +643,7 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       const struct ail_layout *layout = &view_image(view)->planes[0].layout;
       const enum pipe_format format = hk_format_to_pipe_format(view->vk.format);
       const bool linear = layout->tiling == AIL_TILING_LINEAR;
-      if (!plain_view(view, width, height) ||
+      if (!target_view(view, width, height) ||
           !agx_g15_graphics_target_supported(
              width, height, 1, 1, 0, 0, 0, linear ? layout->linear_stride_B : 0,
              layout->size_B, hk_apple9_is_target_format(format, linear),
@@ -649,6 +654,8 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       }
 
       const VkRenderingAttachmentInfo *color = &info->pColorAttachments[rt];
+      const unsigned level = view->vk.base_mip_level;
+      constants.params[rt].level = level;
       tile.formats[rt] = format;
       tile.mask |= BITFIELD_BIT(rt);
       if (color->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
@@ -659,16 +666,22 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
 
       const struct agx_apple9_texture texture = {
          .header = &view->planes[0].background,
-         .address = hk_image_base_address(view_image(view), 0),
+         .address = hk_image_base_address(view_image(view), 0) +
+                    ail_get_layer_offset_B(layout, view->vk.base_array_layer),
          .linear_stride_B = linear ? layout->linear_stride_B : 0,
          .page_aligned_layers = layout->page_aligned_layers,
          .samples = 1,
+         .mipmapped = layout->levels > 1,
+         .last_level = layout->levels - 1,
       };
       const struct agx_apple9_image image = {
          .header = &view->planes[0].eot,
          .address = texture.address,
-         .width = width,
-         .height = height,
+         /* The records keep the whole mip tree and select the level. */
+         .width = layout->width_px,
+         .height = layout->height_px,
+         .level = level,
+         .last_level = texture.last_level,
          .linear_stride_B = texture.linear_stride_B,
          .layers = 1,
          .page_aligned_layers = layout->page_aligned_layers,
@@ -688,7 +701,8 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
    if (render->depth_att.iview) {
       struct hk_image_view *z = render->depth_att.iview;
       const struct ail_layout *zl = &view_image(z)->planes[0].layout;
-      if (render->depth_att.resolve_mode || !plain_view(z, width, height) ||
+      if (render->depth_att.resolve_mode || !target_view(z, width, height) ||
+          z->vk.base_mip_level != 0 ||
           zl->tiling != AIL_TILING_GPU ||
           (zl->format != PIPE_FORMAT_Z32_FLOAT &&
            zl->format != PIPE_FORMAT_Z16_UNORM)) {
