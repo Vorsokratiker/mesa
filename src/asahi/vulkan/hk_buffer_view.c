@@ -41,7 +41,9 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
           util_is_power_of_two_nonzero(util_format_get_blocksize(p_format)))
          features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
       if (hk_apple9_is_storage_format(p_format))
-         features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT;
+         features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
       if (p_format == PIPE_FORMAT_R32_UINT || p_format == PIPE_FORMAT_R32_SINT)
          features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
       return features;
@@ -181,6 +183,9 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
          .address = rw_base,
          .tile_w_log2 = HK_APPLE9_LINEAR,
          .size = {view->vk.elements, 1, 1},
+         .format = hk_apple9_is_storage_format(format)
+                      ? hk_apple9_format_word(format)
+                      : 0,
       };
    }
 

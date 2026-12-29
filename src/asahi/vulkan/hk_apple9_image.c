@@ -48,6 +48,41 @@ hk_apple9_is_storage_format(enum pipe_format format)
           (desc->is_array && desc->channel[0].size >= 8);
 }
 
+/* Format word: how the shader converts a texel whose format it does not know.
+ *
+ *   bits 0-2   type     bits 3-5  log2 of the bytes per texel
+ *   bit  6     a 2-bit alpha follows three 10-bit channels
+ *   bits 8-13  bits per channel
+ *   bits 16-18 number of channels
+ */
+enum {
+   TYPE_UNORM,
+   TYPE_SNORM,
+   TYPE_UINT,
+   TYPE_SINT,
+   TYPE_FLOAT,
+   TYPE_R11G11B10,
+};
+#define WORD_RGB10A2 (1u << 6)
+
+uint32_t
+hk_apple9_format_word(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   const struct util_format_channel_description *c = &desc->channel[0];
+   assert(hk_apple9_is_storage_format(format));
+
+   const unsigned type = format == PIPE_FORMAT_R11G11B10_FLOAT ? TYPE_R11G11B10
+                         : c->type == UTIL_FORMAT_TYPE_FLOAT   ? TYPE_FLOAT
+                         : c->type == UTIL_FORMAT_TYPE_SIGNED
+                            ? (c->normalized ? TYPE_SNORM : TYPE_SINT)
+                         : c->normalized ? TYPE_UNORM
+                                         : TYPE_UINT;
+   return type | (util_logbase2(desc->block.bits / 8) << 3) |
+          (c->size == 10 ? WORD_RGB10A2 : 0) | (c->size << 8) |
+          (desc->nr_channels << 16);
+}
+
 void
 hk_apple9_fill_storage_image(struct hk_apple9_storage_image *out,
                              const struct hk_image_view *view)
@@ -72,6 +107,9 @@ hk_apple9_fill_storage_image(struct hk_apple9_storage_image *out,
                volume ? u_minify(layout->depth_px, level)
                       : view->vk.layer_count},
    };
+   const enum pipe_format format = hk_format_to_pipe_format(view->vk.format);
+   if (hk_apple9_is_storage_format(format))
+      out->format = hk_apple9_format_word(format);
 
    if (layout->tiling == AIL_TILING_LINEAR) {
       out->pitch = ail_get_linear_stride_B(layout, level);
@@ -118,7 +156,7 @@ low_bits(nir_builder *b, nir_def *x, nir_def *bits)
 /* As surface_block_B in libagx/copy.cl. */
 static nir_def *
 texel_address(nir_builder *b, nir_def *set, nir_def *desc, nir_def *coord,
-              unsigned blocksize_B)
+              nir_def *blocksize_log2)
 {
 #define FIELD(name) offsetof(struct hk_apple9_storage_image, name)
    nir_def *x = nir_channel(b, coord, 0), *y = nir_channel(b, coord, 1);
@@ -133,7 +171,7 @@ texel_address(nir_builder *b, nir_def *set, nir_def *desc, nir_def *coord,
 
    nir_def *linear =
       nir_iadd(b, nir_u2u64(b, nir_imul(b, y, pitch)),
-               nir_u2u64(b, nir_imul_imm(b, x, blocksize_B)));
+               nir_u2u64(b, nir_ishl(b, x, blocksize_log2)));
 
    nir_def *tile = nir_iadd(b, nir_imul(b, nir_ushr(b, y, h), pitch),
                             nir_ushr(b, x, w));
@@ -143,7 +181,7 @@ texel_address(nir_builder *b, nir_def *set, nir_def *desc, nir_def *coord,
    nir_def *block =
       nir_iadd(b, nir_ishl(b, tile, nir_iadd(b, w, h)), inside);
    nir_def *tiled =
-      nir_ishl_imm(b, nir_u2u64(b, block), util_logbase2(blocksize_B));
+      nir_ishl(b, nir_u2u64(b, block), blocksize_log2);
 
    return nir_iadd(
       b, layer,
@@ -171,6 +209,177 @@ store_texel(nir_builder *b, nir_def *address, enum pipe_format format,
    raw = nir_trim_vector(b, raw, DIV_ROUND_UP(bytes, 4));
    nir_store_global(b, nir_u2uN(b, raw, bits), address, .align_mul = bytes,
                     .access = access);
+}
+
+static nir_def *
+word_type_is(nir_builder *b, nir_def *word, unsigned type)
+{
+   return nir_ieq_imm(b, nir_iand_imm(b, word, 7), type);
+}
+
+/* Bits of each channel, and its position in the texel's 128 bits. */
+static void
+word_channels(nir_builder *b, nir_def *word, nir_def **bits, nir_def **shift)
+{
+   nir_def *size = nir_ubitfield_extract_imm(b, word, 8, 6);
+   nir_def *rgb10a2 = nir_ine_imm(b, nir_iand_imm(b, word, WORD_RGB10A2), 0);
+   *bits = nir_vec4(b, size, size, size,
+                    nir_bcsel(b, rgb10a2, nir_imm_int(b, 2), size));
+   *shift = nir_imul(b, nir_replicate(b, size, 4), nir_imm_ivec4(b, 0, 1, 2, 3));
+}
+
+static nir_def *
+word_has_channel(nir_builder *b, nir_def *word)
+{
+   return nir_ult(b, nir_imm_ivec4(b, 0, 1, 2, 3),
+                  nir_replicate(b, nir_ubitfield_extract_imm(b, word, 16, 3), 4));
+}
+
+/* 2^n - 1 for n up to 32 */
+static nir_def *
+ones(nir_builder *b, nir_def *n)
+{
+   return nir_ushr(b, nir_imm_ivec4(b, ~0, ~0, ~0, ~0),
+                   nir_isub(b, nir_imm_ivec4(b, 32, 32, 32, 32), n));
+}
+
+static nir_def *
+load_texel_any(nir_builder *b, nir_def *address, nir_def *word, bool integer,
+               enum gl_access_qualifier access)
+{
+   nir_def *log2_B = nir_ubitfield_extract_imm(b, word, 3, 3);
+   nir_def *zero = nir_imm_int(b, 0), *raw[5];
+
+   nir_if *wide = nir_push_if(b, nir_uge_imm(b, log2_B, 3));
+   {
+      nir_push_if(b, nir_ieq_imm(b, log2_B, 4));
+      raw[0] = nir_load_global(b, 4, 32, address, .align_mul = 16,
+                               .access = access);
+      nir_push_else(b, NULL);
+      raw[1] = nir_pad_vector_imm_int(
+         b, nir_load_global(b, 2, 32, address, .align_mul = 8, .access = access),
+         0, 4);
+      nir_pop_if(b, NULL);
+      raw[0] = nir_if_phi(b, raw[0], raw[1]);
+   }
+   nir_push_else(b, wide);
+   {
+      nir_push_if(b, nir_ieq_imm(b, log2_B, 2));
+      raw[1] = nir_load_global(b, 1, 32, address, .align_mul = 4,
+                               .access = access);
+      nir_push_else(b, NULL);
+      {
+         nir_push_if(b, nir_ieq_imm(b, log2_B, 1));
+         raw[2] = nir_u2u32(b, nir_load_global(b, 1, 16, address,
+                                               .align_mul = 2,
+                                               .access = access));
+         nir_push_else(b, NULL);
+         raw[3] = nir_u2u32(b, nir_load_global(b, 1, 8, address, .align_mul = 1,
+                                               .access = access));
+         nir_pop_if(b, NULL);
+         raw[2] = nir_if_phi(b, raw[2], raw[3]);
+      }
+      nir_pop_if(b, NULL);
+      raw[1] = nir_if_phi(b, raw[1], raw[2]);
+      raw[1] = nir_vec4(b, raw[1], zero, zero, zero);
+   }
+   nir_pop_if(b, wide);
+   raw[0] = nir_if_phi(b, raw[0], raw[1]);
+
+   nir_def *bits, *shift, *chan[4];
+   word_channels(b, word, &bits, &shift);
+   for (unsigned c = 0; c < 4; ++c) {
+      nir_def *at = nir_channel(b, shift, c);
+      /* Channels do not cross words. */
+      chan[c] = nir_ushr(
+         b, nir_vector_extract(b, raw[0], nir_iand_imm(b, nir_ushr_imm(b, at, 5), 3)),
+         nir_iand_imm(b, at, 31));
+   }
+   nir_def *u = nir_iand(b, nir_vec(b, chan, 4), ones(b, bits));
+   nir_def *up = nir_isub(b, nir_imm_ivec4(b, 32, 32, 32, 32), bits);
+   nir_def *s = nir_ishr(b, nir_ishl(b, u, up), up);
+   nir_def *has = word_has_channel(b, word);
+
+   if (integer) {
+      nir_def *v = nir_bcsel(b, word_type_is(b, word, TYPE_SINT), s, u);
+      return nir_bcsel(b, has, v, nir_imm_ivec4(b, 0, 0, 0, 1));
+   }
+
+   nir_def *half[4];
+   for (unsigned c = 0; c < 4; ++c)
+      half[c] = nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, u, c)), 0);
+   nir_def *f = nir_bcsel(b, nir_ieq_imm(b, nir_channel(b, bits, 0), 16),
+                          nir_vec(b, half, 4), u);
+   nir_def *unorm =
+      nir_fdiv(b, nir_u2f32(b, u), nir_u2f32(b, ones(b, bits)));
+   nir_def *snorm = nir_fmax(
+      b, nir_fdiv(b, nir_i2f32(b, s),
+                  nir_u2f32(b, nir_ushr_imm(b, ones(b, bits), 1))),
+      nir_imm_vec4(b, -1, -1, -1, -1));
+   nir_def *v = nir_bcsel(b, word_type_is(b, word, TYPE_UNORM), unorm,
+                          nir_bcsel(b, word_type_is(b, word, TYPE_SNORM), snorm, f));
+   v = nir_bcsel(b, has, v, nir_imm_vec4(b, 0, 0, 0, 1));
+   nir_def *small = nir_pad_vector_imm_int(
+      b, nir_format_unpack_11f11f10f(b, nir_channel(b, raw[0], 0)),
+      0x3f800000, 4);
+   return nir_bcsel(b, word_type_is(b, word, TYPE_R11G11B10), small, v);
+}
+
+static void
+store_texel_any(nir_builder *b, nir_def *address, nir_def *word, nir_def *value,
+                bool integer, enum gl_access_qualifier access)
+{
+   nir_def *bits, *shift, *raw;
+   word_channels(b, word, &bits, &shift);
+   nir_def *mask = ones(b, bits);
+   value = nir_pad_vec4(b, value);
+
+   if (integer) {
+      raw = value;
+   } else {
+      nir_def *half[4];
+      for (unsigned c = 0; c < 4; ++c)
+         half[c] = nir_pack_half_2x16_split(b, nir_channel(b, value, c),
+                                            nir_imm_float(b, 0));
+      nir_def *f = nir_bcsel(b, nir_ieq_imm(b, nir_channel(b, bits, 0), 16),
+                             nir_vec(b, half, 4), value);
+      nir_def *unorm = nir_f2u32(
+         b, nir_fround_even(b, nir_fmul(b, nir_fsat(b, value), nir_u2f32(b, mask))));
+      nir_def *one = nir_imm_vec4(b, 1, 1, 1, 1);
+      nir_def *snorm = nir_f2i32(
+         b, nir_fround_even(
+               b, nir_fmul(b, nir_fmin(b, nir_fmax(b, value, nir_fneg(b, one)), one),
+                           nir_u2f32(b, nir_ushr_imm(b, mask, 1)))));
+      raw = nir_bcsel(b, word_type_is(b, word, TYPE_UNORM), unorm,
+                      nir_bcsel(b, word_type_is(b, word, TYPE_SNORM), snorm, f));
+   }
+   raw = nir_iand(b, raw, mask);
+   raw = nir_bcsel(b, word_has_channel(b, word), raw, nir_imm_ivec4(b, 0, 0, 0, 0));
+
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *words[4] = {zero, zero, zero, zero};
+   for (unsigned c = 0; c < 4; ++c) {
+      nir_def *at = nir_channel(b, shift, c);
+      nir_def *part =
+         nir_ishl(b, nir_channel(b, raw, c), nir_iand_imm(b, at, 31));
+      for (unsigned w = 0; w <= c; ++w)
+         words[w] = nir_ior(
+            b, words[w],
+            nir_bcsel(b, nir_ieq_imm(b, nir_ushr_imm(b, at, 5), w), part, zero));
+   }
+   if (!integer)
+      words[0] = nir_bcsel(b, word_type_is(b, word, TYPE_R11G11B10),
+                           nir_format_pack_11f11f10f(b, nir_trim_vector(b, value, 3)),
+                           words[0]);
+
+   nir_def *log2_B = nir_ubitfield_extract_imm(b, word, 3, 3);
+   for (unsigned i = 0; i <= 4; ++i) {
+      nir_def *out = nir_u2uN(b, nir_vec(b, words, i > 2 ? 1 << (i - 2) : 1),
+                              MIN2(8 << i, 32));
+      nir_push_if(b, nir_ieq_imm(b, log2_B, i));
+      nir_store_global(b, out, address, .align_mul = 1 << i, .access = access);
+      nir_pop_if(b, NULL);
+   }
 }
 
 static bool
@@ -219,7 +428,8 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE);
 
    if (dim == GLSL_SAMPLER_DIM_MS ||
-       (!size && !hk_apple9_is_storage_format(format)) ||
+       (!size && (format != PIPE_FORMAT_NONE || atomic) &&
+        !hk_apple9_is_storage_format(format)) ||
        (atomic && util_format_get_blocksize(format) != 4) ||
        (nir_intrinsic_infos[intr->intrinsic].has_dest &&
         intr->def.bit_size != 32)) {
@@ -286,9 +496,24 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          : NULL;
    nir_push_if(b, inside);
    {
-      nir_def *address =
-         texel_address(b, set, desc, coord, util_format_get_blocksize(format));
-      if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+      const bool any = format == PIPE_FORMAT_NONE;
+      nir_def *word = any ? load_field(b, set, desc, FIELD(format), 1, 32) : NULL;
+      nir_def *address = texel_address(
+         b, set, desc, coord,
+         any ? nir_ubitfield_extract_imm(b, word, 3, 3)
+             : nir_imm_int(b, util_logbase2(util_format_get_blocksize(format))));
+      if (any && intr->intrinsic == nir_intrinsic_image_deref_load) {
+         const bool integer =
+            nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) !=
+            nir_type_float;
+         result = nir_trim_vector(b, load_texel_any(b, address, word, integer, access),
+                                  intr->def.num_components);
+      } else if (any) {
+         const bool integer =
+            nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) !=
+            nir_type_float;
+         store_texel_any(b, address, word, intr->src[3].ssa, integer, access);
+      } else if (intr->intrinsic == nir_intrinsic_image_deref_load) {
          result = nir_trim_vector(b, load_texel(b, address, format, access),
                                   intr->def.num_components);
       } else if (intr->intrinsic == nir_intrinsic_image_deref_store) {

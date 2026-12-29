@@ -51,6 +51,8 @@ struct hk_apple9_storage_image {
    /* Rows of `pitch` tiles, or bytes in a linear image. */
    uint32_t pitch, tile_w_log2, tile_h_log2;
    uint32_t size[3];
+   /* For shaders that do not name the format: see hk_apple9_format_word. */
+   uint32_t format;
 };
 #define HK_APPLE9_LINEAR 0xffffffffu
 
@@ -87,6 +89,7 @@ void hk_apple9_lower_storage_images(
    nir_shader *nir, struct hk_apple9_bindings *bindings,
    struct vk_descriptor_set_layout *const *layouts);
 bool hk_apple9_is_storage_format(enum pipe_format format);
+uint32_t hk_apple9_format_word(enum pipe_format format);
 void hk_apple9_fill_storage_image(struct hk_apple9_storage_image *out,
                                   const struct hk_image_view *view);
 

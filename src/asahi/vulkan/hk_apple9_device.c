@@ -75,6 +75,8 @@ hk_apple9_limit_features(struct vk_features *features)
    KEEP(drawIndirectFirstInstance);
    KEEP(shaderStorageImageExtendedFormats);
    KEEP(shaderStorageImageArrayDynamicIndexing);
+   KEEP(shaderStorageImageReadWithoutFormat);
+   KEEP(shaderStorageImageWriteWithoutFormat);
    KEEP(textureCompressionBC);
    KEEP(depthBiasClamp);
    KEEP(depthClamp);
@@ -98,7 +100,10 @@ hk_apple9_limit_features(struct vk_features *features)
 void
 hk_apple9_limit_properties(struct vk_properties *p)
 {
-   p->apiVersion = VK_MAKE_VERSION(1, 0, VK_HEADER_VERSION);
+   /* For the conformance suite only: many of its tests want a newer version
+    * for their shaders, not for what they test. */
+   const unsigned minor = debug_get_num_option("HK_G15_TEST_API_MINOR", 0);
+   p->apiVersion = VK_MAKE_VERSION(1, MIN2(minor, 3), VK_HEADER_VERSION);
    p->conformanceVersion = (VkConformanceVersion){0};
    /* The kernel takes no timestamps on G15. */
    p->timestampComputeAndGraphics = false;
