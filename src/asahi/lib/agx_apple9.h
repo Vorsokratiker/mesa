@@ -243,6 +243,15 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
       t.sampler_mask = 0;
    }
 
+   /* Points: the size written by the vertex shader and gl_PointCoord. Same
+    * encoding as on M4, run on a J613 through Vulkan. ASAHI_G15_POINTS=0 turns
+    * them off. */
+   const char *points = AGX_ENV("ASAHI_G15_POINTS");
+   if (!(points && !strcmp(points, "0"))) {
+      t.writes_point_size = false;
+      t.reads_point_coord = false;
+   }
+
    /* Transform feedback: the capture variant of a vertex shader stores its
     * outputs to the XFB target buffers. Only that variant may store (piglit:
     * 7 transform-feedback tests fixed, none worse, no GPU fault). On by
