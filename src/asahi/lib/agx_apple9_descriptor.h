@@ -42,6 +42,8 @@ struct agx_apple9_sampler {
    unsigned max_anisotropy;
    enum agx_apple9_border border;
    bool seamful_cube;
+   /* M4 moved the border and cube seam fields. */
+   bool m4;
    bool compare;
    enum compare_func compare_func;
 };

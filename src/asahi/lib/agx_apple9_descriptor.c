@@ -34,15 +34,18 @@ agx_apple9_pack_sampler(void *out, const struct agx_apple9_sampler *s)
    /* EXP-M4-08: native address codes, independently captured for each axis.
     * They equal the older generation's. Wrapping in hardware preserves
     * filtering across seams. */
+   /* Border preset, then cube seam mode: from bit 55 as on older GPUs, and
+    * from bit 61 on M4, where the LOD bias takes the old place. */
+   const unsigned border_shift = s->m4 ? 29 : 23;
    const uint32_t words[2] = {
       (uint32_t)roundf(min_lod * 64) | ((uint32_t)roundf(max_lod * 8) << 13) |
          (anisotropy << 20) | ((uint32_t)s->mag_linear << 23) |
          ((uint32_t)s->min_linear << 25) | ((uint32_t)s->mip_filter << 27) |
          ((uint32_t)s->wrap_s << 29),
-      /* Apple9 moves the cube seam mode above the border preset. */
       (uint32_t)s->wrap_t | ((uint32_t)s->wrap_r << 3) |
          (s->compare ? comparisons[s->compare_func] : 0x780) |
-         ((uint32_t)s->border << 29) | ((uint32_t)s->seamful_cube << 31),
+         ((uint32_t)s->border << border_shift) |
+         ((uint32_t)s->seamful_cube << (border_shift + 2)),
    };
 
    memset(out, 0, AGX_APPLE9_SAMPLER_TABLE_STRIDE);

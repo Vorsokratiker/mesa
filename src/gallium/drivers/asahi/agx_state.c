@@ -6462,6 +6462,7 @@ agx_apple9_upload_textures(struct agx_batch *batch, struct agx_stage *shader,
          .max_anisotropy = state->max_anisotropy,
          .border = (enum agx_apple9_border)preset,
          .seamful_cube = !state->seamless_cube_map,
+         .m4 = !dev->g15_graphics,
          .compare = state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE,
          .compare_func = (enum compare_func)state->compare_func,
       };

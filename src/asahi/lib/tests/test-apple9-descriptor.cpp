@@ -44,6 +44,8 @@ TEST(Apple9Descriptor, Sampler)
    s.border = AGX_APPLE9_BORDER_OPAQUE_WHITE;
    s.seamful_cube = s.compare = true;
    s.compare_func = COMPARE_FUNC_LEQUAL;
+   EXPECT_EQ(pack(agx_apple9_pack_sampler, s), (Record{0x32c80060, 0x0300041a}));
+   s.m4 = true;
    EXPECT_EQ(pack(agx_apple9_pack_sampler, s), (Record{0x32c80060, 0xc000041a}));
 }
 
