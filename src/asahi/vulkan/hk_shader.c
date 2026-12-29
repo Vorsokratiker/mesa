@@ -1802,7 +1802,6 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
    shader->info = info;
    shader->code_size = code_size;
    shader->data_size = data_size;
-   shader->b.info.binary_size = code_size;
 
    shader->code_ptr = malloc(code_size);
    if (shader->code_ptr == NULL)

@@ -137,6 +137,7 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(EXT_attachment_feedback_loop_layout);
    KEEP(EXT_host_image_copy);
    KEEP(EXT_robustness2);
+   KEEP(EXT_shader_object);
    KEEP(EXT_pipeline_robustness);
    KEEP(EXT_non_seamless_cube_map);
    KEEP(EXT_image_2d_view_of_3d);
@@ -342,6 +343,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(runtimeDescriptorArray);
    KEEP(mutableDescriptorType);
    KEEP(robustBufferAccess2);
+   KEEP(shaderObject);
    KEEP(pipelineRobustness);
    KEEP(image2DViewOf3D);
    KEEP(sampler2DViewOf3D);
