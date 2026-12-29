@@ -935,8 +935,17 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    else if (nir->info.stage == MESA_SHADER_VERTEX)
       lower_indirect_modes |= nir_var_shader_in | nir_var_shader_out;
 
+   /* An index into the tessellation levels or the clip distances is a component,
+    * but nir_lower_io would make it a slot. The pass takes these arrays, whatever
+    * the modes are, if the options do not have indirect access.
+    */
+   const nir_shader_compiler_options *options = nir->options;
+   nir_shader_compiler_options direct = *options;
+   direct.support_indirect_inputs = direct.support_indirect_outputs = 0;
+   nir->options = &direct;
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
             lower_indirect_modes, UINT32_MAX);
+   nir->options = options;
 
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             glsl_type_size,
@@ -1134,7 +1143,9 @@ hk_compile_apple9_vgt(struct hk_device *dev, nir_shader *nir,
                       struct hk_shader *shader, mesa_shader_stage sw_stage,
                       bool hw, const nir_xfb_info *xfb_info, bool *prerast)
 {
-   if (sw_stage == MESA_SHADER_TESS_EVAL && !hw)
+   /* The number of the patch, also for the fragment shader: the hardware would
+    * count triangles. */
+   if (sw_stage == MESA_SHADER_TESS_EVAL)
       NIR_PASS(_, nir, poly_nir_store_patch_id);
    const uint64_t outputs = nir->info.outputs_written;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;

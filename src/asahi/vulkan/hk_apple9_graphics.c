@@ -541,6 +541,16 @@ lower_software_vertex(nir_shader *nir,
    return true;
 }
 
+static bool
+drop_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_PRIMITIVE_ID)
+      return false;
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 /* Takes ownership of nir. */
 static VkResult
 compile_variant(struct hk_device *dev, nir_shader *nir,
@@ -559,6 +569,12 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
       lower_cull_flags(nir, &fs->varyings);
    if (fs && fs->late_zs)
       force_late_zs(nir);
+   if (nir->info.stage == MESA_SHADER_VERTEX && vs &&
+       !(vs->layout.outputs_flat & BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID))) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_primitive_id,
+               nir_metadata_control_flow, NULL);
+      nir->info.outputs_written &= ~BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID);
+   }
    if (nir->info.stage == MESA_SHADER_VERTEX && vs)
       add_position(nir);
    if (fs && fs->own_z)
