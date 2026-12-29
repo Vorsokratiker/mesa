@@ -221,6 +221,16 @@ struct drm_asahi_params_global {
 	 * 32x32 utiles (32x16 with 4 samples), that is 32 (64) bytes.
 	 */
 	__u32 render_max_pixel_bytes;
+
+	/**
+	 * @end_timestamps: 1 if the kernel takes @drm_asahi_cmd_compute.ts.end
+	 * and @drm_asahi_cmd_render.ts_frag.end on G15, in nanoseconds of the
+	 * clock of DRM_IOCTL_ASAHI_GET_TIME. There are no start times.
+	 */
+	__u32 end_timestamps;
+
+	/** @pad1: 0 */
+	__u32 pad1;
 };
 
 /**

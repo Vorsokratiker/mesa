@@ -25,7 +25,8 @@ TEST(G15Compute, LegacyParamsPrefixPreservesOtherDevices)
 {
    static_assert(offsetof(drm_asahi_params_global, usc_window_start) == 592);
    static_assert(offsetof(drm_asahi_params_global, render_max_layers) == 624);
-   static_assert(sizeof(drm_asahi_params_global) == 632);
+   static_assert(offsetof(drm_asahi_params_global, end_timestamps) == 632);
+   static_assert(sizeof(drm_asahi_params_global) == 640);
    static_assert(offsetof(drm_asahi_params_global, render_context_start) == 608);
    for (unsigned generation : {13, 14, 16, 17}) {
       auto p = g15_params();

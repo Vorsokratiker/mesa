@@ -158,6 +158,10 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    /* A view is a layer. Older kernels take renders with one layer. */
    if (dev->params.render_max_layers > 1)
       KEEP(KHR_multiview);
+   if (hk_has_timestamps(dev)) {
+      KEEP(KHR_calibrated_timestamps);
+      KEEP(EXT_calibrated_timestamps);
+   }
 #undef KEEP
    /* Only here, see hk_condition(). */
    ext->EXT_conditional_rendering = true;
@@ -382,8 +386,6 @@ hk_apple9_limit_properties(struct vk_properties *p)
    p->viewportBoundsRange[1] = 16383;
    p->maxPerStageDescriptorInputAttachments = 8;
    p->maxDescriptorSetInputAttachments = 8;
-   /* The kernel takes no timestamps on G15. */
-   p->timestampComputeAndGraphics = false;
    p->maxCommandBufferNestingLevel = UINT32_MAX;
    /* agx_apple9_compute_grid_supported */
    p->maxComputeWorkGroupCount[0] = 65535;

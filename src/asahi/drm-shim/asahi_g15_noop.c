@@ -64,6 +64,7 @@ static const struct drm_asahi_params_global params = {
    .render_context_end = 0x1100000000ull,
    .render_max_layers = 2048,
    .render_max_pixel_bytes = 128,
+   .end_timestamps = 1,
 };
 
 struct binding {
@@ -208,6 +209,13 @@ ioctl_gem_mmap_offset(int fd, unsigned long request, void *arg)
    return 0;
 }
 
+static uint64_t
+next_time(void)
+{
+   static uint64_t now;
+   return p_atomic_add_return(&now, 1000);
+}
+
 static int
 ioctl_get_params(int fd, unsigned long request, void *arg)
 {
@@ -223,9 +231,37 @@ static int
 ioctl_get_time(int fd, unsigned long request, void *arg)
 {
    struct drm_asahi_get_time *t = arg;
-   static uint64_t now;
-   t->gpu_timestamp = p_atomic_add_return(&now, 1000);
+   t->gpu_timestamp = next_time();
    return 0;
+}
+
+static struct {
+   uint64_t mem, size;
+} stamps[4096];
+static unsigned nr_stamps;
+
+static int
+ioctl_gem_bind_object(int fd, unsigned long request, void *arg)
+{
+   struct drm_asahi_gem_bind_object *b = arg;
+   if (b->op != DRM_ASAHI_BIND_OBJECT_OP_BIND)
+      return 0;
+   struct shim_bo *bo = drm_shim_bo_lookup(drm_shim_fd_lookup(fd), b->handle);
+   if (!bo)
+      return -ENOENT;
+   int ret = 0;
+   mtx_lock(&lock);
+   if (b->flags != DRM_ASAHI_BIND_OBJECT_USAGE_TIMESTAMPS || !b->range ||
+       b->offset + b->range > bo->size || nr_stamps == ARRAY_SIZE(stamps)) {
+      ret = -EINVAL;
+   } else {
+      stamps[nr_stamps].mem = bo->mem_addr + b->offset;
+      stamps[nr_stamps].size = b->range;
+      b->object_handle = ++nr_stamps;
+   }
+   mtx_unlock(&lock);
+   drm_shim_bo_put(bo);
+   return ret;
 }
 
 static int
@@ -301,6 +337,26 @@ dump_launch(const char *name, uint64_t launch)
    } while (0)
 
 static int
+write_stamp(const struct drm_asahi_timestamps *ts)
+{
+   const uint64_t ns = next_time();
+   if (ts->start.handle || ts->start.offset)
+      REJECT("start timestamp");
+   if (!ts->end.handle) {
+      if (ts->end.offset)
+         REJECT("timestamp offset without a buffer");
+      return 0;
+   }
+   if (ts->end.handle > nr_stamps || ts->end.offset % 8 ||
+       ts->end.offset + 8ull > stamps[ts->end.handle - 1].size)
+      REJECT("timestamp %u in buffer %u", ts->end.offset, ts->end.handle);
+   if (pwrite(shim_device.mem_fd, &ns, sizeof(ns),
+              stamps[ts->end.handle - 1].mem + ts->end.offset) != sizeof(ns))
+      REJECT("timestamp write");
+   return 0;
+}
+
+static int
 check_dispatch(const uint32_t *w, unsigned index)
 {
    uint64_t threads = 1;
@@ -340,9 +396,8 @@ check_compute(const struct drm_asahi_cmd_compute *c)
 {
    uint64_t base = c->cdm_ctrl_stream_base, end = c->cdm_ctrl_stream_end;
    if (c->flags || c->sampler_count || c->sampler_heap || c->helper.binary ||
-       c->helper.cfg || c->helper.data || c->ts.start.handle ||
-       c->ts.start.offset || c->ts.end.handle || c->ts.end.offset)
-      REJECT("compute command with flags, samplers, helper or timestamps");
+       c->helper.cfg || c->helper.data)
+      REJECT("compute command with flags, samplers or helper");
    if (!base || end <= base || (base | end) & 3 || end - base > MAX_CDM_BYTES)
       REJECT("compute stream %#" PRIx64 "..%#" PRIx64, base, end);
 
@@ -633,7 +688,7 @@ check_render(const struct drm_asahi_cmd_render *c,
    if (memcmp(&c->vertex_helper, &no_helper, sizeof(no_helper)) ||
        memcmp(&c->fragment_helper, &no_helper, sizeof(no_helper)) ||
        memcmp(&c->ts_vtx, &no_ts, sizeof(no_ts)) ||
-       memcmp(&c->ts_frag, &no_ts, sizeof(no_ts)) || c->sampler_heap ||
+       c->sampler_heap ||
        c->sampler_count || c->depth.comp_base || c->stencil.comp_base ||
        c->stencil.comp_stride)
       REJECT("render with helpers, samplers, timestamps or compressed depth");
@@ -762,6 +817,8 @@ submit_render(uint32_t queue_id, const uint8_t *cmds, unsigned size,
    int ret = select_queue(queue_id)
                 ? check_render(&c, att, attachments->size / sizeof(att[0]))
                 : -ENOENT;
+   if (!ret)
+      ret = write_stamp(&c.ts_frag);
    mtx_unlock(&lock);
    return ret;
 }
@@ -794,6 +851,8 @@ ioctl_submit(int fd, unsigned long request, void *arg)
    memcpy(&c, cmds + sizeof(h), MIN2(h.size, sizeof(c)));
    mtx_lock(&lock);
    int ret = select_queue(s->queue_id) ? check_compute(&c) : -ENOENT;
+   if (!ret)
+      ret = write_stamp(&c.ts);
    mtx_unlock(&lock);
    return ret;
 }
@@ -806,7 +865,7 @@ static ioctl_fn_t driver_ioctls[] = {
    [DRM_ASAHI_VM_BIND] = ioctl_vm_bind,
    [DRM_ASAHI_GEM_CREATE] = ioctl_gem_create,
    [DRM_ASAHI_GEM_MMAP_OFFSET] = ioctl_gem_mmap_offset,
-   [DRM_ASAHI_GEM_BIND_OBJECT] = ioctl_noop,
+   [DRM_ASAHI_GEM_BIND_OBJECT] = ioctl_gem_bind_object,
    [DRM_ASAHI_QUEUE_CREATE] = ioctl_queue_create,
    [DRM_ASAHI_QUEUE_DESTROY] = ioctl_noop,
    [DRM_ASAHI_SUBMIT] = ioctl_submit,

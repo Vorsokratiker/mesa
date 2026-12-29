@@ -100,6 +100,13 @@ hk_is_apple9(const struct agx_device *dev)
    return agx_apple9_direct_render_enabled(dev);
 }
 
+/* Older kernels take no timestamps on G15. */
+static inline bool
+hk_has_timestamps(const struct agx_device *dev)
+{
+   return !hk_is_apple9(dev) || dev->params.end_timestamps;
+}
+
 /* Whether to offer this G15: only on request (HK_G15=1) for now. */
 bool hk_apple9_device_allowed(const struct agx_device *dev);
 

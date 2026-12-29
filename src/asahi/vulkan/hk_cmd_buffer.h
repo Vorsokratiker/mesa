@@ -763,6 +763,7 @@ hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 }
 
 void hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);
+void hk_apple9_fill_stream(struct hk_cmd_buffer *cmd, struct hk_cs **ptr);
 bool hk_cs_is_apple9(const struct hk_cs *cs);
 
 static void

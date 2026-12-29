@@ -245,9 +245,8 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    /* On Apple9, shaders count into ordinary memory. */
    bool occlusion = pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION &&
                     !hk_is_apple9(&dev->dev);
-   /* The kernel takes no timestamps on G15, see hk_CmdWriteTimestamp2. */
    bool timestamp = pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP &&
-                    !hk_is_apple9(&dev->dev);
+                    hk_has_timestamps(&dev->dev);
    unsigned occlusion_queries = occlusion ? pCreateInfo->queryCount : 0;
 
    pool =
@@ -382,7 +381,7 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (hk_is_apple9(&dev->dev)) {
+   if (!hk_has_timestamps(&dev->dev)) {
       /* timestampValidBits is 0, so an application may not get here. If it
        * does, a value without valid bits is better than a refused submission.
        */
@@ -395,29 +394,13 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    uint64_t report_addr = hk_query_report_addr(dev, pool, query);
    bool after_gfx = cmd->current_cs.gfx != NULL;
 
-   /* When writing timestamps for compute, we split the control stream at each
-    * write. This ensures we never need to copy compute timestamps, which would
-    * require an extra control stream anyway. Unlike graphics, splitting compute
-    * control streams is inexpensive so there's not a strong performance reason
-    * to do otherwise. Finally, batching multiple timestamp writes (like we do
-    * for graphics) would destroy the ability to profile individual compute
-    * dispatches. While that's allowed by the Vulkan spec, it's pretty mean to
-    * apps. So.. don't do that.
-    */
-   if (!after_gfx && cmd->current_cs.cs &&
-       cmd->current_cs.cs->timestamp.end.addr) {
-
-      perf_debug(cmd, "Splitting for compute timestamp");
-      hk_cmd_buffer_end_compute(cmd);
-   }
-
    struct hk_cs *cs = hk_cmd_buffer_get_cs_general(
       cmd, after_gfx ? &cmd->current_cs.gfx : &cmd->current_cs.cs, true);
    if (!cs)
       return;
 
    if (cs->timestamp.end.addr) {
-      assert(after_gfx && "compute is handled above");
+      assert(after_gfx && "a compute stream ends with its timestamp");
 
       libagx_copy_timestamp(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
                             report_addr, cs->timestamp.end.addr);
@@ -427,6 +410,18 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          .handle = pool->handle,
          .offset_B = hk_query_offset(pool, query),
       };
+      /* An empty stream would be dropped, see also hk_optimize_empty_vdm(). */
+      if (!after_gfx && hk_is_apple9(&dev->dev) && !cs->stats.cmds)
+         hk_apple9_fill_stream(cmd, &cmd->current_cs.cs);
+
+      /* The time is taken when the control stream has ended, so whatever is
+       * recorded after the timestamp must not get into the same stream. For
+       * compute, splitting is inexpensive, and with one stream per timestamp
+       * we never need to copy one. That also keeps individual dispatches
+       * measurable.
+       */
+      if (!after_gfx)
+         hk_cmd_buffer_end_compute(cmd);
    }
 
    /* From the Vulkan spec:

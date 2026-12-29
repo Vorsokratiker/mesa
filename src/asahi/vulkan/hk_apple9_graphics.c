@@ -2598,6 +2598,9 @@ hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
    c->isp_scissor_base = cs->uploaded_scissor;
    c->isp_dbias_base = cs->uploaded_zbias;
 
+   c->ts_frag.end.handle = cs->timestamp.end.handle;
+   c->ts_frag.end.offset = cs->timestamp.end.offset_B;
+
    if (cs->cr.process_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
    if (dev->dev.debug & AGX_DBG_NOCLUSTER)

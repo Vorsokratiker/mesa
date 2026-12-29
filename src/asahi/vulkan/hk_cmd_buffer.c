@@ -330,6 +330,22 @@ flush_render_stores(struct hk_cmd_buffer *cmd)
                         0);
 }
 
+/* A dispatch without a visible effect, for a stream that has to run. */
+void
+hk_apple9_fill_stream(struct hk_cmd_buffer *cmd, struct hk_cs **ptr)
+{
+   const uint64_t address = hk_pool_alloc(cmd, 16, 16).gpu;
+   if (!address)
+      return;
+
+   struct hk_cs *current = cmd->current_cs.cs;
+   cmd->current_cs.cs = *ptr;
+   libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL, address, 0);
+   *ptr = cmd->current_cs.cs;
+   if (ptr != &cmd->current_cs.cs)
+      cmd->current_cs.cs = current;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -1002,6 +1018,16 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 
    /* Nothing to do on Apple9: a clear that is stored keeps its stream. */
    if (hk_cs_is_apple9(cs)) {
+      if (cs->timestamp.end.handle) {
+         /* Something has to take the time. */
+         struct hk_cs *stamp = NULL;
+         hk_apple9_fill_stream(cmd, &stamp);
+         if (stamp) {
+            stamp->timestamp = cs->timestamp;
+            list_del(&stamp->node);
+            list_add(&stamp->node, &cs->node);
+         }
+      }
       list_del(&cs->node);
       hk_cs_destroy(cs);
       return;
