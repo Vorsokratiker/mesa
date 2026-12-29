@@ -116,7 +116,34 @@ void
 hk_apple9_finish_device(struct hk_device *dev)
 {
    free_variants(dev, dev->apple9.programs);
+   if (dev->apple9.no_target)
+      agx_va_free(&dev->dev, dev->apple9.no_target, true);
    simple_mtx_destroy(&dev->apple9.lock);
+}
+
+/* The kernel driver wants a writable colour target in every render. Without
+ * one, no tile program writes it: a range of the largest size, all of it the
+ * same page. */
+static uint64_t
+no_target_address(struct hk_device *dev)
+{
+   simple_mtx_lock(&dev->apple9.lock);
+   if (!dev->apple9.no_target) {
+      struct agx_va *va =
+         agx_va_alloc(&dev->dev, AGX_G15_GRAPHICS_MAX_TARGET_BYTES,
+                      AIL_PAGESIZE, 0, 0);
+      if (va && agx_bo_bind(&dev->dev, dev->dev.scratch_bo, va->addr,
+                            va->size_B, 0,
+                            DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                               DRM_ASAHI_BIND_SINGLE_PAGE)) {
+         agx_va_free(&dev->dev, va, false);
+         va = NULL;
+      }
+      dev->apple9.no_target = va;
+   }
+   uint64_t address = dev->apple9.no_target ? dev->apple9.no_target->addr : 0;
+   simple_mtx_unlock(&dev->apple9.lock);
+   return address;
 }
 
 static const struct agx_apple9_render_stage *
@@ -429,6 +456,14 @@ static const struct agx_apple9_sampler fetch_sampler = {
    .max_lod = 14,
 };
 
+/* A missing target takes up one word. */
+static enum pipe_format
+tile_format(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_NONE ? PIPE_FORMAT_R8G8B8A8_UNORM
+                                     : util_format_linear(format);
+}
+
 /* Fragment launch of a background or end-of-tile program. The hardware starts
  * it once per tile; its triangle is not drawn. */
 static uint32_t
@@ -460,7 +495,7 @@ prepare_tile_program(struct hk_cmd_buffer *cmd,
    pipeline.samples = 1;
    /* sRGB targets are converted in the shader. */
    for (unsigned rt = 0; rt < tile->count; ++rt)
-      pipeline.color_formats[rt] = util_format_linear(tile->formats[rt]);
+      pipeline.color_formats[rt] = tile_format(tile->formats[rt]);
 
    struct agx_apple9_uniform_draw record;
    init_record(&record, 0, 0, cr->width, cr->height, 0, 1);
@@ -555,13 +590,17 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
                           const VkRenderingInfo *info, bool incomplete)
 {
    struct hk_rendering_state *render = &cmd->state.gfx.render;
-   const unsigned count = render->color_att_count;
+   /* Without a target there is one that is never written. */
+   const unsigned count = MAX2(render->color_att_count, 1);
    const unsigned width = render->cr.width, height = render->cr.height;
 
    hk_apple9_init_pools(cmd);
 
-   if (!count || !render->color_att[0].iview) {
-      unsupported(cmd, "G15 renders need a first colour target for now");
+   if (!agx_g15_graphics_target_supported(
+          width, height, 1, 1, 0, 0, 0, 0,
+          agx_g15_graphics_target_stride(width) * height, true, false)) {
+      unsupported(cmd, "%ux%u render is not supported on G15 yet", width,
+                  height);
       return false;
    }
    if (render->view_mask || render->layer_count != 1 ||
@@ -701,15 +740,15 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
        gfx->shaders[MESA_SHADER_GEOMETRY])
       return "geometry and tessellation shaders";
-   if (!gfx->shaders[MESA_SHADER_VERTEX] ||
-       !gfx->shaders[MESA_SHADER_FRAGMENT])
-      return "pipeline without a fragment shader";
+   if (!gfx->shaders[MESA_SHADER_VERTEX])
+      return "pipeline without a vertex shader";
    if (dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN)
       return "primitive topology";
    /* The first vertex of each triangle of a fan differs from Vulkan's. */
    if (dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
+       gfx->shaders[MESA_SHADER_FRAGMENT] &&
        hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])->info.fs_flat)
       return "triangle fan with flat inputs";
    if (dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
@@ -780,8 +819,10 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
    memset(key, 0, sizeof(*key));
    layout->draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING;
    layout->ignore_point_size = true;
-   layout->outputs_flat = fs->info.fs_flat;
-   layout->outputs_linear = fs->info.fs_linear;
+   if (fs) {
+      layout->outputs_flat = fs->info.fs_flat;
+      layout->outputs_linear = fs->info.fs_linear;
+   }
 
    unsigned slot = 0;
    u_foreach_bit(a, vs->info.vs.attribs_read) {
@@ -1139,7 +1180,10 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
 
    struct hk_shader *vs = &gfx->shaders[MESA_SHADER_VERTEX]
                               ->variants[HK_VS_VARIANT_HW];
-   struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   struct hk_shader *fs =
+      gfx->shaders[MESA_SHADER_FRAGMENT]
+         ? hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+         : NULL;
    struct vertex_key vs_key;
    struct stage_textures vs_textures = {0}, fs_textures = {0};
    struct fragment_key fs_key;
@@ -1147,7 +1191,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    reason = fill_vertex_key(cmd, vs, fs, &vs_key);
    if (!reason)
       reason = read_descriptors(cmd, vs, &vs_textures, vs_key.samplers);
-   if (!reason)
+   if (!reason && fs)
       reason = read_descriptors(cmd, fs, &fs_textures, fs_key.samplers);
    if (reason) {
       unsupported(cmd, "%s: not supported on G15 yet", reason);
@@ -1157,10 +1201,22 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    VkResult result = get_variant(dev, vs, &vs_key, NULL, &vertex);
    if (result == VK_SUCCESS) {
       fs_key.varyings = vertex->varyings;
-      fs_key.nr_targets = gfx->render.color_att_count;
+      fs_key.nr_targets = MAX2(gfx->render.color_att_count, 1);
       for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt)
          fill_blend(dyn, &fs_key.blend[rt], rt, target_format(gfx, rt));
-      result = get_variant(dev, fs, NULL, &fs_key, &fragment);
+      if (fs) {
+         result = get_variant(dev, fs, NULL, &fs_key, &fragment);
+      } else {
+         /* A tile program without targets is an empty shader. */
+         struct agx_apple9_tile_key empty;
+         memset(&empty, 0, sizeof(empty));
+         empty.samples = 1;
+         empty.count = fs_key.nr_targets;
+         for (unsigned rt = 0; rt < empty.count; ++rt)
+            empty.formats[rt] = fs_key.blend[rt].format;
+         result = get_internal(dev, PROGRAM_TILE_FS, &empty, &vertex->varyings,
+                               &fragment);
+      }
    }
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
@@ -1193,8 +1249,9 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
     * pixel. */
    record.reads_tile = fragment->reads_tile;
    for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt) {
-      record.reads_tile |= fs_key.blend[rt].colormask != 0xf ||
-                           !(fs->info.fs_colors & BITFIELD_BIT(rt));
+      if (fs_key.blend[rt].format != PIPE_FORMAT_NONE)
+         record.reads_tile |= fs_key.blend[rt].colormask != 0xf ||
+                              !fs || !(fs->info.fs_colors & BITFIELD_BIT(rt));
    }
    record.uses_discard = fragment->uses_discard;
    record.writes_depth = fragment->writes_depth;
@@ -1210,7 +1267,7 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    /* sRGB targets are converted in the shader. */
    for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt) {
       const struct hk_image_view *view = gfx->render.color_att[rt].iview;
-      pipeline.color_formats[rt] = util_format_linear(target_format(gfx, rt));
+      pipeline.color_formats[rt] = tile_format(target_format(gfx, rt));
       if (view)
          pipeline.color_targets[rt] = hk_image_base_address(view_image(view), 0);
    }
@@ -1295,6 +1352,12 @@ hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
    for (unsigned rt = 0; rt < ARRAY_SIZE(cs->apple9_color); ++rt) {
       if (cs->apple9_color[rt].size)
          att[(*att_count)++] = cs->apple9_color[rt];
+   }
+   if (!*att_count) {
+      att[(*att_count)++] = (struct drm_asahi_attachment){
+         .pointer = no_target_address(dev),
+         .size = agx_g15_graphics_target_stride(cs->cr.width) * cs->cr.height,
+      };
    }
    if (cs->cr.depth.buffer) {
       c->isp_bgobjdepth = cs->cr.isp_bgobjdepth;

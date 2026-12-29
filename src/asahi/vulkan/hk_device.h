@@ -83,6 +83,8 @@ struct hk_device {
    struct {
       simple_mtx_t lock;
       struct hk_apple9_variant *programs;
+      /* A range that stands in for a missing colour target. */
+      struct agx_va *no_target;
    } apple9;
 
    struct hk_internal_shaders prolog_epilog;
