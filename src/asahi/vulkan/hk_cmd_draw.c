@@ -18,6 +18,7 @@
 #include "agx_tilebuffer.h"
 #include "agx_usc.h"
 #include "agx_uvs.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -621,15 +622,24 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
               render->view_mask ? " multiview" : "",
               incomplete_render_area ? " incomplete" : "");
 
-   render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
-                                        incomplete_render_area);
-   render->cr.bg.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, false, true, incomplete_render_area);
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
+      if (!hk_apple9_begin_rendering(cmd, pRenderingInfo,
+                                     incomplete_render_area)) {
+         /* Draws check for the programs. */
+         memset(&render->cr.eot, 0, sizeof(render->cr.eot));
+         return;
+      }
+   } else {
+      render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
+                                           incomplete_render_area);
+      render->cr.bg.partial = hk_build_bg_eot(cmd, pRenderingInfo, false, true,
+                                              incomplete_render_area);
 
-   render->cr.eot.main =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, false, incomplete_render_area);
-   render->cr.eot.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, true, incomplete_render_area);
+      render->cr.eot.main = hk_build_bg_eot(cmd, pRenderingInfo, true, false,
+                                            incomplete_render_area);
+      render->cr.eot.partial = hk_build_bg_eot(cmd, pRenderingInfo, true, true,
+                                               incomplete_render_area);
+   }
 
    render->cr.isp_bgobjvals = 0x300;
 
@@ -3391,6 +3401,9 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    /* TODO: check if necessary, blob does this */
    cmd->state.gfx.index.buffer.range =
       align(cmd->state.gfx.index.buffer.range, 4);
+
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev))
+      hk_apple9_bind_index_buffer(cmd, buffer, offset);
 }
 
 void
@@ -3507,6 +3520,11 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
 
    draw_.restart = dyn->ia.primitive_restart_enable && draw_.indexed;
    draw_.index_size = cmd->state.gfx.index.size;
+
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
+      hk_apple9_draw(cmd, draw_id, draw_);
+      return;
+   }
 
    uint64_t stat_ia_verts = hk_pipeline_stat_addr(
       cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT);

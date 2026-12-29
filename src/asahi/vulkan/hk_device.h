@@ -77,6 +77,14 @@ struct hk_device {
       uint64_t heap;
    } rodata;
 
+   /* Apple9: programs of render passes; the lock also covers the second
+    * mapping of index buffers.
+    */
+   struct {
+      simple_mtx_t lock;
+      struct hk_apple9_variant *programs;
+   } apple9;
+
    struct hk_internal_shaders prolog_epilog;
    struct hk_internal_shaders kernels;
    struct hk_api_shader *null_fs;

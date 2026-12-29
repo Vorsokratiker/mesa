@@ -60,10 +60,7 @@ dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr, struct agx_bo *bo,
       return;
    }
 
-   if (!cmd->apple9_pool.dev) {
-      agx_pool_init(&cmd->apple9_pool, &dev->dev, "Apple9 launch records",
-                    AGX_BO_LOW_VA | AGX_BO_WRITEBACK, false);
-   }
+   hk_apple9_init_pools(cmd);
 
    uint64_t addresses[AGX_APPLE9_COMPUTE_MAX_RESOURCES];
    for (unsigned i = 0; i < profile->resource_binding_count; ++i) {

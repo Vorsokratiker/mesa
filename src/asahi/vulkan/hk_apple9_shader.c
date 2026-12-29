@@ -13,6 +13,9 @@
 #include "hk_shader.h"
 
 #include "nir_builder.h"
+#include "nir_serialize.h"
+#include "util/blob.h"
+#include "util/u_call_once.h"
 
 /*
  * Descriptors on Apple9
@@ -31,7 +34,6 @@
  *
  * Any number of buffers thus uses one entry of the address table.
  */
-#define HK_APPLE9_ROOT_BINDING 0
 
 static nir_def *
 load_root_ubo(nir_builder *b, unsigned comps, unsigned bits, nir_def *offset,
@@ -157,9 +159,8 @@ hk_apple9_preprocess_nir(nir_shader *nir)
    nir->info.io_lowered = true;
 }
 
-VkResult
-hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
-                          struct hk_shader *shader)
+static void
+lower_root(nir_shader *nir)
 {
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_root_load,
             nir_metadata_control_flow, NULL);
@@ -167,6 +168,108 @@ hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_cse);
    NIR_PASS(_, nir, nir_opt_dce);
+}
+
+static nir_shader_compiler_options graphics_options;
+
+static void
+init_graphics_options(void)
+{
+   /* What the OpenGL driver changes for Apple9. */
+   graphics_options = agx_nir_options;
+   graphics_options.disable_inter_shader_code_motion = true;
+   graphics_options.lower_pack_unorm_2x16 = false;
+   graphics_options.lower_pack_unorm_4x8 = false;
+   graphics_options.lower_unpack_unorm_2x16 = false;
+   graphics_options.lower_unpack_unorm_4x8 = false;
+   graphics_options.lower_unpack_snorm_2x16 = false;
+   graphics_options.lower_unpack_snorm_4x8 = false;
+}
+
+const nir_shader_compiler_options *
+hk_apple9_graphics_nir_options(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, init_graphics_options);
+   return &graphics_options;
+}
+
+static bool
+lower_draw_param(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   unsigned offset;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_base_vertex:
+   case nir_intrinsic_load_first_vertex:
+      offset = 0;
+      break;
+   case nir_intrinsic_load_base_instance:
+      offset = 4;
+      break;
+   case nir_intrinsic_load_draw_id:
+      offset = 8;
+      break;
+   default:
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value =
+      nir_load_ubo(b, 1, 32, nir_imm_int(b, HK_APPLE9_DRAW_PARAMS_BINDING),
+                   nir_imm_int(b, offset), .align_mul = 4,
+                   .range_base = offset, .range = 4);
+   nir_def_replace(&intr->def, nir_u2uN(b, value, intr->def.bit_size));
+   return true;
+}
+
+/* Before hk_nir_lower_descriptors, which takes them from uniform registers. */
+void
+hk_apple9_lower_draw_params(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_draw_param,
+            nir_metadata_control_flow, NULL);
+}
+
+VkResult
+hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
+                         struct hk_shader *shader)
+{
+   lower_root(nir);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   if (nir->info.writes_memory) {
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "stores in vertex and fragment shaders are not "
+                       "supported on G15 yet");
+   }
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      shader->info.fs_linear = nir->info.linear_varyings;
+      shader->info.fs_flat = nir->info.inputs_read &
+                             ~nir->info.linear_varyings &
+                             ~nir->info.perspective_varyings;
+   }
+
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true /* strip */);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   size_t size;
+   void *data;
+   blob_finish_get_buffer(&blob, &data, &size);
+   shader->code_ptr = data;
+   shader->code_size = size;
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
+                          struct hk_shader *shader)
+{
+   lower_root(nir);
 
    struct agx_apple9_compute_profile *profile = &shader->info.apple9.profile;
    const char *reason = NULL;
@@ -214,7 +317,7 @@ hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
 VkResult
 hk_apple9_upload_shader(struct hk_device *dev, struct hk_shader *shader)
 {
-   if (shader->info.apple9.empty)
+   if (shader->info.stage != MESA_SHADER_COMPUTE || shader->info.apple9.empty)
       return VK_SUCCESS;
 
    size_t size = shader->b.info.binary_size;

@@ -15,6 +15,7 @@
 #include "vulkan/vulkan_core.h"
 
 #include "agx_bo.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
@@ -49,6 +50,17 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    enum pipe_format p_format = hk_format_to_pipe_format(vk_format);
    if (p_format == PIPE_FORMAT_NONE)
       return 0;
+
+   /* Proven as render targets so far. TODO: sampling, copies, blending */
+   if (hk_is_apple9(&pdev->dev)) {
+      if (p_format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+          p_format == PIPE_FORMAT_B8G8R8A8_UNORM)
+         return VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+      if (p_format == PIPE_FORMAT_Z32_FLOAT &&
+          tiling == VK_IMAGE_TILING_OPTIMAL)
+         return VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+      return 0;
+   }
 
    /* NPOT formats only supported for texel buffers */
    if (!util_is_power_of_two_nonzero(util_format_get_blocksize(p_format)))
@@ -216,6 +228,10 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    } else if (format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
       format = (plane == 0) ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_S8_UINT;
    }
+
+   /* The Apple9 tile programs only take uncompressed images. */
+   if (hk_is_apple9(dev))
+      return false;
 
    /* Allow disabling compression for debugging */
    if (dev->debug & AGX_DBG_NOCOMPRESS)

@@ -14,13 +14,20 @@
 #include "nir.h"
 
 struct agx_precompiled_shader;
+struct hk_buffer;
 struct hk_cmd_buffer;
 struct hk_cs;
 struct hk_device;
+struct hk_rendering_state;
 struct hk_shader;
 struct vk_device_extension_table;
 struct vk_features;
 struct vk_properties;
+
+/* Uniform buffer bindings of the shaders. Vertex buffers are 32 to 63 and
+ * AGX_APPLE9_GRAPHICS_SYSVAL_BINDING belongs to the compiler. */
+#define HK_APPLE9_ROOT_BINDING        0
+#define HK_APPLE9_DRAW_PARAMS_BINDING 240
 
 static inline bool
 hk_is_apple9(const struct agx_device *dev)
@@ -42,6 +49,13 @@ void hk_apple9_preprocess_nir(nir_shader *nir);
 /* Fills shader from nir, which stays owned by the caller. */
 VkResult hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
                                    struct hk_shader *shader);
+/* Vertex and fragment shaders are kept as NIR (hk_shader::code_ptr) and
+ * compiled when a draw needs them. */
+const nir_shader_compiler_options *hk_apple9_graphics_nir_options(void);
+void hk_apple9_lower_draw_params(nir_shader *nir);
+VkResult hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
+                                  struct hk_shader *shader);
+void hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader);
 VkResult hk_apple9_upload_shader(struct hk_device *dev,
                                  struct hk_shader *shader);
 
@@ -54,3 +68,28 @@ void hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 void hk_apple9_dispatch_precomp(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                                 const struct agx_precompiled_shader *prog,
                                 struct agx_grid grid, uint64_t data);
+
+void hk_apple9_init_device(struct hk_device *dev);
+void hk_apple9_finish_device(struct hk_device *dev);
+
+/* Launch records and render state of a command buffer. */
+void hk_apple9_init_pools(struct hk_cmd_buffer *cmd);
+struct agx_ptr hk_apple9_alloc_vdm(struct hk_cmd_buffer *cmd, size_t size);
+void hk_apple9_init_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+
+/* Replaces the address in the index buffer state, whose range is set. */
+void hk_apple9_bind_index_buffer(struct hk_cmd_buffer *cmd,
+                                 struct hk_buffer *buffer, uint64_t offset);
+
+/* Sets the background and end-of-tile programs. False: the command buffer has
+ * failed. incomplete: the render area is not the whole target. */
+bool hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
+                               const VkRenderingInfo *info, bool incomplete);
+void hk_apple9_set_attachments(struct hk_cs *cs,
+                               const struct hk_rendering_state *render);
+void hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
+                    struct agx_draw draw);
+void hk_apple9_fill_render(struct hk_device *dev, const struct hk_cs *cs,
+                           struct drm_asahi_cmd_render *c,
+                           struct drm_asahi_attachment att[2],
+                           unsigned *att_count);

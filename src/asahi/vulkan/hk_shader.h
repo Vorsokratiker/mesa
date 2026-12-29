@@ -115,6 +115,11 @@ struct hk_shader_info {
       bool empty;
    } apple9;
 
+   /* Fragment inputs by interpolation, for the vertex shader's outputs
+    * (Apple9).
+    */
+   uint64_t fs_flat, fs_linear;
+
    /* XXX: is there a less goofy way to do this? I really don't want dynamic
     * allocation here.
     */
@@ -137,6 +142,8 @@ struct hk_fast_link_key_fs {
    struct agx_fs_epilog_key epilog;
 };
 
+struct hk_apple9_variant;
+
 struct hk_shader {
    struct agx_shader_part b;
 
@@ -158,6 +165,9 @@ struct hk_shader {
       simple_mtx_t lock;
       struct hash_table *ht;
    } linked;
+
+   /* Apple9 graphics shaders: compiled variants, protected by linked.lock */
+   struct hk_apple9_variant *apple9_variants;
 
    /* If there's only a single possibly linked variant, direct pointer. TODO:
     * Union with the cache to save some space?

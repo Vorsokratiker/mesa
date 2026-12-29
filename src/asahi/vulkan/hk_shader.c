@@ -108,6 +108,10 @@ const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs)
 {
+   if (hk_is_apple9(&container_of(vk_pdev, struct hk_physical_device, vk)->dev) &&
+       (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT))
+      return hk_apple9_graphics_nir_options();
+
    return &agx_nir_options;
 }
 
@@ -856,6 +860,9 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_custom_border);
    }
 
+   if (hk_is_apple9(&dev->dev))
+      hk_apple9_lower_draw_params(nir);
+
    NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count,
             set_layouts);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
@@ -1086,6 +1093,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       VkResult result =
          sw_stage == MESA_SHADER_COMPUTE
             ? hk_apple9_compile_compute(dev, nir, shader)
+         : sw_stage == MESA_SHADER_VERTEX || sw_stage == MESA_SHADER_FRAGMENT
+            ? hk_apple9_store_graphics(dev, nir, shader)
             : vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
                         "%s shaders are not supported on G15 yet",
                         _mesa_shader_stage_to_abbrev(sw_stage));
@@ -1093,8 +1102,10 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       if (result != VK_SUCCESS)
          return result;
 
-      shader->code_ptr = shader->b.binary;
-      shader->code_size = shader->b.info.binary_size;
+      if (sw_stage == MESA_SHADER_COMPUTE) {
+         shader->code_ptr = shader->b.binary;
+         shader->code_size = shader->b.info.binary_size;
+      }
       shader->info.stage = sw_stage;
       shader->info.set_count = set_count;
       result = hk_init_link_ht(shader, sw_stage);
@@ -1289,6 +1300,7 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s)
 {
    free((void *)s->code_ptr);
    free((void *)s->data_ptr);
+   hk_apple9_finish_shader(dev, s);
    agx_bo_unreference(&dev->dev, s->bo);
 
    simple_mtx_destroy(&s->linked.lock);
@@ -1366,7 +1378,8 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
          nir->info.fs.uses_discard = true;
       }
 
-      NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, false);
+      if (!hk_is_apple9(&dev->dev))
+         NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, false);
    } else if (sw_stage == MESA_SHADER_VERTEX) {
       hk_populate_vs_key(&key_tmp.vs, state);
       key = &key_tmp;
@@ -1472,7 +1485,9 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
             shader->info.vs.attribs_read =
                nir->info.inputs_read >> VERT_ATTRIB_GENERIC0;
 
-            if (shader->info.vs.use_prolog) {
+            if (hk_is_apple9(&dev->dev)) {
+               /* The vertex fetch is added at draw time. */
+            } else if (shader->info.vs.use_prolog) {
                NIR_PASS(_, clone, agx_nir_lower_vs_input_to_prolog);
             } else {
                struct agx_velem_key attribs[AGX_MAX_ATTRIBS];

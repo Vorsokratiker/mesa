@@ -30,6 +30,7 @@
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
+#include "asahi/lib/agx_apple9.h"
 #include "vk_command_buffer.h"
 
 #include <stdio.h>
@@ -415,6 +416,10 @@ struct hk_cs {
     * restart indices is complicated and just checking the saved value is cheap.
     */
    uint32_t restart_index;
+
+   /* Apple9: memory of the targets and the primitives drawn so far */
+   struct drm_asahi_attachment apple9_color, apple9_depth;
+   uint64_t apple9_prims;
 };
 
 /*
@@ -513,8 +518,14 @@ struct hk_cmd_buffer {
    /* Owned large BOs */
    struct util_dynarray large_bos;
 
-   /* Apple9 launch and resource records. Set up by the first dispatch. */
-   struct agx_pool apple9_pool;
+   /* Apple9 launch and resource records, and render state with the VDM
+    * streams. Set up by hk_apple9_init_pools.
+    */
+   struct agx_pool apple9_pool, apple9_context_pool;
+
+   /* Apple9: the draw before in the same control stream, for reuse */
+   struct agx_apple9_uniform_draw apple9_previous;
+   bool apple9_has_previous;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,
@@ -587,6 +598,7 @@ hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
    return hk_pool_alloc_internal(cmd, size, alignment, true);
 }
 
+struct agx_ptr hk_alloc_vdm(struct hk_cmd_buffer *cmd, size_t size);
 void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 uint32_t hk_default_sample_positions(unsigned nr_samples);
 
@@ -597,7 +609,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if ((*ptr) == NULL) {
       /* Allocate root control stream */
       size_t initial_size = 65536;
-      struct agx_ptr root = hk_pool_alloc(cmd, initial_size, 1024);
+      struct agx_ptr root = compute ? hk_pool_alloc(cmd, initial_size, 1024)
+                                    : hk_alloc_vdm(cmd, initial_size);
       if (!root.cpu)
          return NULL;
 
@@ -712,13 +725,15 @@ hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 }
 
 void hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);
+bool hk_cs_is_apple9(const struct hk_cs *cs);
 
 static void
 hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
 
-   if (cs && cs->stats.cmds == 0) {
+   if (cs && cs->stats.cmds == 0 &&
+       (!cs->cr.process_empty_tiles || !hk_cs_is_apple9(cs))) {
       hk_optimize_empty_vdm(cmd);
    } else if (cs) {
       /* Scissor and depth bias arrays are staged to dynamic arrays on the

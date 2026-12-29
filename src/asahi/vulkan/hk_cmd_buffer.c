@@ -73,6 +73,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
 
    if (cmd->apple9_pool.dev) {
       agx_pool_cleanup(&cmd->apple9_pool);
+      agx_pool_cleanup(&cmd->apple9_context_pool);
       cmd->apple9_pool.dev = NULL;
    }
 }
@@ -798,6 +799,21 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                prog->b.workgroup);
 }
 
+bool
+hk_cs_is_apple9(const struct hk_cs *cs)
+{
+   return hk_is_apple9(&hk_cmd_buffer_device(cs->cmd)->dev);
+}
+
+struct agx_ptr
+hk_alloc_vdm(struct hk_cmd_buffer *cmd, size_t size)
+{
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev))
+      return hk_apple9_alloc_vdm(cmd, size);
+
+   return hk_pool_alloc(cmd, size, 1024);
+}
+
 void
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -814,6 +830,15 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;
    cs->cr.zls_control = render->cr.zls_control_partial;
+
+   if (hk_cs_is_apple9(cs)) {
+      hk_apple9_init_vdm(cmd, cs);
+      hk_apple9_set_attachments(cs, render);
+      cs->scissor = UTIL_DYNARRAY_INIT;
+      cs->depth_bias = UTIL_DYNARRAY_INIT;
+      hk_cmd_buffer_dirty_all(cmd);
+      return;
+   }
 
    /* Barrier to enforce GPU-CPU coherency, in case this batch is back to back
     * with another that caused stale data to be cached and the CPU wrote to it
@@ -882,10 +907,20 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * by the batch to simplify lifetime management for the BO.
     */
    size_t size = 65536;
-   struct agx_ptr T = hk_pool_alloc(cmd, size, 256);
+   struct agx_ptr T =
+      vdm ? hk_alloc_vdm(cmd, size) : hk_pool_alloc(cmd, size, 256);
 
    /* Jump from the old control stream to the new control stream */
-   agx_cs_jump(cs->current, T.gpu, vdm);
+   uint64_t target = T.gpu;
+   if (vdm && hk_cs_is_apple9(cs)) {
+      /* Links are relative to the render context, as the stream base and the
+       * state records are.
+       */
+      assert(target >= AGX_APPLE9_RENDER_CONTEXT_BASE &&
+             target - AGX_APPLE9_RENDER_CONTEXT_BASE <= UINT32_MAX);
+      target -= AGX_APPLE9_RENDER_CONTEXT_BASE;
+   }
+   agx_cs_jump(cs->current, target, vdm);
 
    /* Swap out the control stream */
    cs->current = T.cpu;
@@ -934,6 +969,13 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   /* Nothing to do on Apple9: a clear that is stored keeps its stream. */
+   if (hk_cs_is_apple9(cs)) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+      return;
+   }
 
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       clear_attachment_as_image(cmd, render, &render->color_att[i], ~0);

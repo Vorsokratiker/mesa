@@ -6,12 +6,15 @@
 /* A G15 that runs nothing, but checks what it is given: each submission gets
  * the checks of the G15 kernel driver (g15_submit_gate and
  * g15_check_ordinary_stream), and the dispatch records of a compute stream are
- * followed to their launch and resource records. A bad submission prints the
+ * followed to their launch and resource records. A render gets the checks of
+ * render_input.rs, and its draws are followed to their state, launch records
+ * and indices. A bad submission prints the
  * reason and fails like the kernel's.
  *
  *   LD_PRELOAD=libasahi_g15_noop_drm_shim.so ASAHI_G15_GRAPHICS=1 program
  *
- * ASAHI_SHIM_VERBOSE=1 prints every submission.
+ * ASAHI_SHIM_VERBOSE=1 prints every submission, ASAHI_SHIM_VERBOSE=2 also the
+ * memory of each render, to compare two drivers.
  */
 
 #include <errno.h>
@@ -22,6 +25,7 @@
 #include <sys/mman.h>
 
 #include "asahi/lib/agx_apple9.h"
+#include "asahi/lib/agx_apple9_launch.h"
 #include "drm-shim/drm_shim.h"
 #include "drm-uapi/asahi_drm.h"
 #include "util/u_dynarray.h"
@@ -29,6 +33,13 @@
 #define PAGE          0x4000ull
 #define MAX_CDM_BYTES 0x10000ull
 #define MAX_SYNCS     256 /* G15_MESA_MAX_SYNCS */
+#define MAX_DIM       8192
+#define MAX_TARGET    0x10000000ull
+#define VDM_SPAN      0x4000ull /* DRM_ASAHI_G15_RENDER_HYBRID_VDM_SPAN */
+
+/* 32-bit addresses in render state and in launches are relative to these. */
+#define CONTEXT_BASE 0x1000000000ull
+#define USC_BASE     0x10000000000ull
 
 /* What a 16 GB J613 reports. */
 static const struct drm_asahi_params_global params = {
@@ -63,20 +74,37 @@ struct binding {
 /* One address space is enough for a test program. Later entries win. */
 static struct util_dynarray bindings = UTIL_DYNARRAY_INIT;
 static mtx_t lock;
-static bool verbose;
+static bool verbose, dump;
+
+static const struct binding *
+find_binding(uint64_t va)
+{
+   util_dynarray_foreach_reverse(&bindings, struct binding, b) {
+      if (va >= b->addr && va < b->addr + b->range)
+         return b;
+   }
+   return NULL;
+}
+
+static bool
+mapped(uint64_t addr, uint64_t size, uint32_t flags)
+{
+   if (!size || addr + size < addr)
+      return false;
+   for (uint64_t va = addr & ~(PAGE - 1); va < addr + size; va += PAGE) {
+      const struct binding *b = find_binding(va);
+      if (!b || (b->flags & flags) != flags)
+         return false;
+   }
+   return true;
+}
 
 static bool
 gpu_read(uint64_t addr, void *out, size_t size)
 {
    for (size_t done = 0; done < size;) {
       uint64_t va = addr + done;
-      const struct binding *found = NULL;
-      util_dynarray_foreach_reverse(&bindings, struct binding, b) {
-         if (va >= b->addr && va < b->addr + b->range) {
-            found = b;
-            break;
-         }
-      }
+      const struct binding *found = find_binding(va);
       if (!found || !(found->flags & DRM_ASAHI_BIND_READ))
          return false;
 
@@ -195,6 +223,39 @@ ioctl_vm_bind(int fd, unsigned long request, void *arg)
    return 0;
 }
 
+static void
+dump_words(const char *name, const void *data, size_t size)
+{
+   const uint32_t *w = data;
+   for (unsigned i = 0; i < size / 4; ++i)
+      fprintf(stderr, "%s%s[%02x] %08x", i % 8 ? " " : i ? "\n" : "", name,
+              i * 4, w[i]);
+   fprintf(stderr, "\n");
+}
+
+static void
+dump_memory(const char *name, uint64_t addr, size_t size)
+{
+   uint32_t w[128];
+   assert(size <= sizeof(w));
+   if (dump && gpu_read(addr, w, size))
+      dump_words(name, w, size);
+}
+
+/* With the resource roots in front of it. */
+static void
+dump_launch(const char *name, uint64_t launch)
+{
+   dump_memory(name, launch - 0x100, 0x100 + AGX_APPLE9_GRAPHICS_LAUNCH_SIZE);
+
+   uint64_t roots[3];
+   if (dump && gpu_read(launch - 0x100, roots, sizeof(roots))) {
+      dump_memory("texture", roots[0], AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+      dump_memory("sampler", roots[1], AGX_APPLE9_SAMPLER_TABLE_STRIDE);
+      dump_memory("buffers", roots[2], 16);
+   }
+}
+
 #define REJECT(...)                                                            \
    do {                                                                        \
       fprintf(stderr, "asahi shim: submission refused: " __VA_ARGS__);         \
@@ -287,6 +348,281 @@ check_compute(const struct drm_asahi_cmd_compute *c)
 }
 
 static int
+check_program(const char *name, const struct drm_asahi_bg_eot *p)
+{
+   /* The kernel would use its own program without an address; the drivers
+    * always bring theirs. */
+   if (!(p->usc & ~0x3fu) || p->usc & 0x3f || p->rsrc_spec)
+      REJECT("%s program %#x, %#x", name, p->usc, p->rsrc_spec);
+   uint64_t launch = USC_BASE + p->usc;
+   if (launch < params.usc_window_start ||
+       !mapped(launch, AGX_APPLE9_GRAPHICS_LAUNCH_SIZE, DRM_ASAHI_BIND_READ))
+      REJECT("%s launch record %#" PRIx64 " is not mapped", name, launch);
+   dump_launch(name, launch);
+   return 0;
+}
+
+static int
+check_draw(const uint32_t *w, unsigned index, unsigned *words)
+{
+   const uint32_t *d = w + 25;
+   bool indexed = d[0] == 0x40000001;
+   if (w[0] != 0x4000002e || w[7] != 0x500)
+      REJECT("draw %u: unknown record %08x", index, w[0]);
+
+   uint64_t ppp = CONTEXT_BASE + w[24] - 0xf0;
+   if (ppp & 0x3f || ppp < params.render_context_start ||
+       !mapped(ppp, 0x100, DRM_ASAHI_BIND_READ))
+      REJECT("draw %u: state record %#" PRIx64 " is not mapped", index, ppp);
+
+   uint64_t launch = USC_BASE + ((uint64_t)w[3] << 6);
+   if (launch < params.usc_window_start || launch >= params.usc_window_end ||
+       !mapped(launch, AGX_APPLE9_GRAPHICS_LAUNCH_SIZE, DRM_ASAHI_BIND_READ))
+      REJECT("draw %u: launch record %#" PRIx64 " is not mapped", index,
+             launch);
+
+   if (!indexed) {
+      if ((d[0] & 0xffff00ff) != 0x61c40000 || !d[1] || !d[2])
+         REJECT("draw %u: %08x, %u vertices, %u instances", index, d[0], d[1],
+                d[2]);
+   } else {
+      uint64_t start = USC_BASE + d[3];
+      if ((d[2] & 0xfff000ff) != 0x61f00000 || !d[4] || !d[5] || d[8] != 1)
+         REJECT("draw %u: %08x, %u indices, %u instances", index, d[2], d[4],
+                d[5]);
+      if (start < params.usc_window_start ||
+          !mapped(start & ~3ull, (d[7] + 1ull) * 4, DRM_ASAHI_BIND_READ))
+         REJECT("draw %u: indices at %#" PRIx64 " are not mapped", index,
+                start);
+   }
+
+   if (verbose)
+      fprintf(stderr,
+              "asahi shim:   draw %u: %u %s, %u instances, state %#" PRIx64
+              ", launch %#" PRIx64 "\n",
+              index, indexed ? d[4] : d[1], indexed ? "indices" : "vertices",
+              indexed ? d[5] : d[2], ppp, launch);
+   *words = indexed ? 34 : 29;
+   if (dump)
+      dump_words("vdm", w, *words * 4);
+   dump_memory("state", ppp, 0x100);
+   dump_launch("vertex", launch);
+   uint32_t fragment;
+   if (gpu_read(ppp + 0x54, &fragment, 4))
+      dump_launch("fragment", USC_BASE + ((uint64_t)fragment << 6));
+   return 0;
+}
+
+static int
+check_vdm(uint64_t at, unsigned *draws)
+{
+   /* Caches keep the resources of the render before without this. */
+   uint32_t first = 0;
+   if (!gpu_read(at, &first, 4) || first != 0x20000013)
+      REJECT("vertex stream starts with %08x, not with a barrier", first);
+   at += 4;
+
+   for (*draws = 0;;) {
+      uint32_t w[34];
+      if (at & 3 || at < params.render_context_start ||
+          at >= params.render_context_end || !gpu_read(at, w, 4))
+         REJECT("vertex stream leaves its memory at %#" PRIx64, at);
+      if (w[0] == 0xc0000000)
+         return 0;
+      if (w[0] >> 29 == 4) {
+         if (!gpu_read(at, w, 8))
+            REJECT("vertex stream link is not mapped");
+         if (w[0] != 0x80000000)
+            REJECT("vertex stream link %08x is not relative", w[0]);
+         at = CONTEXT_BASE + w[1];
+         continue;
+      }
+      if (!gpu_read(at, w, sizeof(w)) && !gpu_read(at, w, 29 * 4))
+         REJECT("draw %u is not mapped", *draws);
+      unsigned words;
+      int ret = check_draw(w, *draws, &words);
+      if (ret)
+         return ret;
+      at += words * 4;
+      ++*draws;
+   }
+}
+
+static bool
+zs_in_attachment(const struct drm_asahi_attachment *att, unsigned count,
+                 uint64_t base, unsigned width, unsigned height,
+                 unsigned samples, unsigned cpp)
+{
+   /* g15_zs_page_px */
+   unsigned bytes = cpp * samples;
+   unsigned pw = bytes <= 2 ? 128 : bytes <= 8 ? 64 : 32;
+   unsigned ph = bytes == 1 ? 128 : bytes <= 4 ? 64 : 32;
+   uint64_t size =
+      (uint64_t)DIV_ROUND_UP(width, pw) * DIV_ROUND_UP(height, ph) * PAGE;
+   if (width < pw && height < ph)
+      size = MIN2(size, (uint64_t)util_next_power_of_two(width) *
+                           util_next_power_of_two(height) * bytes);
+   for (unsigned i = 0; i < count; ++i) {
+      if (base >= att[i].pointer &&
+          base + size <= att[i].pointer + att[i].size)
+         return true;
+   }
+   return false;
+}
+
+static int
+check_render(const struct drm_asahi_cmd_render *c,
+             const struct drm_asahi_attachment *att, unsigned att_count)
+{
+   const uint32_t flags = DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES |
+                          DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING |
+                          DRM_ASAHI_RENDER_DBIAS_IS_INT |
+                          DRM_ASAHI_RENDER_G15_LONG_LISTS;
+   static const struct drm_asahi_helper_program no_helper;
+   static const struct drm_asahi_timestamps no_ts;
+
+   if (!att_count || att_count > 16)
+      REJECT("render with %u attachments", att_count);
+   for (unsigned i = 0; i < att_count; ++i) {
+      if (!att[i].size || att[i].pad || att[i].flags ||
+          !mapped(att[i].pointer, att[i].size,
+                  DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE))
+         REJECT("attachment %u: %#llx, %#llx bytes", i,
+                (long long)att[i].pointer, (long long)att[i].size);
+   }
+
+   if (c->flags & ~flags)
+      REJECT("render flags %#x", c->flags);
+   if (memcmp(&c->vertex_helper, &no_helper, sizeof(no_helper)) ||
+       memcmp(&c->fragment_helper, &no_helper, sizeof(no_helper)) ||
+       memcmp(&c->ts_vtx, &no_ts, sizeof(no_ts)) ||
+       memcmp(&c->ts_frag, &no_ts, sizeof(no_ts)) || c->sampler_heap ||
+       c->sampler_count || c->depth.comp_base || c->stencil.comp_base ||
+       c->stencil.comp_stride)
+      REJECT("render with helpers, samplers, timestamps or compressed depth");
+
+   if (!c->width_px || c->width_px > MAX_DIM || !c->height_px ||
+       c->height_px > MAX_DIM || c->layers != 1)
+      REJECT("render size %ux%ux%u", c->width_px, c->height_px, c->layers);
+
+   const bool tile_ok =
+      (c->samples <= 2 && c->utile_width_px == 32 &&
+       c->utile_height_px == 32) ||
+      (c->samples == 4 && c->utile_width_px == 32 && c->utile_height_px == 16);
+   if (!tile_ok || c->sample_size_B < 8 || c->sample_size_B > 32 ||
+       !util_is_power_of_two_nonzero(c->sample_size_B) ||
+       c->sample_size_B * c->utile_width_px * c->utile_height_px *
+             MAX2(c->samples, 1) > 16 * 2048)
+      REJECT("tiles of %ux%u with %u samples of %u bytes", c->utile_width_px,
+             c->utile_height_px, c->samples, c->sample_size_B);
+
+   const bool zs = c->depth.base || c->stencil.base;
+   if (c->isp_oclqry_base & 0xf || c->isp_oclqry_base >> 48)
+      REJECT("occlusion query base %#llx", (long long)c->isp_oclqry_base);
+   if ((c->depth.base | c->stencil.base) & 0x7f ||
+       (zs ? !c->isp_zls_pixels && (c->width_px != 1 || c->height_px != 1)
+           : c->isp_zls_pixels != 0))
+      REJECT("depth %#llx, stencil %#llx, size word %#x",
+             (long long)c->depth.base, (long long)c->stencil.base,
+             c->isp_zls_pixels);
+   if (c->zls_ctrl & 0x110 || (!c->stencil.base && c->zls_ctrl & 0x44000))
+      REJECT("depth/stencil control %#llx", (long long)c->zls_ctrl);
+   /* The kernel leaves these to us: no compressed or missing depth buffer. */
+   if (c->zls_ctrl & 0x44 || (!c->depth.base && c->zls_ctrl & 0x88000))
+      REJECT("depth control %#llx", (long long)c->zls_ctrl);
+
+   /* The first attachment is the colour target. */
+   uint64_t stride = align(c->width_px * 4, 128);
+   if (att[0].pointer & 0xf || att[0].size > MAX_TARGET ||
+       att[0].size < stride * c->height_px)
+      REJECT("target of %#llx bytes for %ux%u", (long long)att[0].size,
+             c->width_px, c->height_px);
+   if (c->depth.base) {
+      unsigned format = (c->zls_ctrl >> 25) & 3;
+      if (format != 0 && format != 2)
+         REJECT("depth format %u", format);
+      if (!zs_in_attachment(att, att_count, c->depth.base, c->width_px,
+                            c->height_px, MAX2(c->samples, 1), format ? 2 : 4))
+         REJECT("depth buffer is not in an attachment");
+   }
+   if (c->stencil.base &&
+       !zs_in_attachment(att, att_count, c->stencil.base, c->width_px,
+                         c->height_px, MAX2(c->samples, 1), 1))
+      REJECT("stencil buffer is not in an attachment");
+
+   int ret;
+   if ((ret = check_program("background", &c->bg)) ||
+       (ret = check_program("end-of-tile", &c->eot)) ||
+       (ret = check_program("partial background", &c->partial_bg)) ||
+       (ret = check_program("partial end-of-tile", &c->partial_eot)))
+      return ret;
+
+   uint64_t vdm = c->vdm_ctrl_stream_base;
+   if (vdm & 3 || vdm < params.render_context_start ||
+       vdm + VDM_SPAN > params.render_context_end ||
+       !mapped(vdm, VDM_SPAN, DRM_ASAHI_BIND_READ))
+      REJECT("vertex stream %#" PRIx64, vdm);
+
+   if (dump)
+      dump_words("command", c, sizeof(*c));
+   dump_memory("scissor", c->isp_scissor_base, 32);
+
+   unsigned draws;
+   ret = check_vdm(vdm, &draws);
+   if (ret)
+      return ret;
+   /* Without both arrays the kernel uses its own, which fit no draw. */
+   if (draws && (!c->isp_scissor_base || !c->isp_dbias_base ||
+                 !mapped(c->isp_scissor_base, 16, DRM_ASAHI_BIND_READ)))
+      REJECT("scissor array %#llx, depth bias array %#llx",
+             (long long)c->isp_scissor_base, (long long)c->isp_dbias_base);
+   if (draws > 1 && !(c->flags & DRM_ASAHI_RENDER_G15_LONG_LISTS))
+      REJECT("%u draws without the long list flag", draws);
+   if (verbose)
+      fprintf(stderr,
+              "asahi shim: render %ux%u, %u attachments, %u draws, flags %#x, "
+              "depth control %#llx\n",
+              c->width_px, c->height_px, att_count, draws, c->flags,
+              (long long)c->zls_ctrl);
+   return 0;
+}
+
+static int
+submit_render(const uint8_t *cmds, unsigned size,
+              const struct drm_asahi_cmd_header *attachments)
+{
+   struct drm_asahi_attachment att[16];
+   struct drm_asahi_cmd_header h;
+   unsigned offset = sizeof(h);
+
+   if (attachments->vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+       attachments->cdm_barrier != DRM_ASAHI_BARRIER_NONE)
+      REJECT("attachments with a barrier");
+   if (!attachments->size || attachments->size > sizeof(att) ||
+       attachments->size % sizeof(att[0]) ||
+       offset + attachments->size + sizeof(h) > size)
+      REJECT("%u bytes of attachments", attachments->size);
+   memcpy(att, cmds + offset, attachments->size);
+   offset += attachments->size;
+
+   memcpy(&h, cmds + offset, sizeof(h));
+   offset += sizeof(h);
+   if (h.cmd_type != DRM_ASAHI_CMD_RENDER ||
+       h.size != sizeof(struct drm_asahi_cmd_render) || offset + h.size != size)
+      REJECT("attachments without exactly one render");
+   if ((h.vdm_barrier && h.vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
+       (h.cdm_barrier && h.cdm_barrier != DRM_ASAHI_BARRIER_NONE))
+      REJECT("barriers %u and %u", h.vdm_barrier, h.cdm_barrier);
+
+   struct drm_asahi_cmd_render c;
+   memcpy(&c, cmds + offset, sizeof(c));
+   mtx_lock(&lock);
+   int ret = check_render(&c, att, attachments->size / sizeof(att[0]));
+   mtx_unlock(&lock);
+   return ret;
+}
+
+static int
 ioctl_submit(int fd, unsigned long request, void *arg)
 {
    const struct drm_asahi_submit *s = arg;
@@ -299,11 +635,13 @@ ioctl_submit(int fd, unsigned long request, void *arg)
       REJECT("%u input and %u output syncs", s->in_sync_count,
              s->out_sync_count);
    memcpy(&h, cmds, sizeof(h));
+   if (h.cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS)
+      return submit_render(cmds, s->cmdbuf_size, &h);
    if ((h.vdm_barrier && h.vdm_barrier != DRM_ASAHI_BARRIER_NONE) ||
        (h.cdm_barrier && h.cdm_barrier != DRM_ASAHI_BARRIER_NONE))
       REJECT("barriers %u and %u", h.vdm_barrier, h.cdm_barrier);
    if (h.cmd_type != DRM_ASAHI_CMD_COMPUTE)
-      REJECT("command type %u is not checked yet", h.cmd_type);
+      REJECT("command type %u without attachments", h.cmd_type);
    if (h.size != sizeof(struct drm_asahi_cmd_compute) ||
        s->cmdbuf_size != sizeof(h) + h.size)
       REJECT("more than one command");
@@ -335,7 +673,9 @@ void
 drm_shim_driver_init(void)
 {
    mtx_init(&lock, mtx_plain);
-   verbose = getenv("ASAHI_SHIM_VERBOSE") != NULL;
+   const char *level = getenv("ASAHI_SHIM_VERBOSE");
+   verbose = level != NULL;
+   dump = level && atoi(level) >= 2;
    shim_device.driver_ioctls = driver_ioctls;
    shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
    shim_device.version_major = 1;

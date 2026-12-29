@@ -407,6 +407,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_queues;
    }
 
+   hk_apple9_init_device(dev);
+
    result = hk_device_init_meta(dev);
    if (result != VK_SUCCESS)
       goto fail_mem_cache;
@@ -415,7 +417,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * null fragment shaders. We do this at device-time to make binds cheap.
     * Regardless, compiling this shader should be fast.
     */
-   if (hk_is_apple9(&dev->dev)) /* TODO: with the Apple9 fragment shaders */
+   if (hk_is_apple9(&dev->dev)) /* TODO: draws without a fragment shader */
       goto done;
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
@@ -448,6 +450,7 @@ done:
 fail_meta:
    hk_device_finish_meta(dev);
 fail_mem_cache:
+   hk_apple9_finish_device(dev);
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
 fail_queues:
    vk_foreach_queue_safe(iter, &dev->vk) {
@@ -509,6 +512,8 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->null_fs) {
       hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
    }
+
+   hk_apple9_finish_device(dev);
 
    hk_destroy_sampler_heap(dev, &dev->samplers);
    hk_descriptor_table_finish(dev, &dev->occlusion_queries);

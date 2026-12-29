@@ -168,6 +168,8 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
    if (buffer->va) {
       agx_va_free(&dev->dev, buffer->va, true);
    }
+   if (buffer->low_va)
+      agx_va_free(&dev->dev, buffer->low_va, true);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
 }
@@ -280,6 +282,8 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
          assert(buffer->vk.device_address == 0);
          buffer->vk.device_address =
             mem->bo->va->addr + pBindInfos[i].memoryOffset;
+         buffer->bo = mem->bo;
+         buffer->bo_offset = pBindInfos[i].memoryOffset;
       }
 
       const VkBindMemoryStatusKHR *status =

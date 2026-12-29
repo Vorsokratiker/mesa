@@ -1339,8 +1339,9 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 
    pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-      /* TODO: graphics and sparse binding on Apple9 */
-      .queue_flags = apple9 ? VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT
+      /* TODO: sparse binding on Apple9 */
+      .queue_flags = apple9 ? VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                                 VK_QUEUE_TRANSFER_BIT
                             : VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
                                  VK_QUEUE_TRANSFER_BIT |
                                  VK_QUEUE_SPARSE_BINDING_BIT,
