@@ -207,6 +207,26 @@ store_own_z(nir_shader *nir)
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+/* A vertex shader may be there for its stores only. The hardware wants a
+ * position: one that is outside. */
+static void
+add_position(nir_shader *nir)
+{
+   if (nir->info.outputs_written & VARYING_BIT_POS)
+      return;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_lower_returns(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_store_output(&b, nir_imm_vec4(&b, -2.0, -2.0, -2.0, 1.0),
+                    nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = VARYING_SLOT_POS,
+                                     .num_slots = 1});
+   nir->info.outputs_written |= VARYING_BIT_POS;
+   nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 /* Takes ownership of nir. */
 static VkResult
 compile_variant(struct hk_device *dev, nir_shader *nir,
@@ -223,6 +243,8 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
    const char *reason = NULL;
    if (fs && fs->late_zs)
       force_late_zs(nir);
+   if (nir->info.stage == MESA_SHADER_VERTEX)
+      add_position(nir);
    if (fs && fs->own_z)
       store_own_z(nir);
    bool ok = agx_nir_lower_apple9_sampler_state(
