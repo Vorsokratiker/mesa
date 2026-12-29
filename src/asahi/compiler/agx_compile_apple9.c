@@ -677,8 +677,7 @@ apple9_texture_supported(const nir_tex_instr *tex)
         tex->component > 3 || (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
                                tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)))
       return false;
-   bool cube_array = tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
-                     !(tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY);
+   bool cube_array = tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
    bool array = tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
    bool volume = array || tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
                  tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
@@ -1994,7 +1993,14 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          sources[1] = apple9_dag_imm(lower, 0xffff);
          coords[2] = apple9_dag_emit(lower, AGX_APPLE9_VIR_IAND,
             AGX_APPLE9_ENC_LOGIC_EXTENDED, sources, 2, 0);
-         if (tex->is_array) {
+         if (tex->is_array &&
+             (tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY)) {
+            sources[0] = coords[3];
+            sources[1] = apple9_dag_imm(lower, 6);
+            sources[2] = coords[2];
+            coords[2] = apple9_dag_emit(lower, AGX_APPLE9_VIR_IMAD,
+               AGX_APPLE9_ENC_INT_MAD_EXTENDED, sources, 3, 0);
+         } else if (tex->is_array) {
             /* The layer is in bits 0..11, the face above it. */
             sources[0] = apple9_dag_shift_imm(lower, nir_op_ishl, coords[2], 12);
             sources[1] = coords[3];
@@ -2106,8 +2112,9 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             result = agx_apple9_vir_emit_texture_volume(&lower->program, coords,
                packed_lod, texture,
                sampler_slot,
+               (tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY) ? 2 :
                tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? 4 :
-               (tex->is_array || (tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY)) ? 2 :
+               tex->is_array ? 2 :
                   tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? 1 :
                   tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 0,
                bias, tex->is_shadow);
@@ -7668,24 +7675,31 @@ apple9_lower_buffer_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
    return true;
 }
 
-/* Route implicit array-shadow sampling through native explicit gradients.
+/* Cubes that are sampled by faces need the same: the coordinates on the faces
+ * have no derivatives across an edge, the direction has.
+ *
+ * Route implicit array-shadow sampling through native explicit gradients.
  * Only spatial coordinates contribute derivatives; neither the layer nor
  * comparator does. An instruction bias scales those gradients, while the
  * sampler's bias remains in the hardware descriptor. */
 static bool
-apple9_lower_array_shadow_gradients(nir_builder *b, nir_instr *instr, void *data)
+apple9_lower_implicit_gradients(nir_builder *b, nir_instr *instr, void *data)
 {
    if (instr->type != nir_instr_type_tex ||
        b->shader->info.stage != MESA_SHADER_FRAGMENT)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (!tex->is_array || !tex->is_shadow ||
-       tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
-       (tex->op != nir_texop_tex && tex->op != nir_texop_txb))
+   const bool faces =
+      (tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY) &&
+      !(tex->backend_flags & (AGX_APPLE9_TEXTURE_LOD_QUERY |
+                              AGX_APPLE9_TEXTURE_GATHER));
+   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb) ||
+       (!faces && (!tex->is_array || !tex->is_shadow ||
+                   tex->sampler_dim != GLSL_SAMPLER_DIM_2D)))
       return false;
    b->cursor = nir_before_instr(instr);
    int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   nir_def *xy = nir_trim_vector(b, tex->src[coord].src.ssa, 2);
+   nir_def *xy = nir_trim_vector(b, tex->src[coord].src.ssa, faces ? 3 : 2);
    nir_def *dx = nir_ddx(b, xy), *dy = nir_ddy(b, xy);
    int bias = nir_tex_instr_src_index(tex, nir_tex_src_bias);
    if (bias >= 0) {
@@ -8977,7 +8991,7 @@ apple9_lower_textures(nir_shader *nir)
       .lower_txd_cube_map = true,
       .lower_tg4_offsets = true,
    };
-   nir_shader_instructions_pass(nir, apple9_lower_array_shadow_gradients,
+   nir_shader_instructions_pass(nir, apple9_lower_implicit_gradients,
                                 nir_metadata_control_flow, NULL);
    nir_shader_instructions_pass(nir, apple9_lower_rectangle,
                                 nir_metadata_control_flow, NULL);
