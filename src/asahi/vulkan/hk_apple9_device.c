@@ -69,7 +69,6 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(KHR_draw_indirect_count);
    KEEP(EXT_vertex_input_dynamic_state);
    KEEP(EXT_depth_clip_enable);
-   KEEP(EXT_depth_clip_control);
    KEEP(EXT_primitive_topology_list_restart);
    KEEP(EXT_index_type_uint8);
    KEEP(KHR_index_type_uint8);
@@ -145,6 +144,8 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(EXT_custom_border_color);
    KEEP(EXT_host_query_reset);
    KEEP(EXT_provoking_vertex);
+   /* The vertex shader converts. */
+   ext->EXT_depth_clip_control = true;
    KEEP(EXT_transform_feedback);
    KEEP(EXT_shader_viewport_index_layer);
    KEEP(EXT_scalar_block_layout);
@@ -183,6 +184,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(fragmentStoresAndAtomics);
    /* Vertex shaders run once, unlike on the older chips. */
    features->vertexPipelineStoresAndAtomics = true;
+   features->depthClipControl = true;
    KEEP(depthBiasClamp);
    KEEP(depthClamp);
    KEEP(imageCubeArray);
@@ -219,7 +221,6 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(drawIndirectCount);
    KEEP(vertexInputDynamicState);
    KEEP(depthClipEnable);
-   KEEP(depthClipControl);
    KEEP(primitiveTopologyListRestart);
    KEEP(indexTypeUint8);
    KEEP(formatA4R4G4B4);
@@ -232,6 +233,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(largePoints);
    KEEP(geometryShader);
    KEEP(transformFeedback);
+   KEEP(transformFeedbackPreservesProvokingVertex);
    KEEP(geometryStreams);
    KEEP(tessellationShader);
    KEEP(shaderTessellationAndGeometryPointSize);

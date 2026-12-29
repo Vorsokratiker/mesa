@@ -3287,7 +3287,8 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
       needs_gs = (xfb_outputs && gfx->xfb_enabled) ||
                  (!gfx->shaders[MESA_SHADER_TESS_EVAL] &&
-                  mesa_prim_has_adjacency(hk_gs_in_prim(cmd)));
+                  (mesa_prim_has_adjacency(hk_gs_in_prim(cmd)) ||
+                   hk_apple9_fan_needs_gs(cmd)));
       xfb_outputs = needs_gs ? xfb_outputs : 0;
    }
 
@@ -3311,6 +3312,11 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
                  ~BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID),
       .clip_distance_array_size = last_sw->info.clip_distance_array_size,
       .cull_distance_array_size = last_sw->info.cull_distance_array_size,
+      .primitive_id = hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev) &&
+                      gfx->shaders[MESA_SHADER_FRAGMENT] &&
+                      (hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+                          ->info.fs_flat &
+                       BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID)),
    };
 
    for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {

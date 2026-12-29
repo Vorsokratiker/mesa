@@ -90,6 +90,9 @@ struct poly_passthrough_gs_key {
    /* Decomposed primitive */
    enum mesa_prim prim;
 
+   /* The fragment shader reads gl_PrimitiveID */
+   bool primitive_id;
+
    /* Transform feedback info. Must use poly_passthrough_gs_key_size to get the
     * key size */
     nir_xfb_info xfb_info;

@@ -187,6 +187,7 @@ void hk_apple9_launch(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 void hk_apple9_dispatch_prerast(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                 struct agx_grid grid,
                                 struct agx_workgroup local);
+bool hk_apple9_fan_needs_gs(struct hk_cmd_buffer *cmd);
 bool hk_apple9_needs_prerast(struct hk_cmd_buffer *cmd, struct agx_draw draw);
 struct agx_draw hk_apple9_launch_prerast(struct hk_cmd_buffer *cmd,
                                          struct agx_draw draw);

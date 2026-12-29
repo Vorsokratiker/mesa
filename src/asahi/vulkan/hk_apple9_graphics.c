@@ -1265,14 +1265,6 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
        dyn->ia.primitive_topology > VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA)
       return "primitive topology";
-   /* The first vertex of each triangle of a fan differs from Vulkan's. */
-   if (!prerast &&
-       dyn->rs.provoking_vertex ==
-          VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT &&
-       dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
-       gfx->shaders[MESA_SHADER_FRAGMENT] &&
-       hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])->info.fs_flat)
-      return "triangle fan with flat inputs";
    /* Without rasterization, pipelines leave this out. */
    const bool discard = dyn->rs.rasterizer_discard_enable;
    if (!discard && MAX2(dyn->ms.rasterization_samples, 1) !=
@@ -1287,6 +1279,21 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
          return "colour attachment map";
    }
    return NULL;
+}
+
+/* The first vertex of each triangle of a fan differs from Vulkan's. Flat inputs
+ * come from it. */
+bool
+hk_apple9_fan_needs_gs(struct hk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct hk_api_shader *fs = cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
+
+   return dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
+          dyn->rs.provoking_vertex ==
+             VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT &&
+          fs && hk_only_variant(fs)->info.fs_flat;
 }
 
 static enum pipe_format
@@ -1410,6 +1417,7 @@ fill_vertex_key(struct hk_cmd_buffer *cmd, const struct hk_shader *vs,
 
    memset(key, 0, sizeof(*key));
    layout->clip_distance_enable = 0xff;
+   layout->clip_halfz = dyn->vp.depth_clip_negative_one_to_one;
    layout->ignore_point_size = hk_rast_prim(cmd) != MESA_PRIM_POINTS &&
                                dyn->rs.polygon_mode != VK_POLYGON_MODE_POINT;
    if (fs) {
@@ -2398,6 +2406,15 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
       }
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+      if (gfx->shaders[MESA_SHADER_GEOMETRY] &&
+          gfx->shaders[MESA_SHADER_GEOMETRY]->is_passthrough &&
+          pass->fragment->reads_primitive_id) {
+         /* The rasterizer would count the primitives of an instance. */
+         unsupported(cmd, "gl_PrimitiveID in a fragment shader with transform "
+                          "feedback, adjacency or a fan: not supported on G15 "
+                          "yet");
          return;
       }
       if (!agx_apple9_link_render_pipeline(&pass->pipeline, *vertex,
