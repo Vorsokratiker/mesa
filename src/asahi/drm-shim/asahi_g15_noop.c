@@ -494,6 +494,13 @@ check_draw(const uint32_t *w, unsigned index, unsigned *words)
          REJECT("draw %u: primitive %u with the raster state of object type %u",
                 index, primitive, object);
    }
+   /* The sample counter writes late, even after the end of the process, which
+    * can crash the firmware, too. OpenGL uses it; to try that, set this. */
+   uint32_t output_select;
+   if (!gpu_read(ppp + 0x90, &output_select, 4))
+      REJECT("draw %u: state %#" PRIx64 " is not mapped", index, ppp);
+   if ((output_select >> 14) & 3 && !getenv("ASAHI_SHIM_VISIBILITY"))
+      REJECT("draw %u: counts samples in hardware", index);
    dump_launch("vertex", launch);
    uint32_t fragment;
    if (gpu_read(ppp + 0x54, &fragment, 4))

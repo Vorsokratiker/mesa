@@ -684,6 +684,12 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
       if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR))
          shader->info.fs_colors |= 1;
       shader->info.fs_early_tests = nir->info.fs.early_fragment_tests;
+      shader->info.fs_kills =
+         nir->info.fs.uses_discard ||
+         (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
+      shader->info.fs_writes_zs =
+         nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                      BITFIELD64_BIT(FRAG_RESULT_STENCIL));
       shader->info.fs_linear = nir->info.linear_varyings;
       shader->info.fs_flat = nir->info.inputs_read &
                              ~nir->info.linear_varyings &

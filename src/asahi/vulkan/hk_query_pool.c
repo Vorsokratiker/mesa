@@ -8,6 +8,7 @@
 
 #include "agx_compile.h"
 #include "agx_pack.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -241,7 +242,9 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    VK_FROM_HANDLE(hk_device, dev, device);
    struct hk_query_pool *pool;
 
-   bool occlusion = pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION;
+   /* On Apple9, shaders count into ordinary memory. */
+   bool occlusion = pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION &&
+                    !hk_is_apple9(&dev->dev);
    bool timestamp = pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP;
    unsigned occlusion_queries = occlusion ? pCreateInfo->queryCount : 0;
 
@@ -448,6 +451,17 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION: {
+      if (hk_is_apple9(&dev->dev)) {
+         cmd->state.gfx.occlusion.mode =
+            end                                  ? AGX_VISIBILITY_MODE_NONE
+            : flags & VK_QUERY_CONTROL_PRECISE_BIT ? AGX_VISIBILITY_MODE_COUNTING
+                                                 : AGX_VISIBILITY_MODE_BOOLEAN;
+         cmd->state.gfx.descriptors.root.draw.occlusion_query =
+            hk_query_report_addr(dev, pool, query);
+         cmd->state.gfx.descriptors.root_dirty = true;
+         graphics = true;
+         break;
+      }
       assert(query < pool->oq_queries);
 
       if (end) {

@@ -143,6 +143,7 @@ hk_apple9_limit_extensions(const struct agx_device *dev,
    KEEP(VALVE_mutable_descriptor_type);
    KEEP(KHR_robustness2);
    KEEP(EXT_custom_border_color);
+   KEEP(EXT_host_query_reset);
    KEEP(EXT_provoking_vertex);
    KEEP(EXT_transform_feedback);
    KEEP(EXT_shader_viewport_index_layer);
@@ -171,6 +172,8 @@ hk_apple9_limit_features(const struct agx_device *dev,
    KEEP(dualSrcBlend);
    KEEP(sampleRateShading);
    KEEP(multiDrawIndirect);
+   KEEP(occlusionQueryPrecise);
+   KEEP(hostQueryReset);
    KEEP(drawIndirectFirstInstance);
    KEEP(shaderStorageImageExtendedFormats);
    KEEP(shaderStorageImageArrayDynamicIndexing);

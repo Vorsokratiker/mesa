@@ -80,6 +80,10 @@ struct fragment_key {
    bool late_zs;
    /* The same for shaders that store, see store_own_z(). */
    bool own_z;
+   /* Occlusion queries, see count_samples(). */
+   enum agx_visibility_mode query;
+   bool query_only;
+   uint8_t query_samples; /* of ms.sample_mask */
 };
 
 struct compute_key {
@@ -93,6 +97,7 @@ struct compute_key {
 enum internal_program {
    PROGRAM_TILE_VS,
    PROGRAM_TILE_FS,
+   PROGRAM_QUERY_FS,
 };
 
 struct internal_key {
@@ -283,6 +288,137 @@ store_own_z(nir_shader *nir)
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+struct query_state {
+   const struct fragment_key *key;
+   nir_variable *dead; /* samples */
+   bool atomics;
+};
+
+/* Leaves of a shader what decides about its samples. */
+static bool
+keep_coverage(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct query_state *state = data;
+   const unsigned samples = MAX2(state->key->blend[0].samples, 1);
+   nir_def *dead = NULL;
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_demote:
+      dead = nir_imm_int(b, 0xff);
+      break;
+   case nir_intrinsic_demote_if:
+      dead = nir_bcsel(b, intr->src[0].ssa, nir_imm_int(b, 0xff),
+                       nir_imm_int(b, 0));
+      break;
+   case nir_intrinsic_demote_samples:
+      dead = nir_u2u32(b, intr->src[0].ssa);
+      break;
+   case nir_intrinsic_store_output: {
+      const unsigned location = nir_intrinsic_io_semantics(intr).location;
+      if (location == FRAG_RESULT_SAMPLE_MASK) {
+         dead = nir_inot(b, nir_u2u32(b, nir_channel(b, intr->src[0].ssa, 0)));
+      } else if ((location == FRAG_RESULT_DATA0 ||
+                  location == FRAG_RESULT_COLOR) &&
+                 !nir_intrinsic_io_semantics(intr).dual_source_blend_index &&
+                 state->key->blend[0].alpha_to_coverage) {
+         const unsigned first = nir_intrinsic_component(intr);
+         if (first > 3 || first + intr->num_components < 4 ||
+             !(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(3 - first)))
+            break;
+         /* As the epilogue of the compiler does it */
+         nir_def *alpha = nir_fsat(
+            b, nir_f2f32(b, nir_channel(b, intr->src[0].ssa, 3 - first)));
+         nir_def *count =
+            nir_f2u32(b, nir_fadd_imm(b, nir_fmul_imm(b, alpha, samples), 0.5));
+         dead = nir_ineg(b, nir_ishl(b, nir_imm_int(b, 1), count));
+      }
+      break;
+   }
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_2x32:
+   case nir_intrinsic_store_ssbo:
+      break;
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_global_atomic_2x32:
+   case nir_intrinsic_global_atomic_swap_2x32:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      if (!nir_def_is_unused(&intr->def)) {
+         state->atomics = true;
+         return false;
+      }
+      break;
+   default:
+      return false;
+   }
+
+   if (dead)
+      nir_store_var(b, state->dead,
+                    nir_ior(b, nir_load_var(b, state->dead), dead), 1);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* The counter of the hardware writes late, even after the end of a render, and
+ * can crash the firmware. So the shader counts the samples that it runs for:
+ * the hardware tests them before. If the shader removes samples, the tests come
+ * after it. For these there is a draw before the real one, which does not
+ * write anything but the count. */
+static const char *
+count_samples(nir_shader *nir, const struct fragment_key *key)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_lower_returns(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   struct query_state state = {.key = key};
+
+   if (key->query_only) {
+      state.dead =
+         nir_local_variable_create(impl, glsl_uint_type(), "dead samples");
+      nir_store_var(&b, state.dead, nir_imm_int(&b, 0), 1);
+      bool progress;
+      do {
+         state.atomics = progress = false;
+         NIR_PASS(progress, nir, nir_shader_intrinsics_pass, keep_coverage,
+                  nir_metadata_control_flow, &state);
+         NIR_PASS(progress, nir, nir_opt_dce);
+      } while (progress);
+      if (state.atomics)
+         return "atomics in a shader that discards, in an occlusion query";
+      nir->info.fs.uses_discard = false;
+      nir->info.fs.early_fragment_tests = false;
+      nir->info.outputs_written = 0;
+   }
+
+   b = nir_builder_at(nir_after_impl(impl));
+   const unsigned samples = MAX2(key->blend[0].samples, 1);
+   nir_def *mask = nir_iand_imm(&b, nir_load_sample_mask_in(&b),
+                                key->query_samples & BITFIELD_MASK(samples));
+   if (state.dead)
+      mask = nir_iand(&b, mask, nir_inot(&b, nir_load_var(&b, state.dead)));
+
+   nir_push_if(&b, nir_ine_imm(&b, mask, 0));
+   {
+      nir_def *address = nir_load_ubo(
+         &b, 1, 64, nir_imm_int(&b, HK_APPLE9_ROOT_BINDING),
+         nir_imm_int(&b, hk_root_descriptor_offset(draw.occlusion_query)),
+         .align_mul = 8, .range = ~0);
+      if (key->query == AGX_VISIBILITY_MODE_COUNTING) {
+         nir_global_atomic(&b, 32, address, nir_bit_count(&b, mask),
+                           .atomic_op = nir_atomic_op_iadd);
+      } else {
+         nir_store_global(&b, nir_imm_int(&b, 1), address);
+      }
+   }
+   nir_pop_if(&b, NULL);
+   BITSET_SET(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
+   nir->info.writes_memory = true;
+   nir_progress(true, impl, nir_metadata_none);
+   return NULL;
+}
+
 /* agx_nir_lower_cull_distance_vs writes a flag per half-space: 1 if the vertex
  * is inside. A primitive is culled if one is 0 at all vertices, so it is 0 at
  * the pixel and does not change around it. */
@@ -401,6 +537,8 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
       add_position(nir);
    if (fs && fs->own_z)
       store_own_z(nir);
+   if (fs && fs->query)
+      reason = count_samples(nir, fs);
    const struct agx_apple9_sampler_key *samplers =
       fs   ? fs->samplers
       : vs ? vs->samplers
@@ -408,6 +546,7 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_shader_tex_pass, lower_null_texture,
             nir_metadata_control_flow, (void *)samplers);
    bool ok =
+      !reason &&
       agx_nir_lower_apple9_sampler_state(nir, samplers, &mapping, &reason);
 
    if (ok && !graphics && ((const struct compute_key *)key)->vertex &&
@@ -557,12 +696,15 @@ static VkResult
 get_internal(struct hk_device *dev, enum internal_program program,
              const struct agx_apple9_tile_key *tile,
              const struct agx_apple9_varying_layout *varyings,
+             const struct fragment_key *query,
              const struct agx_apple9_render_stage **out)
 {
    struct internal_key key;
    memset(&key, 0, sizeof(key));
    key.program = program;
-   if (program != PROGRAM_TILE_VS) {
+   if (program == PROGRAM_QUERY_FS) {
+      key.fs = *query;
+   } else if (program != PROGRAM_TILE_VS) {
       key.fs.varyings = *varyings;
       key.tile = *tile;
       key.fs.nr_targets = tile->count;
@@ -586,6 +728,10 @@ get_internal(struct hk_device *dev, enum internal_program program,
       nir_shader *nir;
       if (program == PROGRAM_TILE_VS) {
          nir = agx_apple9_tile_vertex_shader(options);
+      } else if (program == PROGRAM_QUERY_FS) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, options, "occlusion query");
+         nir = b.shader;
       } else {
          nir = agx_apple9_tile_fragment_shader(options, tile);
       }
@@ -777,9 +923,10 @@ prepare_tile_program(struct hk_cmd_buffer *cmd,
    const struct agx_apple9_render_stage *vs, *fs = NULL;
    const char *name = tile->store ? "store" : "reload";
 
-   VkResult result = get_internal(dev, PROGRAM_TILE_VS, NULL, NULL, &vs);
+   VkResult result = get_internal(dev, PROGRAM_TILE_VS, NULL, NULL, NULL, &vs);
    if (result == VK_SUCCESS)
-      result = get_internal(dev, PROGRAM_TILE_FS, tile, &vs->varyings, &fs);
+      result = get_internal(dev, PROGRAM_TILE_FS, tile, &vs->varyings, NULL,
+                            &fs);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return 0;
@@ -1137,8 +1284,6 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
       if (dyn->cal.color_map[rt] != rt)
          return "colour attachment map";
    }
-   if (gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE)
-      return "occlusion query";
    return NULL;
 }
 
@@ -1883,141 +2028,42 @@ vertex_stages_store(struct hk_graphics_state *gfx)
    return false;
 }
 
-void
-hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
-               struct agx_draw draw)
+struct draw_pass {
+   const struct agx_apple9_render_stage *fragment;
+   struct agx_apple9_render_pipeline pipeline;
+   struct fragment_key key;
+   /* The depth test fails for every fragment */
+   bool never;
+   bool query_only;
+};
+
+static void
+emit_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t draw_id,
+          struct agx_draw draw, bool prerast,
+          const struct agx_apple9_render_stage *vertex,
+          const struct stage_textures *vs_textures,
+          const struct stage_textures *fs_textures,
+          const struct draw_pass *pass)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_descriptor_state *desc = &gfx->descriptors;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-
-   if (!gfx->shaders[MESA_SHADER_VERTEX]) {
-      unsupported(cmd, "pipeline without a vertex shader on G15");
-      return;
-   }
-   const bool prerast = hk_apple9_needs_prerast(cmd, draw);
+   const struct agx_apple9_render_stage *fragment = pass->fragment;
    const enum mesa_prim prim = hk_rast_prim(cmd);
-   struct hk_shader *vs = hk_bound_hw_vs(gfx);
-   struct hk_shader *fs =
+   const struct hk_shader *vs = hk_bound_hw_vs(gfx);
+   const struct hk_shader *fs =
       gfx->shaders[MESA_SHADER_FRAGMENT] && !dyn->rs.rasterizer_discard_enable
          ? hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
          : NULL;
-
-   /* Nothing of it is visible: queries are refused where they begin. */
-   const bool stores = vertex_stages_store(gfx);
-   if (dyn->rs.rasterizer_discard_enable && !cmd->state.gfx.xfb_enabled &&
-       !stores &&
-       gfx->occlusion.mode == AGX_VISIBILITY_MODE_NONE)
-      return;
-
-   const char *reason = unsupported_state(cmd, &draw);
-   if (reason) {
-      unsupported(cmd, "%s: not supported on G15 yet", reason);
-      return;
-   }
-
-   /* No primitive, and the vertex shader has no side effects. */
-   const enum agx_object_type object = object_type(prim);
-   if (!agx_is_indirect(draw.b) && !stores && !prerast &&
-       draw.b.count[0] < (object == AGX_OBJECT_TYPE_TRIANGLE ? 3
-                          : object == AGX_OBJECT_TYPE_LINE   ? 2
-                                                             : 1))
-      return;
-
-   struct vertex_key vs_key;
-   struct stage_textures vs_textures = {0}, fs_textures = {0};
-   struct fragment_key fs_key;
-   memset(&fs_key, 0, sizeof(fs_key));
-   reason = fill_vertex_key(cmd, vs, fs, &vs_key);
-   if (!reason)
-      reason = read_descriptors(&gfx->descriptors, vs, &vs_textures, vs_key.samplers);
-   if (!reason && fs)
-      reason = read_descriptors(&gfx->descriptors, fs, &fs_textures, fs_key.samplers);
-   if (!reason && prerast) {
-      /* This writes to the root table. */
-      struct agx_apple9_vertex_layout layout = {0};
-      reason = fill_vertex_layout(cmd, hk_bound_sw_vs(gfx), &layout);
-   }
-   if (reason) {
-      unsupported(cmd, "%s: not supported on G15 yet", reason);
-      return;
-   }
-   const struct agx_apple9_render_stage *vertex, *fragment = NULL;
-   bool never = false;
-   struct hk_apple9_variant *v = NULL;
-   VkResult result = get_variant(dev, vs, &vs_key, NULL, NULL, &v);
-   if (result == VK_SUCCESS) {
-      vertex = &v->stage;
-      fs_key.varyings = vertex->varyings;
-      fs_key.late_zs = fs && reads_written_zs(gfx, dyn, &fs_textures);
-      fs_key.own_z = own_z(gfx, dyn, fs);
-      never = fs_key.own_z && never_passes(gfx, dyn);
-      fs_key.nr_targets = MAX2(gfx->render.color_att_count, 1);
-      for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt)
-         fill_blend(dyn, &fs_key.blend[rt], rt, target_format(gfx, rt),
-                    gfx->render.tilebuffer.nr_samples);
-      for (unsigned rt = 0; never && rt < fs_key.nr_targets; ++rt)
-         fs_key.blend[rt].colormask = 0;
-      if (fs) {
-         result = get_variant(dev, fs, NULL, &fs_key, NULL, &v);
-         fragment = v ? &v->stage : NULL;
-      } else {
-         /* A tile program without targets is an empty shader. */
-         struct agx_apple9_tile_key empty;
-         memset(&empty, 0, sizeof(empty));
-         empty.samples = gfx->render.tilebuffer.nr_samples;
-         empty.count = fs_key.nr_targets;
-         for (unsigned rt = 0; rt < empty.count; ++rt)
-            empty.formats[rt] = fs_key.blend[rt].format;
-         result = get_internal(dev, PROGRAM_TILE_FS, &empty, &vertex->varyings,
-                               &fragment);
-      }
-   }
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      return;
-   }
-
-   struct agx_apple9_render_pipeline pipeline;
-   if (!agx_apple9_link_render_pipeline(&pipeline, *vertex, *fragment)) {
-      unsupported(cmd, "Apple9 shaders do not link");
-      return;
-   }
-
-   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
-   if (!cs) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-
-   if (desc->push_dirty)
-      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
-   if (desc->root_dirty || !gfx->root) {
-      gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
-      desc->root_dirty = false;
-   }
-
-   if (prerast) {
-      cmd->apple9_api_draw = draw;
-      cmd->apple9_draw_id = draw_id;
-      draw = hk_apple9_launch_prerast(cmd, draw);
-      if (!agx_is_indirect(draw.b) && (!draw.b.count[0] || !draw.b.count[1]))
-         return;
-      if (vk_command_buffer_get_record_result(&cmd->vk) != VK_SUCCESS)
-         return;
-      /* The compute shaders had all other side effects. Transform feedback is
-       * written by the hardware vertex shader. */
-      if (dyn->rs.rasterizer_discard_enable && !vs->info.writes_memory)
-         return;
-   }
    const bool indirect = agx_is_indirect(draw.b);
 
    cs->apple9_writes_memory |=
-      vs->info.writes_memory || (fs && fs->info.writes_memory);
+      vs->info.writes_memory || (fs && fs->info.writes_memory) ||
+      pass->key.query;
 
    struct agx_apple9_uniform_draw record;
+   struct agx_apple9_render_pipeline pipeline = pass->pipeline;
    pipeline.viewports =
       set_viewport(cmd, cs, vertex->varyings.mask[VARYING_SLOT_VIEWPORT],
                    &record);
@@ -2028,8 +2074,23 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
     * pixel. */
    record.reads_tile = fragment->reads_tile;
    /* It must not remove fragments whose shader stores, either. */
-   record.reads_tile |= fs && fs->info.writes_memory;
-   if (never) {
+   record.reads_tile |= (fs && fs->info.writes_memory) || pass->key.query;
+   if (pass->query_only) {
+      /* The draw after this one writes depth and stencil. */
+      for (unsigned face = 0; face < 2; ++face) {
+         struct agx_fragment_stencil_packed packed;
+         memcpy(&packed, &record.stencil[face], sizeof(packed));
+         agx_unpack(NULL, &packed, FRAGMENT_STENCIL, stencil);
+         stencil.depth_pass = stencil.depth_fail = stencil.stencil_fail =
+            AGX_STENCIL_OP_KEEP;
+         agx_pack(&packed, FRAGMENT_STENCIL, cfg) {
+            cfg = stencil;
+         }
+         memcpy(&record.stencil[face], &packed, sizeof(packed));
+         record.depth_face[face] |= 1u << 21;
+      }
+   }
+   if (pass->never) {
       /* The hardware drops these draws, whatever the shader does. Let all
        * pass instead, without an effect but that of a failed depth test. */
       for (unsigned face = 0; face < 2; ++face) {
@@ -2045,26 +2106,26 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
          record.depth_face[face] |= VK_COMPARE_OP_ALWAYS << 24 | 1u << 21;
       }
    }
-   for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt) {
-      if (fs_key.blend[rt].format != PIPE_FORMAT_NONE)
-         record.reads_tile |= fs_key.blend[rt].colormask != 0xf ||
+   for (unsigned rt = 0; rt < pass->key.nr_targets; ++rt) {
+      if (pass->key.blend[rt].format != PIPE_FORMAT_NONE)
+         record.reads_tile |= pass->key.blend[rt].colormask != 0xf ||
                               !fs || !(fs->info.fs_colors & BITFIELD_BIT(rt));
    }
    record.uses_discard = fragment->uses_discard;
    record.writes_depth = fragment->writes_depth;
    record.disable_tri_merging = fragment->disable_tri_merging;
 
-   if (!bind_buffers(cmd, &draw, draw_id, vertex, &vs_textures, 0, &record) ||
-       !bind_buffers(cmd, &draw, draw_id, fragment, &fs_textures, 1, &record))
+   if (!bind_buffers(cmd, &draw, draw_id, vertex, vs_textures, 0, &record) ||
+       !bind_buffers(cmd, &draw, draw_id, fragment, fs_textures, 1, &record))
       return;
-   bind_textures(cmd, vertex, &vs_textures, 0, &record.texture_table[0],
+   bind_textures(cmd, vertex, vs_textures, 0, &record.texture_table[0],
                  &record.sampler_table[0]);
-   bind_textures(cmd, fragment, &fs_textures, 1, &record.texture_table[1],
+   bind_textures(cmd, fragment, fs_textures, 1, &record.texture_table[1],
                  &record.sampler_table[1]);
 
    pipeline.samples = gfx->render.tilebuffer.nr_samples;
    /* sRGB targets are converted in the shader. */
-   for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt) {
+   for (unsigned rt = 0; rt < pass->key.nr_targets; ++rt) {
       const struct hk_image_view *view = gfx->render.color_att[rt].iview;
       pipeline.color_formats[rt] = tile_format(target_format(gfx, rt));
       if (view)
@@ -2158,6 +2219,192 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    /* An unknown number: as for a large draw. */
    if (indirect)
       cs->apple9_prims += dev->dev.g15_long_list_prims + 1;
+}
+
+void
+hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
+               struct agx_draw draw)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+
+   if (!gfx->shaders[MESA_SHADER_VERTEX]) {
+      unsupported(cmd, "pipeline without a vertex shader on G15");
+      return;
+   }
+   const bool prerast = hk_apple9_needs_prerast(cmd, draw);
+   const enum mesa_prim prim = hk_rast_prim(cmd);
+   struct hk_shader *vs = hk_bound_hw_vs(gfx);
+   struct hk_shader *fs =
+      gfx->shaders[MESA_SHADER_FRAGMENT] && !dyn->rs.rasterizer_discard_enable
+         ? hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+         : NULL;
+
+   /* Nothing of it is visible: queries are refused where they begin. */
+   const bool stores = vertex_stages_store(gfx);
+   if (dyn->rs.rasterizer_discard_enable && !cmd->state.gfx.xfb_enabled &&
+       !stores)
+      return;
+
+   const char *reason = unsupported_state(cmd, &draw);
+   if (reason) {
+      unsupported(cmd, "%s: not supported on G15 yet", reason);
+      return;
+   }
+
+   /* No primitive, and the vertex shader has no side effects. */
+   const enum agx_object_type object = object_type(prim);
+   if (!agx_is_indirect(draw.b) && !stores && !prerast &&
+       draw.b.count[0] < (object == AGX_OBJECT_TYPE_TRIANGLE ? 3
+                          : object == AGX_OBJECT_TYPE_LINE   ? 2
+                                                             : 1))
+      return;
+
+   struct vertex_key vs_key;
+   struct stage_textures vs_textures = {0}, fs_textures = {0};
+   /* A draw for an occlusion query may come before the one of the application,
+    * see count_samples(). */
+   struct draw_pass passes[2];
+   unsigned nr_passes = 0;
+   struct fragment_key fs_key;
+   memset(&fs_key, 0, sizeof(fs_key));
+   reason = fill_vertex_key(cmd, vs, fs, &vs_key);
+   if (!reason)
+      reason = read_descriptors(&gfx->descriptors, vs, &vs_textures, vs_key.samplers);
+   if (!reason && fs)
+      reason = read_descriptors(&gfx->descriptors, fs, &fs_textures, fs_key.samplers);
+   if (!reason && prerast) {
+      /* This writes to the root table. */
+      struct agx_apple9_vertex_layout layout = {0};
+      reason = fill_vertex_layout(cmd, hk_bound_sw_vs(gfx), &layout);
+   }
+   if (reason) {
+      unsupported(cmd, "%s: not supported on G15 yet", reason);
+      return;
+   }
+   const struct agx_apple9_render_stage *vertex;
+   struct hk_apple9_variant *v = NULL;
+   VkResult result = get_variant(dev, vs, &vs_key, NULL, NULL, &v);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   vertex = &v->stage;
+   fs_key.varyings = vertex->varyings;
+   fs_key.nr_targets = MAX2(gfx->render.color_att_count, 1);
+   for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt)
+      fill_blend(dyn, &fs_key.blend[rt], rt, target_format(gfx, rt),
+                 gfx->render.tilebuffer.nr_samples);
+
+   const enum agx_visibility_mode query =
+      dyn->rs.rasterizer_discard_enable ? AGX_VISIBILITY_MODE_NONE
+                                        : gfx->occlusion.mode;
+   bool split = false;
+   if (query) {
+      split = fs_key.blend[0].disabled_samples ||
+              fs_key.blend[0].alpha_to_coverage ||
+              (fs && (fs->info.fs_kills || fs->info.writes_memory));
+      if (fs && fs->info.fs_writes_zs) {
+         unsupported(cmd, "occlusion query of a shader that writes depth or "
+                          "stencil: not supported on G15 yet");
+         return;
+      }
+      if (split && !prerast && vs->info.writes_memory) {
+         unsupported(cmd, "occlusion query of a vertex shader that stores and "
+                          "a fragment shader that discards: not supported on "
+                          "G15 yet");
+         return;
+      }
+   }
+   if (split) {
+      struct draw_pass *pass = &passes[nr_passes++];
+      memset(pass, 0, sizeof(*pass));
+      pass->key = fs_key;
+      pass->query_only = true;
+      for (unsigned rt = 0; rt < fs_key.nr_targets; ++rt) {
+         pass->key.blend[rt].colormask = 0;
+         pass->key.blend[rt].disabled_samples = 0;
+      }
+      pass->key.query = query;
+      pass->key.query_only = true;
+      pass->key.query_samples = dyn->ms.sample_mask;
+   }
+   {
+      struct draw_pass *pass = &passes[nr_passes++];
+      memset(pass, 0, sizeof(*pass));
+      pass->key = fs_key;
+      pass->key.late_zs = fs && reads_written_zs(gfx, dyn, &fs_textures);
+      pass->key.own_z = own_z(gfx, dyn, fs);
+      pass->never = pass->key.own_z && never_passes(gfx, dyn);
+      for (unsigned rt = 0; pass->never && rt < fs_key.nr_targets; ++rt)
+         pass->key.blend[rt].colormask = 0;
+      if (query && !split) {
+         pass->key.query = query;
+         pass->key.query_samples = 0xff;
+      }
+   }
+   for (unsigned i = 0; i < nr_passes; ++i) {
+      struct draw_pass *pass = &passes[i];
+      if (fs) {
+         result = get_variant(dev, fs, NULL, &pass->key, NULL, &v);
+         pass->fragment = v ? &v->stage : NULL;
+      } else if (pass->key.query) {
+         result = get_internal(dev, PROGRAM_QUERY_FS, NULL, NULL, &pass->key,
+                               &pass->fragment);
+      } else {
+         /* A tile program without targets is an empty shader. */
+         struct agx_apple9_tile_key empty;
+         memset(&empty, 0, sizeof(empty));
+         empty.samples = gfx->render.tilebuffer.nr_samples;
+         empty.count = fs_key.nr_targets;
+         for (unsigned rt = 0; rt < empty.count; ++rt)
+            empty.formats[rt] = fs_key.blend[rt].format;
+         result = get_internal(dev, PROGRAM_TILE_FS, &empty, &vertex->varyings,
+                               NULL, &pass->fragment);
+      }
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+      if (!agx_apple9_link_render_pipeline(&pass->pipeline, *vertex,
+                                           *pass->fragment)) {
+         unsupported(cmd, "Apple9 shaders do not link");
+         return;
+      }
+   }
+
+   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+   if (!cs) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   if (desc->push_dirty)
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+   if (desc->root_dirty || !gfx->root) {
+      gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      desc->root_dirty = false;
+   }
+
+   if (prerast) {
+      cmd->apple9_api_draw = draw;
+      cmd->apple9_draw_id = draw_id;
+      draw = hk_apple9_launch_prerast(cmd, draw);
+      if (!agx_is_indirect(draw.b) && (!draw.b.count[0] || !draw.b.count[1]))
+         return;
+      if (vk_command_buffer_get_record_result(&cmd->vk) != VK_SUCCESS)
+         return;
+      /* The compute shaders had all other side effects. Transform feedback is
+       * written by the hardware vertex shader. */
+      if (dyn->rs.rasterizer_discard_enable && !vs->info.writes_memory)
+         return;
+   }
+   for (unsigned i = 0; i < nr_passes; ++i)
+      emit_draw(cmd, cs, draw_id, draw, prerast, vertex, &vs_textures,
+                &fs_textures, &passes[i]);
 }
 
 /*

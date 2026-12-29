@@ -148,6 +148,8 @@ struct hk_shader_info {
    uint8_t fs_colors; /* mask of written colour outputs */
    bool writes_memory; /* vertex and fragment shaders (Apple9) */
    bool fs_early_tests;
+   /* It removes samples; it writes their depth or stencil */
+   bool fs_kills, fs_writes_zs;
 
    struct hk_apple9_bindings bindings;
 
