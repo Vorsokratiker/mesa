@@ -553,8 +553,7 @@ target_view(const struct hk_image_view *view, unsigned plane, unsigned width,
    const struct vk_image *image = view->vk.image;
    const struct ail_layout *layout = &view_image(view)->planes[plane].layout;
    const unsigned level = view->vk.base_mip_level;
-   return image->image_type == VK_IMAGE_TYPE_2D &&
-          image->samples == 1 && view->vk.layer_count == 1 &&
+   return image->samples == 1 && view->vk.layer_count == 1 &&
           !layout->compressed &&
           (layout->tiling == AIL_TILING_GPU ||
            (image->mip_levels == 1 && image->array_layers == 1)) &&
@@ -726,15 +725,9 @@ hk_apple9_begin_rendering(struct hk_cmd_buffer *cmd,
       unsupported(cmd, "stencil buffer cannot be used on G15 yet");
       return false;
    }
-   if (incomplete &&
-       (clear_mask ||
-        (z && info->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ||
-        (stencil &&
-         info->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR))) {
-      unsupported(cmd, "clearing a part of the target is not supported on G15 "
-                       "yet");
-      return false;
-   }
+   /* The caller clears a part of the targets with a draw. */
+   if (incomplete)
+      clear_mask = 0;
 
    const uint64_t params = hk_pool_upload(cmd, &constants, sizeof(constants), 64);
    struct hk_render_registers *cr = &render->cr;
@@ -775,7 +768,8 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
       return "pipeline without a vertex shader";
    if (dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
-       dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN)
+       dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
+       dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA)
       return "primitive topology";
    /* The first vertex of each triangle of a fan differs from Vulkan's. */
    if (dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
@@ -1319,7 +1313,10 @@ hk_apple9_draw(struct hk_cmd_buffer *cmd, unsigned draw_id,
    }
    pipeline.flatshade_first = true;
    pipeline.primitive =
-      dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+      /* The runtime gives rectangles as two triangles. */
+      dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+            dyn->ia.primitive_topology ==
+               VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA
          ? AGX_PRIMITIVE_TRIANGLES
       : dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
          ? AGX_PRIMITIVE_TRIANGLE_STRIP

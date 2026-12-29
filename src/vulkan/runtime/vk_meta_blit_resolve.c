@@ -524,6 +524,24 @@ do_blit(struct vk_command_buffer *cmd,
    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
    VkResult result;
 
+   if (meta->use_single_layer_blits &&
+       (dst_layer_count > 1 || dst_rect->layer > 0)) {
+      struct vk_meta_rect rect = *dst_rect;
+      rect.layer = 0;
+      for (uint32_t i = 0; i < dst_layer_count; ++i) {
+         const uint32_t layer = dst_rect->layer + i;
+         VkImageSubresourceLayers subres = dst_subres;
+         subres.baseArrayLayer += layer;
+         subres.layerCount = 1;
+         struct vk_meta_blit_push_data layer_push = *push;
+         layer_push.z_off += layer * push->z_scale;
+         do_blit(cmd, meta, src_image, src_format, src_image_layout, src_subres,
+                 dst_image, dst_format, dst_image_layout, subres, sampler, key,
+                 &layer_push, &rect, 1);
+      }
+      return;
+   }
+
    VkPipelineLayout pipeline_layout;
    result = get_blit_pipeline_layout(device, meta, &pipeline_layout);
    if (unlikely(result != VK_SUCCESS)) {
@@ -629,7 +647,11 @@ do_blit(struct vk_command_buffer *cmd,
          .pNext = &dst_view_usage,
          .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
          .image = vk_image_to_handle(dst_image),
-         .viewType = vk_image_sampled_view_type(dst_image),
+         .viewType = !meta->use_single_layer_blits
+                        ? vk_image_sampled_view_type(dst_image)
+                     : dst_image->image_type == VK_IMAGE_TYPE_1D
+                        ? VK_IMAGE_VIEW_TYPE_1D
+                        : VK_IMAGE_VIEW_TYPE_2D,
          .format = dst_format,
          .subresourceRange = {
             .aspectMask = dst_subres.aspectMask,

@@ -53,7 +53,7 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    if (p_format == PIPE_FORMAT_NONE)
       return 0;
 
-   /* Proven as render targets so far. TODO: blits */
+   /* Proven on the GPU, by the OpenGL driver or here. */
    if (hk_is_apple9(&pdev->dev)) {
       if ((p_format == PIPE_FORMAT_Z32_FLOAT ||
            p_format == PIPE_FORMAT_Z16_UNORM ||
@@ -72,6 +72,7 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
          return 0;
 
       VkFormatFeatureFlags2 features = VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                                       VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
                                        VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
                                        VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
       const struct util_format_channel_description *channel =
@@ -82,7 +83,8 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
       if (hk_apple9_is_target_format(p_format,
                                      tiling == VK_IMAGE_TILING_LINEAR))
          features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
-                     VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
+                     VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |
+                     VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
       return features;
    }
 
@@ -950,7 +952,9 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
        */
       struct ail_layout *layout = &image->planes[plane].layout;
       if (hk_is_apple9(&dev->dev) && layout->tiling != AIL_TILING_LINEAR &&
-          (image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+          (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              /* blits */
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT))) {
          uint64_t need = layout->level_offsets_B[0] +
                          agx_g15_graphics_target_stride(layout->width_px) *
                             (uint64_t)layout->height_px;
