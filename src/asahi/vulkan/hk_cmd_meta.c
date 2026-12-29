@@ -670,7 +670,7 @@ hk_buffer_surface(uint64_t address, const VkBufferImageCopy2 *region,
 static void
 hk_copy_surface(struct hk_cmd_buffer *cmd, struct hk_surface dst,
                 struct hk_surface src, enum pipe_format format,
-                VkExtent3D extent, unsigned layers)
+                unsigned samples, VkExtent3D extent, unsigned layers)
 {
    struct agx_grid grid =
       agx_3d(util_format_get_nblocksx(format, extent.width),
@@ -682,19 +682,19 @@ hk_copy_surface(struct hk_cmd_buffer *cmd, struct hk_surface dst,
                        dst.tile_h_log2, dst.x, dst.y, src.address,
                        src.layer_stride_B, src.pitch, src.tile_w_log2,
                        src.tile_h_log2, src.x, src.y,
-                       util_logbase2(util_format_get_blocksize(format)));
+                       util_logbase2(util_format_get_blocksize(format) * samples));
 }
 
 static bool
 hk_apple9_can_copy(struct hk_cmd_buffer *cmd, const struct hk_image *image)
 {
-   if (image->vk.samples == 1 && !image->planes[0].layout.compressed)
+   if (!image->planes[0].layout.compressed)
       return true;
 
    vk_command_buffer_set_error(
       &cmd->vk,
       vk_errorf(hk_cmd_buffer_device(cmd), VK_ERROR_FEATURE_NOT_PRESENT,
-                "copies of multisampled images are not supported on G15 yet"));
+                "copies of compressed layouts are not supported on G15"));
    return false;
 }
 
@@ -720,7 +720,7 @@ hk_apple9_copy_buffer_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
       struct hk_surface img = hk_image_surface(image, &region->imageSubresource,
                                                region->imageOffset);
 
-      hk_copy_surface(cmd, to_image ? img : buf, to_image ? buf : img, format,
+      hk_copy_surface(cmd, to_image ? img : buf, to_image ? buf : img, format, 1,
                       region->imageExtent,
                       vk_image_subresource_layer_count(
                          &image->vk, &region->imageSubresource));
@@ -753,7 +753,7 @@ hk_apple9_copy_image(struct hk_cmd_buffer *cmd, const VkCopyImageInfo2 *info)
                .layout.format;
          hk_copy_surface(cmd, hk_image_surface(dst, &to, region->dstOffset),
                          hk_image_surface(src, &from, region->srcOffset),
-                         format, region->extent,
+                         format, src->vk.samples, region->extent,
                          vk_image_subresource_layer_count(&src->vk, &from));
       }
    }

@@ -38,7 +38,8 @@ libagx_fill_uint4(global uint4 *address, uint layer_stride_uint4, uint a,
 /* Copy texels between two surfaces, each a buffer or linear image, or a level
  * of an uncompressed tiled image. Coordinates count blocks. A tiled surface has
  * tiles of (1 << tile_w_log2) x (1 << tile_h_log2) blocks in rows of `pitch`
- * tiles; a linear one has rows of `pitch` bytes and tile_w_log2 = ~0.
+ * tiles; a linear one has rows of `pitch` bytes and tile_w_log2 = ~0. The
+ * samples of a multisampled texel are one block.
  */
 static uint
 surface_spread_bits(uint x)
@@ -75,26 +76,28 @@ libagx_copy_surface(uint64_t dst, uint64_t dst_layer_stride_B, uint dst_pitch,
                     uint dst_tile_w_log2, uint dst_tile_h_log2, uint dst_x,
                     uint dst_y, uint64_t src, uint64_t src_layer_stride_B,
                     uint src_pitch, uint src_tile_w_log2, uint src_tile_h_log2,
-                    uint src_x, uint src_y, uint blocksize_log2__5)
+                    uint src_x, uint src_y, uint blocksize_log2__7)
 {
    uint3 id = (uint3)(cl_global_id.x, cl_global_id.y, cl_global_id.z);
    uint64_t d = surface_block_B(dst, dst_layer_stride_B, dst_pitch,
                                 dst_tile_w_log2, dst_tile_h_log2,
                                 id + (uint3)(dst_x, dst_y, 0),
-                                blocksize_log2__5);
+                                blocksize_log2__7);
    uint64_t s = surface_block_B(src, src_layer_stride_B, src_pitch,
                                 src_tile_w_log2, src_tile_h_log2,
                                 id + (uint3)(src_x, src_y, 0),
-                                blocksize_log2__5);
+                                blocksize_log2__7);
 
-   if (blocksize_log2__5 == 0)
+   if (blocksize_log2__7 == 0)
       *(global uchar *)d = *(global uchar *)s;
-   else if (blocksize_log2__5 == 1)
+   else if (blocksize_log2__7 == 1)
       *(global ushort *)d = *(global ushort *)s;
-   else if (blocksize_log2__5 == 2)
+   else if (blocksize_log2__7 == 2)
       *(global uint *)d = *(global uint *)s;
-   else if (blocksize_log2__5 == 3)
+   else if (blocksize_log2__7 == 3)
       *(global uint2 *)d = *(global uint2 *)s;
-   else
-      *(global uint4 *)d = *(global uint4 *)s;
+   else {
+      for (uint i = 0; i < (1u << (blocksize_log2__7 - 4)); ++i)
+         ((global uint4 *)d)[i] = ((global uint4 *)s)[i];
+   }
 }
