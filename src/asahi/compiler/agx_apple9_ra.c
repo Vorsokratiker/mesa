@@ -1074,10 +1074,20 @@ apple9_retire(struct agx_apple9_vir_program *out,
       return true;
    const struct agx_apple9_vir_instr *producer = &pending[slot].producer;
    unsigned reg = producer->dest;
-   if (producer->op == AGX_APPLE9_VIR_SPILL_STORE ||
-       apple9_scalar_publication(producer)) {
+   if (producer->op == AGX_APPLE9_VIR_SPILL_STORE) {
+      /* The store may not have read its operand yet, so nothing may write
+       * that register before the wait. The value is not used again. */
+      reg = producer->src[0];
+   } else if (apple9_scalar_publication(producer)) {
       /* Publications have no GPR result to materialize. Wait using the
-       * reserved scratch operand while retaining the publication itself. */
+       * reserved scratch operand while retaining the publication itself.
+       * A pending spill store still reads that register. */
+      for (unsigned other = 1; other <= 6; ++other) {
+         if (pending[other].active &&
+             pending[other].producer.op == AGX_APPLE9_VIR_SPILL_STORE &&
+             !apple9_retire(out, pending, other))
+            return false;
+      }
       reg = WAIT_REG;
       if (!apple9_physical_immediate(out, reg, 0))
          return false;
@@ -1514,7 +1524,18 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
       goto cleanup;
    unsigned spill_bytes = ALIGN_POT(ra.ctx->scratch_size_B, 16);
    out.private_size = program->private_size;
-   out.scratch_size = spill_bytes + ALIGN_POT(out.private_size, 16);
+   /* The hardware puts the results of returning atomics into the first word of
+    * the frame on their way to the register. Nothing else may live there. */
+   unsigned atomic_bytes = 0;
+   if (spill_bytes || out.private_size) {
+      for (unsigned i = 0; i < out.instruction_count; ++i) {
+         if (out.instructions[i]->op == AGX_APPLE9_VIR_DEVICE_ATOMIC &&
+             !out.instructions[i]->atomic_discard)
+            atomic_bytes = 16;
+      }
+   }
+   out.scratch_size =
+      atomic_bytes + spill_bytes + ALIGN_POT(out.private_size, 16);
    out.spill_slots = spill_bytes / 4;
    if (out.scratch_size > AGX_APPLE9_MAX_SCRATCH_BYTES) {
       *reason = "Apple9 private arrays and spills exceed the scratch frame";
@@ -1526,7 +1547,10 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
       struct agx_apple9_vir_instr *ins = out.instructions[i];
       if (ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
           ins->op == AGX_APPLE9_VIR_PRIVATE_STORE)
-         ins->immediate += spill_bytes / 4;
+         ins->immediate += (atomic_bytes + spill_bytes) / 4;
+      else if (ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
+               ins->op == AGX_APPLE9_VIR_SPILL_STORE)
+         ins->immediate += atomic_bytes / 4;
    }
    unsigned reserved = ra.ctx->has_spill_pcopy_reserved ? 4 : 2;
    for (unsigned r = 0; r < reserved; ++r)
