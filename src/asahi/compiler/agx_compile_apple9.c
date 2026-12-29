@@ -9019,6 +9019,12 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    /* Legacy gl_FragColor broadcasts to each enabled draw buffer. */
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       nir_lower_fragcolor(nir, nr_targets);
+   /* If the outputs are intrinsics already, their variables may still be there.
+    * Below, those would become a second store of an undefined value, of which
+    * the depth conversion makes a defined one.
+    */
+   if (nir->info.stage == MESA_SHADER_VERTEX && nir->info.io_lowered)
+      nir_remove_dead_variables(nir, nir_var_shader_out, NULL);
    /* Move varying arrays into local storage before flattening the interface.
     * Hardware slots remain static while shader-selected array elements are
     * handled by the same SSA lowering as local arrays. */
