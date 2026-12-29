@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: MIT
 
 libasahi_lib_files = files(
+  'agx_apple9_descriptor.c',
   'agx_bo.c',
   'agx_border.c',
   'agx_device.c',
@@ -72,6 +73,7 @@ if with_tests
     executable(
       'libasahi_tests',
       files(
+        'tests/test-apple9-descriptor.cpp',
         'tests/test-packing.cpp',
         'tests/test-tilebuffer.cpp',
       ),

@@ -14,6 +14,7 @@
 #include <string.h>
 #include "util/format/u_formats.h"
 
+#include "asahi/lib/agx_apple9_descriptor.h"
 #include "asahi/lib/agx_apple9_layout.h"
 #include "asahi/compiler/agx_apple9_profile.h"
 #include "asahi/compiler/agx_compile.h"
@@ -23,13 +24,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Direct resource table slot size; sampler payloads occupy only eight bytes. */
-#define AGX_APPLE9_TEXTURE_TABLE_STRIDE 32
-#define AGX_APPLE9_SAMPLER_TABLE_STRIDE 32
-
-/* Linear sampled textures encode (row_bytes / 16) - 1 in 16 bits. */
-#define AGX_APPLE9_MAX_LINEAR_STRIDE (1u << 20)
 
 bool agx_apple9_texture_format_supported(enum pipe_format format);
 
@@ -446,12 +440,6 @@ bool agx_apple9_emit_indirect_dispatch(
 
 void agx_apple9_pack_r32f_texture(void *out, uint64_t address, uint32_t width,
                                   uint32_t height, uint32_t stride_B);
-
-bool agx_apple9_sampler_wrap_supported(unsigned wrap);
-void agx_apple9_pack_sampler(void *out, bool min_linear, bool mag_linear,
-                              unsigned mip_filter, float min_lod, float max_lod,
-                         unsigned wrap_s, unsigned wrap_t, unsigned max_anisotropy);
-void agx_apple9_pack_nearest_sampler(void *out);
 
 /*
  * Apple9 command and shader ABIs are intentionally kept outside the older

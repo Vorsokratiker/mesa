@@ -8,7 +8,6 @@
 #include "asahi/lib/agx_g15_graphics.h"
 #include "asahi/compiler/agx_apple9_ir.h"
 #include "asahi/lib/pool.h"
-#include "pipe/p_defines.h"
 #include "agx_apple9_launch.h"
 #include "asahi/lib/agx_g15_compute.h"
 
@@ -637,55 +636,6 @@ agx_apple9_texture_format_supported(enum pipe_format format)
    default:
       return false;
    }
-}
-
-bool
-agx_apple9_sampler_wrap_supported(unsigned wrap)
-{
-   return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE || wrap == PIPE_TEX_WRAP_REPEAT ||
-          wrap == PIPE_TEX_WRAP_MIRROR_REPEAT || wrap == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-          wrap == PIPE_TEX_WRAP_CLAMP;
-}
-
-static unsigned
-apple9_sampler_address(unsigned wrap)
-{
-   /* EXP-M4-08: native descriptor address codes, independently captured for
-    * each axis. Wrapping in hardware preserves filtering across seams. */
-   switch (wrap) {
-   case PIPE_TEX_WRAP_CLAMP_TO_EDGE: return 0;
-   case PIPE_TEX_WRAP_REPEAT: return 1;
-   case PIPE_TEX_WRAP_MIRROR_REPEAT: return 2;
-   case PIPE_TEX_WRAP_CLAMP_TO_BORDER: return 3;
-   case PIPE_TEX_WRAP_CLAMP: return 4;
-   default: UNREACHABLE("unsupported Apple9 sampler address mode");
-   }
-}
-
-void
-agx_apple9_pack_sampler(void *out, bool min_linear, bool mag_linear,
-                         unsigned mip_filter, float min_lod, float max_lod,
-                         unsigned wrap_s, unsigned wrap_t, unsigned max_anisotropy)
-{
-   assert(mip_filter <= 2);
-   unsigned anisotropy = util_logbase2(util_next_power_of_two(
-      CLAMP(max_anisotropy, 1, 16)));
-   max_lod = CLAMP(max_lod, 0.0f, 14.0f);
-   min_lod = CLAMP(min_lod, 0.0f, max_lod);
-   const uint32_t words[2] = {
-      (uint32_t)roundf(min_lod * 64) | ((uint32_t)roundf(max_lod * 8) << 13) |
-      (anisotropy << 20) | (mag_linear << 23) | (min_linear << 25) | (mip_filter << 27) |
-      (apple9_sampler_address(wrap_s) << 29),
-      apple9_sampler_address(wrap_t) | (1u << 7) | (7u << 8),
-   };
-   memcpy(out, words, sizeof(words));
-}
-
-void
-agx_apple9_pack_nearest_sampler(void *out)
-{
-   agx_apple9_pack_sampler(out, false, false, 0, 0, 14,
-                            PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 1);
 }
 
 /* The default coefficient table occupies the end of the graphics resource
