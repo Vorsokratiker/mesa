@@ -275,9 +275,10 @@ struct agx_apple9_texture_mapping {
 
 #define AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY (1 << 0)
 #define AGX_APPLE9_TEXTURE_LOD_QUERY (1 << 1)
-/* A gather of tex->component, and one whose packed word has an offset. */
+/* A gather of tex->component, and an offset in the packed word of a gather or
+ * sample. */
 #define AGX_APPLE9_TEXTURE_GATHER (1 << 2)
-#define AGX_APPLE9_TEXTURE_GATHER_OFFSET (1 << 3)
+#define AGX_APPLE9_TEXTURE_OFFSET_WORD (1 << 3)
 /* A constant texel offset, four signed bits each for X, Y and Z. */
 #define AGX_APPLE9_TEXTURE_OFFSET_SHIFT 8
 

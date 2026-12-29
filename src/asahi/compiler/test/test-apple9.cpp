@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <string>
 #include "agx_apple9_ir.h"
 #include "agx_apple9_machine.h"
 #include "agx_compile_apple9.h"
@@ -8138,11 +8139,57 @@ TEST(Apple9Compiler, TextureOffsetsAreNativeOrFetchedPerMip)
       agx_shader_part compiled = {};
       ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason)) << (reason ?: "");
       EXPECT_EQ(compiled.info.apple9_texture_mask, 1u << 7);
-      /* A constant offset is part of the sample instruction. */
-      EXPECT_EQ(compiled.info.apple9_sampler_mask, constant ? 1u << 5 : 0u);
-      EXPECT_EQ(compiled.info.apple9_uses_texel_fetch, !constant);
+      /* Constant offsets are part of the sample instruction, others of its
+       * operands. Only for 3D textures is it not known how. */
+      const bool native = constant || kind != 2;
+      EXPECT_EQ(compiled.info.apple9_sampler_mask, native ? 1u << 5 : 0u);
+      EXPECT_EQ(compiled.info.apple9_uses_texel_fetch, !native);
       free(compiled.binary);
       ralloc_free(b.shader);
+   }
+}
+
+/* Forms that ran on a T8122, against Aurora's encoder. */
+TEST(Apple9Compiler, TextureHandlesAreRegisterPairs)
+{
+   const struct {
+      uint8_t handles, dest, reg[2];
+      const char *bytes;
+   } cases[] = {
+      {1, 4, {2}, "25a00cb8b0008024000280000100002000000000"},
+      {2, 4, {2}, "25800cb8b4008024000200010100800000000000"},
+      {3, 8, {4, 6}, "45c00cb8bc008024000280010100802000000000"},
+   };
+   for (const auto &c : cases) {
+      struct agx_apple9_vir_instr ins = {};
+      ins.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
+      ins.encoding = AGX_APPLE9_ENC_TEXTURE_LOD;
+      ins.texture_fetch = true;
+      ins.dest_components = 4;
+      ins.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ins.texture_handles = c.handles;
+      uint8_t phys[12] = {0, 1, 2, 3, c.dest};
+      ins.dest = 4;
+      for (unsigned i = 0; i < 4; ++i)
+         ins.src[i] = i;
+      ins.nr_srcs = 4;
+      for (unsigned h = 0; h < (c.handles == 3 ? 2u : 1u); ++h) {
+         for (unsigned i = 0; i < 2; ++i) {
+            phys[8 + 2 * h + i] = c.reg[h] + i;
+            ins.src[ins.nr_srcs++] = 8 + 2 * h + i;
+         }
+      }
+      struct agx_apple9_packed_instruction packed;
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason))
+         << (reason ?: "");
+      std::string hex;
+      for (unsigned i = 0; i < packed.length; ++i) {
+         char byte[3];
+         snprintf(byte, sizeof(byte), "%02x", packed.bytes[i]);
+         hex += byte;
+      }
+      EXPECT_EQ(hex, c.bytes);
    }
 }
 

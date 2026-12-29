@@ -184,6 +184,8 @@ translate_wrap(VkSamplerAddressMode mode)
       return PIPE_TEX_WRAP_MIRROR_REPEAT;
    case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
       return PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE:
+      return PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE;
    default:
       return PIPE_TEX_WRAP_CLAMP_TO_EDGE;
    }
@@ -218,8 +220,9 @@ init_apple9_sampler(struct hk_sampler *sampler,
       .unnormalized = info->unnormalizedCoordinates,
    };
 
-   if (uses_border(info) && is_border_color_custom(info->borderColor, false)) {
-      key->flags = AGX_APPLE9_CUSTOM_BORDER;
+   if (uses_border(info)) {
+      if (is_border_color_custom(info->borderColor, false))
+         key->flags = AGX_APPLE9_CUSTOM_BORDER;
       memcpy(key->border, &sampler->vk.border_color_value, sizeof(key->border));
    }
 

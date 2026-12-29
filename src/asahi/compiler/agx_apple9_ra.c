@@ -215,6 +215,8 @@ apple9_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
       return 2;
    if (ins->encoding == AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT && source == 1)
       return 2;
+   if (ins->texture_handles && source >= agx_apple9_first_handle(ins))
+      return 2;
    return 1;
 }
 
