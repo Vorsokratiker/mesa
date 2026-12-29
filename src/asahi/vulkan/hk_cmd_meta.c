@@ -605,6 +605,158 @@ build_image_copy_shader(const struct vk_meta_image_copy_key *key)
    return b->shader;
 }
 
+/* Copies on Apple9 address the texels of both sides in a compute kernel, so
+ * they need no image writes and work for every uncompressed layout.
+ */
+struct hk_surface {
+   uint64_t address, layer_stride_B;
+   uint32_t pitch, tile_w_log2, tile_h_log2, x, y;
+};
+
+static struct hk_surface
+hk_image_surface(const struct hk_image *image,
+                 const VkImageSubresourceLayers *subresource, VkOffset3D offset)
+{
+   const uint8_t plane =
+      hk_image_aspects_to_plane(image, subresource->aspectMask);
+   const struct ail_layout *layout = &image->planes[plane].layout;
+   const unsigned level = subresource->mipLevel;
+   const unsigned layer = image->vk.image_type == VK_IMAGE_TYPE_3D
+                             ? offset.z
+                             : subresource->baseArrayLayer;
+   struct hk_surface surface = {
+      .address = hk_image_base_address(image, plane) +
+                 (uint64_t)layer * layout->layer_stride_B +
+                 layout->level_offsets_B[level],
+      .layer_stride_B = layout->layer_stride_B,
+      .x = util_format_get_nblocksx(layout->format, offset.x),
+      .y = util_format_get_nblocksy(layout->format, offset.y),
+   };
+
+   if (layout->tiling == AIL_TILING_LINEAR) {
+      surface.pitch = ail_get_linear_stride_B(layout, level);
+      surface.tile_w_log2 = ~0u;
+   } else {
+      const struct ail_tile tile = layout->tilesize_el[level];
+      surface.pitch = DIV_ROUND_UP(layout->stride_el[level], tile.width_el);
+      surface.tile_w_log2 = util_logbase2(tile.width_el);
+      surface.tile_h_log2 = util_logbase2(tile.height_el);
+   }
+   return surface;
+}
+
+static struct hk_surface
+hk_buffer_surface(uint64_t address, const VkBufferImageCopy2 *region,
+                  enum pipe_format format)
+{
+   const uint32_t width =
+      region->bufferRowLength ?: region->imageExtent.width;
+   const uint32_t height =
+      region->bufferImageHeight ?: region->imageExtent.height;
+   const uint32_t row_B = util_format_get_stride(format, width);
+
+   return (struct hk_surface){
+      .address = address,
+      .layer_stride_B =
+         (uint64_t)util_format_get_nblocksy(format, height) * row_B,
+      .pitch = row_B,
+      .tile_w_log2 = ~0u,
+   };
+}
+
+/* The extent is in texels of `format`. */
+static void
+hk_copy_surface(struct hk_cmd_buffer *cmd, struct hk_surface dst,
+                struct hk_surface src, enum pipe_format format,
+                VkExtent3D extent, unsigned layers)
+{
+   struct agx_grid grid =
+      agx_3d(util_format_get_nblocksx(format, extent.width),
+             util_format_get_nblocksy(format, extent.height),
+             MAX2(extent.depth, layers));
+
+   libagx_copy_surface(cmd, grid, AGX_BARRIER_ALL, dst.address,
+                       dst.layer_stride_B, dst.pitch, dst.tile_w_log2,
+                       dst.tile_h_log2, dst.x, dst.y, src.address,
+                       src.layer_stride_B, src.pitch, src.tile_w_log2,
+                       src.tile_h_log2, src.x, src.y,
+                       util_logbase2(util_format_get_blocksize(format)));
+}
+
+static bool
+hk_apple9_can_copy(struct hk_cmd_buffer *cmd, const struct hk_image *image)
+{
+   if (image->vk.samples == 1 && !image->planes[0].layout.compressed)
+      return true;
+
+   vk_command_buffer_set_error(
+      &cmd->vk,
+      vk_errorf(hk_cmd_buffer_device(cmd), VK_ERROR_FEATURE_NOT_PRESENT,
+                "copies of multisampled images are not supported on G15 yet"));
+   return false;
+}
+
+static void
+hk_apple9_copy_buffer_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                            struct hk_buffer *buffer, uint32_t region_count,
+                            const VkBufferImageCopy2 *regions, bool to_image)
+{
+   if (!hk_apple9_can_copy(cmd, image))
+      return;
+
+   for (uint32_t i = 0; i < region_count; ++i) {
+      const VkBufferImageCopy2 *region = &regions[i];
+      const enum pipe_format format =
+         image
+            ->planes[hk_image_aspects_to_plane(
+               image, region->imageSubresource.aspectMask)]
+            .layout.format;
+      const uint64_t address =
+         to_image ? hk_buffer_address_ro(buffer, region->bufferOffset)
+                  : hk_buffer_address_rw(buffer, region->bufferOffset);
+      struct hk_surface buf = hk_buffer_surface(address, region, format);
+      struct hk_surface img = hk_image_surface(image, &region->imageSubresource,
+                                               region->imageOffset);
+
+      hk_copy_surface(cmd, to_image ? img : buf, to_image ? buf : img, format,
+                      region->imageExtent,
+                      vk_image_subresource_layer_count(
+                         &image->vk, &region->imageSubresource));
+   }
+}
+
+static void
+hk_apple9_copy_image(struct hk_cmd_buffer *cmd, const VkCopyImageInfo2 *info)
+{
+   VK_FROM_HANDLE(hk_image, src, info->srcImage);
+   VK_FROM_HANDLE(hk_image, dst, info->dstImage);
+   if (!hk_apple9_can_copy(cmd, src) || !hk_apple9_can_copy(cmd, dst))
+      return;
+
+   for (uint32_t i = 0; i < info->regionCount; ++i) {
+      const VkImageCopy2 *region = &info->pRegions[i];
+      const bool same_aspects = region->srcSubresource.aspectMask ==
+                                region->dstSubresource.aspectMask;
+
+      u_foreach_bit(aspect, region->srcSubresource.aspectMask) {
+         VkImageSubresourceLayers from = region->srcSubresource;
+         VkImageSubresourceLayers to = region->dstSubresource;
+         from.aspectMask = 1u << aspect;
+         if (same_aspects)
+            to.aspectMask = from.aspectMask;
+
+         /* The extent is in texels of the source. */
+         const enum pipe_format format =
+            src->planes[hk_image_aspects_to_plane(src, from.aspectMask)]
+               .layout.format;
+         hk_copy_surface(cmd, hk_image_surface(dst, &to, region->dstOffset),
+                         hk_image_surface(src, &from, region->srcOffset),
+                         format, region->extent,
+                         vk_image_subresource_layer_count(&src->vk, &from));
+      }
+   }
+}
+
 static VkResult
 get_image_copy_descriptor_set_layout(struct vk_device *device,
                                      struct vk_meta_device *meta,
@@ -1435,6 +1587,14 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   if (hk_is_apple9(&dev->dev)) {
+      VK_FROM_HANDLE(hk_buffer, buffer, pCopyBufferToImageInfo->srcBuffer);
+      hk_apple9_copy_buffer_image(cmd, dst_image, buffer,
+                                  pCopyBufferToImageInfo->regionCount,
+                                  pCopyBufferToImageInfo->pRegions, true);
+      return;
+   }
+
    bool gfx = hk_copy_requires_gfx(dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 
@@ -1462,6 +1622,15 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   if (hk_is_apple9(&dev->dev)) {
+      VK_FROM_HANDLE(hk_image, image, pCopyImageToBufferInfo->srcImage);
+      VK_FROM_HANDLE(hk_buffer, buffer, pCopyImageToBufferInfo->dstBuffer);
+      hk_apple9_copy_buffer_image(cmd, image, buffer,
+                                  pCopyImageToBufferInfo->regionCount,
+                                  pCopyImageToBufferInfo->pRegions, false);
+      return;
+   }
+
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    hk_meta_copy_image_to_buffer2(&cmd->vk, &dev->meta, pCopyImageToBufferInfo);
@@ -1476,6 +1645,12 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(hk_image, dst_image, pCopyImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (hk_is_apple9(&dev->dev)) {
+      hk_apple9_copy_image(cmd, pCopyImageInfo);
+      return;
+   }
+
    bool gfx = hk_copy_requires_gfx(dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 

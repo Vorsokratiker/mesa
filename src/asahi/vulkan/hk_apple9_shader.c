@@ -350,6 +350,28 @@ hk_apple9_store_graphics(struct hk_device *dev, nir_shader *nir,
    return VK_SUCCESS;
 }
 
+/* Whether the shader does anything visible, including through instructions the
+ * Apple9 compiler does not know. */
+static bool
+has_side_effects(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op != nir_intrinsic_barrier &&
+             op != nir_intrinsic_store_shared &&
+             op != nir_intrinsic_store_scratch &&
+             op != nir_intrinsic_shared_atomic &&
+             op != nir_intrinsic_shared_atomic_swap &&
+             !(nir_intrinsic_infos[op].flags & NIR_INTRINSIC_CAN_ELIMINATE))
+            return true;
+      }
+   }
+   return false;
+}
+
 VkResult
 hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
                           struct hk_shader *shader)
@@ -359,7 +381,8 @@ hk_apple9_compile_compute(struct hk_device *dev, nir_shader *nir,
    struct agx_apple9_compute_profile *profile = &shader->info.apple9.profile;
    const char *reason = NULL;
    if (!agx_compile_apple9_tiny(nir, &shader->b, profile, &reason)) {
-      if (reason && strstr(reason, "requires at least one SSBO store")) {
+      if (reason && strstr(reason, "requires at least one SSBO store") &&
+          !has_side_effects(nir)) {
          /* Nothing it computes is visible; dispatches do nothing. */
          shader->info.apple9.empty = true;
          return VK_SUCCESS;

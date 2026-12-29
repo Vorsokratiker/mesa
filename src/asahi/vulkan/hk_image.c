@@ -52,11 +52,13 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    if (p_format == PIPE_FORMAT_NONE)
       return 0;
 
-   /* Proven as render targets so far. TODO: copies, blending */
+   /* Proven as render targets so far. TODO: blending, blits */
    if (hk_is_apple9(&pdev->dev)) {
       const VkFormatFeatureFlags2 sampled =
          VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
-         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+         VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+         VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
       if (p_format == PIPE_FORMAT_R8G8B8A8_UNORM ||
           p_format == PIPE_FORMAT_B8G8R8A8_UNORM)
          return VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | sampled;
@@ -68,7 +70,9 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
           tiling == VK_IMAGE_TILING_OPTIMAL)
          return VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
-                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT |
+                VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
       return 0;
    }
 
