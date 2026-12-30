@@ -2525,6 +2525,18 @@ x11_manage_present_queue(void *state)
             x11_needs_wait_for_fences(chain->base.wsi, wsi_conn, present_mode) &&
             !chain->base.image_info.explicit_sync;
 
+#ifdef HAVE_X11_DRM
+      /* This waits until the work of the frame has been submitted. */
+      if (chain->base.defer_dma_buf_sync) {
+         result = wsi_signal_dma_buf_from_semaphore(&chain->base,
+                                                    &chain->images[image_index].base);
+         if (result != VK_SUCCESS) {
+            result = VK_ERROR_OUT_OF_DATE_KHR;
+            break;
+         }
+      }
+#endif
+
       bool need_timing_fence_wait = x11_swapchain_present_timing_is_out_of_order_completion(
             chain, wsi_conn, &chain->images[image_index].timing_request);
 
@@ -3258,6 +3270,12 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.poll_early_refresh = x11_poll_early_refresh;
    chain->base.present_mode = present_mode;
    chain->base.image_count = num_images;
+#ifdef HAVE_X11_DRM
+   VK_FROM_HANDLE(vk_device, vk_dev, device);
+   chain->base.defer_dma_buf_sync =
+      chain->base.dma_buf_semaphore != VK_NULL_HANDLE &&
+      vk_device_supports_threaded_submit(vk_dev);
+#endif
 
    /* This is what Xserver is using. We cannot really query it, but we rely on it working. */
    chain->base.present_timing.time_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;

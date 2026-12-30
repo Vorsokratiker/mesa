@@ -195,7 +195,8 @@ wsi_signal_dma_buf_from_semaphore(const struct wsi_swapchain *chain,
 
    const VkSemaphoreGetFdInfoKHR get_fd_info = {
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
-      .semaphore = chain->dma_buf_semaphore,
+      .semaphore = image->dma_buf_semaphore != VK_NULL_HANDLE ?
+                   image->dma_buf_semaphore : chain->dma_buf_semaphore,
       .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
    };
    int sync_file_fd = -1;
@@ -362,6 +363,22 @@ wsi_destroy_image_explicit_sync_drm(const struct wsi_swapchain *chain,
    }
 }
 
+VkResult
+wsi_drm_create_dma_buf_semaphore(const struct wsi_swapchain *chain,
+                                 VkSemaphore *semaphore)
+{
+   const VkExportSemaphoreCreateInfo export_info = {
+      .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+      .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+   };
+   const VkSemaphoreCreateInfo semaphore_info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      .pNext = &export_info,
+   };
+   return chain->wsi->CreateSemaphore(chain->device, &semaphore_info,
+                                      &chain->alloc, semaphore);
+}
+
 /**
  * Sets up the semaphore for WSI-internal implicit sync handling if the WSI
  * backend is not doing explicit sync.
@@ -381,17 +398,7 @@ wsi_drm_init_swapchain_implicit_sync(struct wsi_swapchain *chain)
       return VK_SUCCESS;
 
    /* If we got here, all our checks pass.  Create the actual semaphore */
-   const VkExportSemaphoreCreateInfo export_info = {
-      .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
-      .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-   };
-   const VkSemaphoreCreateInfo semaphore_info = {
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-      .pNext = &export_info,
-   };
-   return chain->wsi->CreateSemaphore(chain->device, &semaphore_info,
-                                      &chain->alloc,
-                                      &chain->dma_buf_semaphore);
+   return wsi_drm_create_dma_buf_semaphore(chain, &chain->dma_buf_semaphore);
 }
 
 static VkResult

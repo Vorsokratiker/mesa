@@ -179,6 +179,8 @@ struct wsi_image {
    uint64_t present_serial;
 
    struct wsi_image_explicit_sync_timeline explicit_sync[WSI_ES_COUNT];
+   /* Only with wsi_swapchain::defer_dma_buf_sync */
+   VkSemaphore dma_buf_semaphore;
 
 #ifndef _WIN32
    uint64_t drm_modifier;
@@ -250,6 +252,13 @@ struct wsi_swapchain {
     * create_sync_for_memory().
     */
    VkSemaphore dma_buf_semaphore;
+   /**
+    * Set by a backend that calls wsi_signal_dma_buf_from_semaphore() in its own
+    * present thread.  With a submit thread that call blocks until the work of
+    * the frame has been submitted, so it must not run in vkQueuePresentKHR.
+    * Each image then has its own semaphore.
+    */
+   bool defer_dma_buf_sync;
 
    struct wsi_image_info image_info;
    uint32_t image_count;
@@ -503,6 +512,10 @@ wsi_drm_wait_for_explicit_sync_release(struct wsi_swapchain *chain,
 
 VkResult
 wsi_drm_init_swapchain_implicit_sync(struct wsi_swapchain *chain);
+
+VkResult
+wsi_drm_create_dma_buf_semaphore(const struct wsi_swapchain *chain,
+                                 VkSemaphore *semaphore);
 
 #endif
 

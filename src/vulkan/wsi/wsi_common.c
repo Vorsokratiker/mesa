@@ -1032,6 +1032,8 @@ wsi_destroy_image(const struct wsi_swapchain *chain,
 #endif
    }
 
+   wsi->DestroySemaphore(chain->device, image->dma_buf_semaphore, &chain->alloc);
+
    if (image->cpu_map != NULL) {
       wsi->UnmapMemory(chain->device, image->blit.buffer != VK_NULL_HANDLE ?
                                       image->blit.memory : image->memory);
@@ -1575,6 +1577,14 @@ wsi_DestroySwapchainKHR(VkDevice _device,
      alloc = pAllocator;
    else
      alloc = &device->alloc;
+
+   /* The submit thread may still have a present of this swapchain, with the
+    * fences and semaphores that are destroyed here.
+    */
+   if (swapchain->present_serial > 0) {
+      vk_foreach_queue(queue, device)
+         vk_queue_flush_submit_thread(queue);
+   }
 
    swapchain->destroy(swapchain, alloc);
 }
@@ -2643,10 +2653,19 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          };
          wsi_image_signal_info_add_semaphore(&image_signal_infos[i], sem_info);
       } else if (swapchain->dma_buf_semaphore != VK_NULL_HANDLE) {
+#ifdef HAVE_LIBDRM
+         if (swapchain->defer_dma_buf_sync &&
+             image->dma_buf_semaphore == VK_NULL_HANDLE &&
+             results[i] == VK_SUCCESS)
+            results[i] = wsi_drm_create_dma_buf_semaphore(swapchain,
+                                                &image->dma_buf_semaphore);
+#endif
          const VkSemaphoreSubmitInfo sem_info = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            .semaphore = swapchain->dma_buf_semaphore,
+            .semaphore = image->dma_buf_semaphore != VK_NULL_HANDLE ?
+                         image->dma_buf_semaphore :
+                         swapchain->dma_buf_semaphore,
          };
          wsi_image_signal_info_add_semaphore(&image_signal_infos[i], sem_info);
       }
@@ -2879,7 +2898,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
        * attach it to the dma-buf before we present so that the present
        * implicitly syncs on it.
        */
-      if (swapchain->dma_buf_semaphore != VK_NULL_HANDLE) {
+      if (swapchain->dma_buf_semaphore != VK_NULL_HANDLE &&
+          !swapchain->defer_dma_buf_sync) {
 #ifdef HAVE_LIBDRM
          assert(!swapchain->image_info.explicit_sync);
          results[i] = wsi_signal_dma_buf_from_semaphore(swapchain, image);

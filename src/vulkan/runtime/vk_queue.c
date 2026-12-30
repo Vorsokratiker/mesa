@@ -1246,6 +1246,13 @@ vk_queue_signal_sync(struct vk_queue *queue,
 }
 
 void
+vk_queue_flush_submit_thread(struct vk_queue *queue)
+{
+   if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+      vk_queue_drain(queue);
+}
+
+void
 vk_queue_finish(struct vk_queue *queue)
 {
    if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)

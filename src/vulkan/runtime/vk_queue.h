@@ -192,6 +192,10 @@ vk_queue_init(struct vk_queue *queue, struct vk_device *device,
 void
 vk_queue_finish(struct vk_queue *queue);
 
+/** Waits until the submit thread, if there is one, has submitted everything */
+void
+vk_queue_flush_submit_thread(struct vk_queue *queue);
+
 /** Mark a queue as an emulated alias of another queue.
  *
  * The emulated queue shares the same underlying hardware queue as the
