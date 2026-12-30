@@ -311,6 +311,30 @@ vk_queue_submit_add_semaphore_signal(struct vk_queue *queue,
       }
    } else {
       signal_value = 0;
+
+      /* With a submit thread, a later submit that waits on the permanent
+       * payload has to move it to a temporary, and it can only do that once
+       * the thread has submitted this signal.  If the kernel takes work slowly,
+       * that blocks the application for the whole frame in every present.
+       *
+       * Signal a fresh temporary payload instead.  The next wait takes it over
+       * (vk_queue_submit_add_semaphore_wait) and the permanent payload simply
+       * stays unsignaled.  Payloads that others may hold need the real one.
+       */
+      if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+          semaphore->temporary == NULL &&
+          !(semaphore->permanent.flags & (VK_SYNC_IS_SHAREABLE |
+                                          VK_SYNC_IS_SHARED))) {
+         VkResult result = vk_sync_create(queue->base.device,
+                                          semaphore->permanent.type,
+                                          0 /* flags */,
+                                          0 /* initial value */,
+                                          &semaphore->temporary);
+         if (unlikely(result != VK_SUCCESS))
+            return result;
+
+         sync = semaphore->temporary;
+      }
    }
 
    submit->signals[submit->signal_count] = (struct vk_sync_signal) {

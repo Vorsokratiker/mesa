@@ -199,8 +199,10 @@ wsi_signal_dma_buf_from_semaphore(const struct wsi_swapchain *chain,
       .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
    };
    int sync_file_fd = -1;
+   const int64_t start = vk_timeline_begin();
    result = chain->wsi->GetSemaphoreFdKHR(chain->device, &get_fd_info,
                                           &sync_file_fd);
+   vk_timeline_end("ImplicitSync", start, result);
    if (result != VK_SUCCESS)
       return result;
 
@@ -417,6 +419,17 @@ done:
    return result;
 }
 
+static uint64_t
+wsi_drm_rel_timeout_to_abs(uint64_t rel_timeout_ns)
+{
+   uint64_t cur_time_ns = os_time_get_nano();
+
+   /* Syncobj timeouts are signed */
+   return rel_timeout_ns > INT64_MAX - cur_time_ns
+      ? INT64_MAX
+      : cur_time_ns + rel_timeout_ns;
+}
+
 /**
  * Merges the explicit sync acquire/release timeline points for the image into
  * vk_sync, for the purpose of creating the AcquireNextImage fence/semaphores.
@@ -441,6 +454,26 @@ wsi_create_sync_for_image_syncobj(const struct wsi_swapchain *chain,
    if (image->explicit_sync[WSI_ES_RELEASE].timeline == 0) {
       /* Signal immediately, there is no release to forward. */
       return wsi_create_sync_imm(device, sync_out);
+   }
+
+   /* The compositor may release an image it never used before our submit thread
+    * has submitted the work that signals the acquire point.  The transfer below
+    * needs that point to exist.
+    */
+   if (vk_device_supports_threaded_submit(device)) {
+      uint32_t handle = image->explicit_sync[WSI_ES_ACQUIRE].handle;
+      uint64_t point = image->explicit_sync[WSI_ES_ACQUIRE].timeline;
+      int ret;
+      const int64_t start = vk_timeline_begin();
+      do {
+         ret = device->sync->timeline_wait(device->sync, &handle, &point, 1,
+                                           wsi_drm_rel_timeout_to_abs(1000000000),
+                                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                           NULL);
+         if (ret == -ETIME && vk_device_is_lost(device))
+            return VK_ERROR_DEVICE_LOST;
+      } while (ret == -ETIME);
+      vk_timeline_end("AcquirePoint", start, ret);
    }
 
    /* Transfer over to a new sync file with a
@@ -1017,17 +1050,6 @@ wsi_drm_images_explicit_sync_state(struct vk_device *device, int count, uint32_t
 done:
    STACK_ARRAY_FINISH(handles);
    STACK_ARRAY_FINISH(points);
-}
-
-static uint64_t
-wsi_drm_rel_timeout_to_abs(uint64_t rel_timeout_ns)
-{
-   uint64_t cur_time_ns = os_time_get_nano();
-
-   /* Syncobj timeouts are signed */
-   return rel_timeout_ns > INT64_MAX - cur_time_ns
-      ? INT64_MAX
-      : cur_time_ns + rel_timeout_ns;
 }
 
 VkResult
