@@ -8,9 +8,11 @@
 #include "asahi/layout/layout.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "util/bitscan.h"
+#include "vk_enum_to_str.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
 
@@ -984,9 +986,14 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
           (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                               /* blits */
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT))) {
+         /* Copies to a compressed image render to its blocks. */
+         const unsigned width_el =
+            util_format_get_nblocksx(layout->format, layout->width_px);
+         const unsigned height_el =
+            util_format_get_nblocksy(layout->format, layout->height_px);
          uint64_t need = layout->level_offsets_B[0] +
-                         agx_g15_graphics_target_stride(layout->width_px) *
-                            (uint64_t)layout->height_px;
+                         agx_g15_graphics_target_stride(width_el) *
+                            (uint64_t)height_el;
          layout->size_B = MAX2(layout->size_B, align64(need, AIL_CACHELINE));
       }
 
@@ -1177,6 +1184,17 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
    pMemoryRequirements->memoryRequirements.alignment = align_B;
    pMemoryRequirements->memoryRequirements.size = size_B;
+
+   if (debug_get_bool_option("HK_G15_PRINT_MEMORY", false))
+      fprintf(stderr,
+              "image %ux%ux%u, %u layers, %u levels, %u samples, %s, "
+              "flags %#x usage %#x tiling %u: %" PRIu64 " KiB, align %u\n",
+              image->vk.extent.width, image->vk.extent.height,
+              image->vk.extent.depth, image->vk.array_layers,
+              image->vk.mip_levels, image->vk.samples,
+              vk_Format_to_str(image->vk.format),
+              (unsigned)image->vk.create_flags,
+              (unsigned)image->vk.usage, image->vk.tiling, size_B >> 10, align_B);
 
    vk_foreach_struct_const(ext, pMemoryRequirements->pNext) {
       switch (ext->sType) {

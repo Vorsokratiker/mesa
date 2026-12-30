@@ -6,6 +6,8 @@
  */
 #include "hk_device_memory.h"
 
+#include "util/u_debug.h"
+
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
@@ -246,9 +248,16 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    uint64_t heap_used = p_atomic_add_return(&heap->used, mem->bo->size);
    if (heap_used > heap->size) {
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
-      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "Out of heap memory");
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Out of heap memory: %" PRIu64 " MiB of %" PRIu64
+                       " MiB with this one of %" PRIu64 " MiB",
+                       heap_used >> 20, heap->size >> 20, aligned_size >> 20);
    }
+
+   if (debug_get_bool_option("HK_G15_PRINT_MEMORY", false))
+      fprintf(stderr, "memory type %u: %" PRIu64 " KiB, %" PRIu64 " MiB in all\n",
+              pAllocateInfo->memoryTypeIndex, aligned_size >> 10,
+              heap_used >> 20);
 
    *pMem = hk_device_memory_to_handle(mem);
 

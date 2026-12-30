@@ -6,6 +6,8 @@
  */
 #include "hk_instance.h"
 
+#include "util/u_debug.h"
+
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
 
@@ -117,6 +119,9 @@ hk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                              &dispatch_table, pCreateInfo, pAllocator);
    if (result != VK_SUCCESS)
       goto fail_alloc;
+
+   /* Print the reasons of errors also in release builds */
+   instance->vk.enable_debug_logging = debug_get_bool_option("HK_LOG", false);
 
    hk_init_dri_options(instance);
 
