@@ -888,7 +888,7 @@ typedef struct nir_variable {
       };
 
       /** Name of the node this payload will be enqueued to. */
-      const char *node_name;
+      SHADER_INFO_POINTER(const char *, node_name);
    } data;
 
    /**

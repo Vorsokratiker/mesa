@@ -43,11 +43,22 @@ enum shader_info_hash_type {
    SHADER_INFO_HASH_TYPE_DXBC,
 };
 
+/* nir_serialize() writes shader_info and nir_variable_data as they are, and drivers have serialized
+ * shaders that a 64-bit tool made during the build. A 32-bit driver must be
+ * able to read them, so pointers take 8 bytes and uint64_t is aligned to 8
+ * bytes everywhere. 32-bit x86 would align it to 4.
+ */
+#define SHADER_INFO_POINTER(type, name)                                        \
+   union {                                                                     \
+      type name;                                                               \
+      alignas(8) uint64_t name##_bits;                                         \
+   }
+
 typedef struct shader_info {
-   const char *name;
+   SHADER_INFO_POINTER(const char *, name);
 
    /* Descriptive name provided by the client; may be NULL */
-   const char *label;
+   SHADER_INFO_POINTER(const char *, label);
 
    /* Shader is internal, and should be ignored by things like NIR_DEBUG=print */
    bool internal;
@@ -56,7 +67,7 @@ typedef struct shader_info {
    blake3_hash source_blake3;
 
    /* Human-readable description of specialization constants passed to shader. */
-   const char *spec;
+   SHADER_INFO_POINTER(const char *, spec);
 
    /** The shader stage, such as MESA_SHADER_VERTEX. */
    mesa_shader_stage stage:8;
@@ -86,30 +97,30 @@ typedef struct shader_info {
    uint8_t num_images;
 
    /* Which inputs are actually read */
-   uint64_t inputs_read;
+   alignas(8) uint64_t inputs_read;
    /* Which inputs occupy 2 slots. */
-   uint64_t dual_slot_inputs;
+   alignas(8) uint64_t dual_slot_inputs;
    /* Which outputs are actually written */
-   uint64_t outputs_written;
+   alignas(8) uint64_t outputs_written;
    /* Which outputs are actually read */
-   uint64_t outputs_read;
+   alignas(8) uint64_t outputs_read;
    /* Which system values are actually read */
    BITSET_DECLARE(system_values_read, SYSTEM_VALUE_MAX);
 
    /* If known_interpolation_qualifiers is set, bitsets mapping locations to
     * interpolation qualifiers perspective/linear/flat.
     */
-   uint64_t perspective_varyings;
-   uint64_t linear_varyings;
+   alignas(8) uint64_t perspective_varyings;
+   alignas(8) uint64_t linear_varyings;
 
    /* Which I/O is per-primitive, for read/written information combine with
     * the fields above.
     */
-   uint64_t per_primitive_inputs;
-   uint64_t per_primitive_outputs;
+   alignas(8) uint64_t per_primitive_inputs;
+   alignas(8) uint64_t per_primitive_outputs;
 
    /* Which I/O is per-view */
-   uint64_t per_view_outputs;
+   alignas(8) uint64_t per_view_outputs;
    /* Enabled view mask, for per-view outputs */
    uint32_t view_mask;
 
@@ -131,10 +142,10 @@ typedef struct shader_info {
    uint32_t patch_outputs_read;
 
    /* Which inputs are read indirectly (subset of inputs_read) */
-   uint64_t inputs_read_indirectly;
+   alignas(8) uint64_t inputs_read_indirectly;
    /* Which outputs are read or written indirectly */
-   uint64_t outputs_read_indirectly;
-   uint64_t outputs_written_indirectly;
+   alignas(8) uint64_t outputs_read_indirectly;
+   alignas(8) uint64_t outputs_written_indirectly;
    /* Which patch inputs are read indirectly (subset of patch_inputs_read) */
    uint32_t patch_inputs_read_indirectly;
    /* Which patch outputs are read or written indirectly */
@@ -392,7 +403,7 @@ typedef struct shader_info {
    union {
       struct {
          /* Which inputs are doubles */
-         uint64_t double_inputs;
+         alignas(8) uint64_t double_inputs;
 
          /* For AMD-specific driver-internal shaders. It replaces vertex
           * buffer loads with code generating VS inputs from scalar registers.
@@ -624,25 +635,25 @@ typedef struct shader_info {
           * Not mutually exclusive with tcs_cross_invocation_inputs_read, i.e.
           * both input[0] and input[invocation_id] can be present.
           */
-         uint64_t tcs_same_invocation_inputs_read;
+         alignas(8) uint64_t tcs_same_invocation_inputs_read;
 
          /* Bit mask of TCS per-vertex inputs (VS outputs) that are read
           * with a vertex index that is NOT the invocation id
           */
-         uint64_t tcs_cross_invocation_inputs_read;
+         alignas(8) uint64_t tcs_cross_invocation_inputs_read;
 
          /* Bit mask of TCS per-vertex outputs that are read
           * with a vertex index that is NOT the invocation id
           */
-         uint64_t tcs_cross_invocation_outputs_read;
+         alignas(8) uint64_t tcs_cross_invocation_outputs_read;
 
          /* Bit mask of TCS per-vertex outputs that are written
           * with a vertex index that is NOT the invocation id
           */
-         uint64_t tcs_cross_invocation_outputs_written;
+         alignas(8) uint64_t tcs_cross_invocation_outputs_written;
 
          /* Bit mask of TCS per-vertex outputs that are read by TES. */
-         uint64_t tcs_outputs_read_by_tes;
+         alignas(8) uint64_t tcs_outputs_read_by_tes;
 
          /* Bit mask of TCS per-patch outputs that are read by TES. */
          uint32_t tcs_patch_outputs_read_by_tes;
@@ -658,7 +669,7 @@ typedef struct shader_info {
          /* Bit mask of MS outputs that are used
           * with an index that is NOT the local invocation index.
           */
-         uint64_t ms_cross_invocation_output_access;
+         alignas(8) uint64_t ms_cross_invocation_output_access;
 
          /* Dimensions of task->mesh dispatch (EmitMeshTasksEXT)
           * when they are known compile-time constants.
