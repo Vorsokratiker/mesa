@@ -151,6 +151,7 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->uploader.usc.base = 0;
    cmd->uploader.usc.offset = 0;
 
+   cmd->held_gfx = NULL;
    cmd->current_cs.gfx = NULL;
    cmd->current_cs.cs = NULL;
    cmd->current_cs.post_gfx = NULL;
@@ -359,6 +360,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           "must end rendering before ending the command buffer");
 
    perf_debug(cmd, "End command buffer");
+   if (cmd->held_gfx)
+      hk_cmd_buffer_end_graphics(cmd);
    flush_render_stores(cmd);
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
@@ -406,7 +409,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     *
     * XXX: perf. */
    hk_cmd_buffer_end_compute(cmd);
-   hk_cmd_buffer_end_graphics(cmd);
+
+   /* A render that is held only wrote its targets, and it only goes on in a
+    * render pass that has the same targets and does not read them.
+    */
+   if (!cmd->held_gfx)
+      hk_cmd_buffer_end_graphics(cmd);
 }
 
 void

@@ -755,6 +755,34 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
    return VK_SUCCESS;
 }
 
+bool
+hk_print_jobs_enabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("HK_G15_PRINT_JOBS", false);
+   return enabled;
+}
+
+/* Text for the list of HK_G15_PRINT_JOBS */
+void
+hk_cs_log(struct hk_cs *cs, const char *format, ...)
+{
+   char line[256];
+   va_list args;
+   va_start(args, format);
+   int n = vsnprintf(line, sizeof(line), format, args);
+   va_end(args);
+   n = CLAMP(n, 0, (int)sizeof(line) - 1);
+
+   char *log = realloc(cs->apple9_log, cs->apple9_log_size + n + 1);
+   if (log) {
+      memcpy(log + cs->apple9_log_size, line, n + 1);
+      cs->apple9_log = log;
+      cs->apple9_log_size += n;
+   }
+}
+
 /* HK_G15_PRINT_JOBS=1: every 5 seconds, the GPU jobs per second by kind, and
  * the jobs of a few frames with their times. The GPU stamps the end of each
  * job, a job starts when the one before it has ended, or when it is submitted.
@@ -860,7 +888,7 @@ hk_print_jobs(struct hk_device *dev, struct vk_queue_submit *submit)
                  end > begin ? (end - begin) / 1e6 : -1.0,
                  last && job->submitted > last ? (job->submitted - last) / 1e6
                                                : 0.0);
-         if (job->log && job->cmds > 1)
+         if (job->log)
             fputs(job->log, stderr);
          if (end)
             last = end;
@@ -878,7 +906,7 @@ static VkResult
 queue_submit(struct hk_device *dev, struct hk_queue *queue,
              struct vk_queue_submit *submit)
 {
-   if (debug_get_bool_option("HK_G15_PRINT_JOBS", false))
+   if (hk_print_jobs_enabled())
       hk_print_jobs(dev, submit);
 
    /* TODO: Support asynchronous sparse queue? */

@@ -204,6 +204,15 @@ struct hk_render_registers {
    } eot;
 };
 
+/* What two renders must have in common to become one (Apple9) */
+struct hk_render_key {
+   uint32_t width, height, layers, view_mask, count;
+   struct {
+      uint64_t address;
+      uint32_t format, level, layer, layers;
+   } att[HK_MAX_RTS + 2];
+};
+
 struct hk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -218,6 +227,10 @@ struct hk_rendering_state {
 
    struct agx_tilebuffer_layout tilebuffer;
    struct hk_render_registers cr;
+
+   /* Apple9: the render may go on in the next render pass */
+   bool may_hold;
+   struct hk_render_key key;
 };
 
 struct hk_index_buffer_state {
@@ -454,6 +467,9 @@ struct hk_cs {
    size_t apple9_log_size;
 };
 
+bool hk_print_jobs_enabled(void);
+void hk_cs_log(struct hk_cs *cs, const char *format, ...) PRINTFLIKE(2, 3);
+
 /*
  * Helper to merge two compute control streams, concatenating the second control
  * stream to the first one. Must sync with hk_cs.
@@ -538,6 +554,13 @@ struct hk_cmd_buffer {
        */
       struct hk_cs *post_gfx;
    } current_cs;
+
+   /* Apple9: the render of a finished render pass that is still open. If the
+    * next work is a render pass with the same targets, it goes on. Anything
+    * else ends it, before it adds a control stream.
+    */
+   struct hk_cs *held_gfx;
+   struct hk_render_key held_key;
 
    /* Are we currently inside a vk_meta operation? This alters sample location
     * behaviour.
@@ -660,11 +683,16 @@ struct agx_ptr hk_alloc_vdm(struct hk_cmd_buffer *cmd, size_t size);
 void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 uint32_t hk_default_sample_positions(unsigned nr_samples);
 
+static inline void hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd);
+
 static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                              bool compute)
 {
    if ((*ptr) == NULL) {
+      if (cmd->held_gfx)
+         hk_cmd_buffer_end_graphics(cmd);
+
       /* Allocate root control stream */
       size_t initial_size = 65536;
       struct agx_ptr root = compute ? hk_pool_alloc(cmd, initial_size, 1024)
@@ -789,6 +817,12 @@ bool hk_cs_is_apple9(const struct hk_cs *cs);
 static void
 hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 {
+   if (cmd->held_gfx) {
+      assert(!cmd->current_cs.gfx);
+      cmd->current_cs.gfx = cmd->held_gfx;
+      cmd->held_gfx = NULL;
+   }
+
    struct hk_cs *cs = cmd->current_cs.gfx;
 
    if (cs && cs->stats.cmds == 0 &&

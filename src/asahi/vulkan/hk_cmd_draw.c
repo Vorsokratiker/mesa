@@ -537,6 +537,78 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
    agx_pack_zls_control(packed, z_layout, s_layout, &zls);
 }
 
+/* Apple9: a render costs about 0.12 ms before it draws anything, and it loads
+ * and stores its targets. Programs like DOOM draw one target in many render
+ * passes, so keep the render open for a render pass that goes on with it.
+ */
+static bool
+layout_only_attachment(VkImageLayout layout)
+{
+   /* Not the layouts in which shaders may read the target */
+   return layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+          layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+}
+
+/* Fills the key. Returns whether the render can be continued or continue. */
+static bool
+get_render_key(const struct hk_rendering_state *render,
+               const VkRenderingInfo *info, struct hk_render_key *key,
+               bool *stored)
+{
+   memset(key, 0, sizeof(*key));
+   *stored = true;
+   if (info->flags &
+       (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
+      return false;
+   if (render->tilebuffer.nr_samples != 1 ||
+       info->colorAttachmentCount > HK_MAX_RTS)
+      return false;
+
+   key->width = render->cr.width;
+   key->height = render->cr.height;
+   key->layers = render->cr.layers;
+   key->view_mask = render->view_mask;
+   key->count = info->colorAttachmentCount;
+
+   bool any = false;
+   for (unsigned i = 0; i < key->count + 2; ++i) {
+      const VkRenderingAttachmentInfo *a =
+         i < key->count    ? &info->pColorAttachments[i]
+         : i == key->count ? info->pDepthAttachment
+                           : info->pStencilAttachment;
+      if (!a || !a->imageView)
+         continue;
+      if (a->resolveMode != VK_RESOLVE_MODE_NONE ||
+          !layout_only_attachment(a->imageLayout))
+         return false;
+
+      VK_FROM_HANDLE(hk_image_view, view, a->imageView);
+      struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+      if (image->vk.image_type == VK_IMAGE_TYPE_3D)
+         return false;
+      key->att[i].address = hk_image_base_address(image, 0);
+      key->att[i].format = view->vk.format;
+      key->att[i].level = view->vk.base_mip_level;
+      key->att[i].layer = view->vk.base_array_layer;
+      key->att[i].layers = view->vk.layer_count;
+      *stored &= a->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+      any = true;
+   }
+   return any;
+}
+
+static bool
+hold_enabled(struct hk_cmd_buffer *cmd)
+{
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = debug_get_bool_option("HK_G15_NO_MERGE", false);
+   return !disabled && hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -782,12 +854,60 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * the clears. Create it and swap in the clear.
     */
    assert(!cmd->current_cs.gfx && "not already in a render pass");
+   bool stored = false, merged = false;
+   if (hold_enabled(cmd) &&
+       get_render_key(render, pRenderingInfo, &render->key, &stored)) {
+      merged = cmd->held_gfx &&
+               !memcmp(&render->key, &cmd->held_key, sizeof(render->key));
+      render->may_hold = stored || merged;
+   }
+
+   if (merged) {
+      cmd->current_cs.gfx = cmd->held_gfx;
+      cmd->held_gfx = NULL;
+      hk_cmd_buffer_dirty_all(cmd);
+   }
+
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
    if (!cs)
       return;
 
-   cs->cr.bg.main = render->cr.bg.main;
-   cs->cr.zls_control = render->cr.zls_control;
+   if (!merged) {
+      cs->cr.bg.main = render->cr.bg.main;
+      cs->cr.zls_control = render->cr.zls_control;
+   }
+
+   if (hk_print_jobs_enabled()) {
+      hk_cs_log(cs, "  %s: area %d,%d %ux%u%s", merged ? "goes on" : "pass",
+                render->area.offset.x,
+                render->area.offset.y, render->area.extent.width,
+                render->area.extent.height,
+                incomplete_render_area ? " incomplete" : "");
+      for (unsigned i = 0; i < pRenderingInfo->colorAttachmentCount + 2; ++i) {
+         const unsigned nr = pRenderingInfo->colorAttachmentCount;
+         const VkRenderingAttachmentInfo *a =
+            i < nr    ? &pRenderingInfo->pColorAttachments[i]
+            : i == nr ? attach_z
+                      : attach_s;
+         if (!a || !a->imageView)
+            continue;
+         VK_FROM_HANDLE(hk_image_view, view, a->imageView);
+         struct hk_image *image =
+            container_of(view->vk.image, struct hk_image, vk);
+         static const char *const load[] = {"load", "clear", "undef"};
+         hk_cs_log(cs, " | %s %s %llx.%u.%u %s%s,%s%s",
+                   i < nr ? "c" : i == nr ? "z" : "s",
+                   util_format_short_name(
+                      hk_format_to_pipe_format(view->vk.format)),
+                   (unsigned long long)hk_image_base_address(image, 0),
+                   view->vk.base_mip_level, view->vk.base_array_layer,
+                   a->loadOp <= 2 ? load[a->loadOp] : "none",
+                   layout_only_attachment(a->imageLayout) ? "" : "(read)",
+                   a->storeOp == VK_ATTACHMENT_STORE_OP_STORE ? "store" : "drop",
+                   a->resolveMode ? " resolve" : "");
+      }
+      hk_cs_log(cs, "\n");
+   }
 
    /* Reordering barrier for post-gfx, in case we had any. */
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
@@ -904,7 +1024,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (clear_att[clear_count].aspectMask != 0)
       clear_count++;
 
-   if (clear_count > 0 && incomplete_render_area) {
+   if (clear_count > 0 && (incomplete_render_area || merged)) {
       const VkClearRect clear_rect = {
          .rect = render->area,
          .baseArrayLayer = 0,
@@ -917,7 +1037,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       hk_CmdClearAttachments(hk_cmd_buffer_to_handle(cmd), clear_count,
                              clear_att, 1, &clear_rect);
       cmd->state.condition.address = condition;
-   } else {
+   } else if (!merged) {
       /* If a tile is empty, we do not want to process it, as the redundant
        * roundtrip of memory-->tilebuffer-->memory wastes a tremendous amount of
        * memory bandwidth. Any draw marks a tile as non-empty, so we only need
@@ -944,7 +1064,22 @@ hk_CmdEndRendering(VkCommandBuffer commandBuffer)
    }
 
    perf_debug(cmd, "End rendering");
-   hk_cmd_buffer_end_graphics(cmd);
+
+   /* A shader of the next pass could read what a shader of this one stored,
+    * and queries and timestamps belong to one pass. The limit keeps the lists
+    * of primitives inside of their buffer.
+    */
+   if (cs && render->may_hold && !cs->apple9_writes_memory &&
+       !cs->timestamp.end.handle && !cmd->current_cs.post_gfx &&
+       !cmd->uses_heap && cs->apple9_prims < 1000000 &&
+       (cs->stats.cmds || cs->cr.process_empty_tiles)) {
+      hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.pre_gfx);
+      cmd->held_gfx = cs;
+      cmd->held_key = render->key;
+      cmd->current_cs.gfx = NULL;
+   } else {
+      hk_cmd_buffer_end_graphics(cmd);
+   }
 
    bool need_resolve = false;
 
