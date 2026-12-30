@@ -2947,9 +2947,57 @@ wsi_common_queue_present(const struct wsi_device *wsi,
    return final_result;
 }
 
+/* MESA_VK_WSI_MAX_FPS=N lets an application present at most N times a second. A
+ * laptop without a fan then stays below the temperature at which the GPU drops
+ * to its lowest clock. With a path, the number is in that file, which is read
+ * again every second. Without a number, or with 0, there is no limit.
+ */
+static void
+wsi_limit_fps(void)
+{
+   static const char *limit;
+   static bool init;
+   static double fps;
+   static int64_t next, next_read;
+
+   if (!init) {
+      limit = os_get_option("MESA_VK_WSI_MAX_FPS");
+      if (limit && limit[0] != '/')
+         fps = atof(limit);
+      init = true;
+   }
+   if (!limit)
+      return;
+
+   int64_t now = os_time_get_nano();
+   if (limit[0] == '/' && now >= next_read) {
+      double value = 0;
+      FILE *file = fopen(limit, "r");
+      if (file) {
+         if (fscanf(file, "%lf", &value) != 1)
+            value = 0;
+         fclose(file);
+      }
+      fps = value;
+      next_read = now + 1000000000ll;
+   }
+   if (!(fps >= 1))
+      return;
+
+   if (now < next) {
+      os_time_nanosleep_until(next);
+      now = next;
+   }
+   /* A late frame may be made up for by at most one period */
+   const int64_t period = 1e9 / fps;
+   next = MAX2(next, now - period) + period;
+}
+
 static VkResult
 wsi_QueuePresentKHR_timed(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 {
+   wsi_limit_fps();
+
    static int print_fps = -1;
    if (print_fps < 0)
       print_fps = debug_get_bool_option("MESA_VK_WSI_PRINT_FPS", false);
