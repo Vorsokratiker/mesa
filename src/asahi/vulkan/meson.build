@@ -1,6 +1,12 @@
 # Copyright © 2022 Collabora Ltd. and Red Hat Inc.
 # SPDX-License-Identifier: MIT
 hk_files = files(
+  'hk_apple9.h',
+  'hk_apple9_device.c',
+  'hk_apple9_dispatch.c',
+  'hk_apple9_graphics.c',
+  'hk_apple9_image.c',
+  'hk_apple9_shader.c',
   'hk_buffer.c',
   'hk_buffer.h',
   'hk_buffer_view.c',

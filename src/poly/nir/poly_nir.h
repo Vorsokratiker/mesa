@@ -55,6 +55,13 @@ bool poly_nir_lower_gs(struct nir_shader *gs, struct nir_shader **gs_count,
 bool poly_nir_lower_tcs(struct nir_shader *tcs,
                         bool can_ignore_shader_out_barriers);
 
+/* gl_PrimitiveIDIn of a geometry shader after tessellation is the number of the
+ * patch. The first pass is for evaluation shaders that run as compute shaders,
+ * before poly_nir_lower_tes; the second for geometry shaders, before
+ * poly_nir_lower_gs. */
+bool poly_nir_store_patch_id(struct nir_shader *tes);
+bool poly_nir_load_patch_id(struct nir_shader *gs);
+
 bool poly_nir_lower_tes(struct nir_shader *tes, bool to_hw_vs);
 
 uint64_t poly_tcs_per_vertex_outputs(const struct nir_shader *nir);
@@ -82,6 +89,9 @@ struct poly_passthrough_gs_key {
 
    /* Decomposed primitive */
    enum mesa_prim prim;
+
+   /* The fragment shader reads gl_PrimitiveID */
+   bool primitive_id;
 
    /* Transform feedback info. Must use poly_passthrough_gs_key_size to get the
     * key size */

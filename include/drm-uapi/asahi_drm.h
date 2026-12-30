@@ -207,6 +207,30 @@ struct drm_asahi_params_global {
 
 	/** @render_context_end: End (exclusive) of the VDM/PPP window, or 0. */
 	__u64 render_context_end;
+
+	/**
+	 * @render_max_layers: Most layers of a G15 render command, or 0 if the
+	 * kernel takes only one. Not a feature bit: G15 userspace before this
+	 * field wants exactly the feature bits it knows.
+	 */
+	__u32 render_max_layers;
+
+	/**
+	 * @render_max_pixel_bytes: Most tile-buffer bytes of a pixel of a G15
+	 * render command, over all its samples. 0 if the kernel takes only
+	 * 32x32 utiles (32x16 with 4 samples), that is 32 (64) bytes.
+	 */
+	__u32 render_max_pixel_bytes;
+
+	/**
+	 * @end_timestamps: 1 if the kernel takes @drm_asahi_cmd_compute.ts.end
+	 * and @drm_asahi_cmd_render.ts_frag.end on G15, in nanoseconds of the
+	 * clock of DRM_IOCTL_ASAHI_GET_TIME. There are no start times.
+	 */
+	__u32 end_timestamps;
+
+	/** @pad1: 0 */
+	__u32 pad1;
 };
 
 /**

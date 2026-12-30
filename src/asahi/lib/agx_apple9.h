@@ -7,6 +7,7 @@
 #define AGX_APPLE9_H
 
 #include "asahi/lib/agx_env.h"
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -14,6 +15,7 @@
 #include <string.h>
 #include "util/format/u_formats.h"
 
+#include "asahi/lib/agx_apple9_descriptor.h"
 #include "asahi/lib/agx_apple9_layout.h"
 #include "asahi/compiler/agx_apple9_profile.h"
 #include "asahi/compiler/agx_compile.h"
@@ -23,13 +25,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Direct resource table slot size; sampler payloads occupy only eight bytes. */
-#define AGX_APPLE9_TEXTURE_TABLE_STRIDE 32
-#define AGX_APPLE9_SAMPLER_TABLE_STRIDE 32
-
-/* Linear sampled textures encode (row_bytes / 16) - 1 in 16 bits. */
-#define AGX_APPLE9_MAX_LINEAR_STRIDE (1u << 20)
 
 bool agx_apple9_texture_format_supported(enum pipe_format format);
 
@@ -48,6 +43,7 @@ struct agx_apple9_render_stage {
    uint32_t preamble_offset, preamble_size;
    uint32_t ubo_mask;
    uint32_t scratch_size;
+   uint32_t atomic_frame_size;
    uint16_t publication_count;
    bool publication_count_valid;
    uint32_t resource_ssbo_mask, resource_write_mask;
@@ -72,6 +68,7 @@ struct agx_apple9_render_stage {
    struct agx_apple9_varying_layout varyings;
    struct agx_apple9_interp_mask apple9_linear_mask, apple9_flat_mask;
    bool apple9_reads_z;
+   bool apple9_reads_w;
    bool reads_primitive_id;
    bool writes_point_size;
    bool writes_layer_viewport;
@@ -202,6 +199,55 @@ agx_g15_extra_rt_format(enum pipe_format format)
    return !list || agx_g15_feature_allowed(list, name);
 }
 
+/* Formats that the tile programs and the fragment compiler know besides those
+ * of agx_g15_extra_rt_format. The OpenGL driver does not use them as targets
+ * yet. */
+static inline bool
+agx_apple9_more_rt_format(enum pipe_format format)
+{
+   switch (format) {
+   /* Kept as half floats in the tile. */
+   case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R32G32_FLOAT:
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+   case PIPE_FORMAT_R8_SNORM:
+   case PIPE_FORMAT_R8G8_SNORM:
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32G32_UINT:
+   case PIPE_FORMAT_R32G32B32A32_UINT:
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_SINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R32_SINT:
+   case PIPE_FORMAT_R32G32_SINT:
+   case PIPE_FORMAT_R32G32B32A32_SINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* The G15 gate actually applied: fragment shaders that read the tile
  * (blending, logic ops) are admitted unless ASAHI_G15_ALLOW names a list
  * without blend (or none). Qualified discard and non-perspective
@@ -247,6 +293,36 @@ agx_g15_graphics_stage_allowed(const struct agx_apple9_render_stage *s,
       t.texture_mask = 0;
       t.sampler_mask = 0;
    }
+
+   /* Points: the size written by the vertex shader and gl_PointCoord. Same
+    * encoding as on M4, run on a J613 through Vulkan. ASAHI_G15_POINTS=0 turns
+    * them off. */
+   const char *points = AGX_ENV("ASAHI_G15_POINTS");
+   if (!(points && !strcmp(points, "0"))) {
+      t.writes_point_size = false;
+      t.reads_point_coord = false;
+   }
+
+   /* gl_FragCoord.z and gl_PrimitiveID, one coefficient each. Both are run on
+    * a J613 through Vulkan. ASAHI_G15_FRAGMENT_INPUTS=0 admits none. */
+   const char *inputs = AGX_ENV("ASAHI_G15_FRAGMENT_INPUTS");
+   if (!(inputs && !strcmp(inputs, "0"))) {
+      t.apple9_reads_z = false;
+      t.reads_primitive_id = false;
+   }
+
+   /* The layer written by the vertex shader: only the Vulkan driver has
+    * renders with layers, and only if the kernel takes them. */
+   if (!fragment)
+      t.writes_layer_viewport = false;
+
+   /* Register spills: as in compute, the frame sizes in the launch record are
+    * all it takes. ASAHI_G15_GRAPHICS_SCRATCH=0 turns them off. */
+   const char *scratch = AGX_ENV("ASAHI_G15_GRAPHICS_SCRATCH");
+   if (!(scratch && !strcmp(scratch, "0")) &&
+       t.scratch_size <= AGX_APPLE9_MAX_SCRATCH_BYTES &&
+       !(t.scratch_size & 15))
+      t.scratch_size = 0;
 
    /* Transform feedback: the capture variant of a vertex shader stores its
     * outputs to the XFB target buffers. Only that variant may store (piglit:
@@ -302,6 +378,9 @@ struct agx_apple9_render_pipeline {
    bool flatshade_first;
    uint32_t restart_index;
 
+   /* From agx_apple9_upload_viewports, or 0 for that of the draw. */
+   uint32_t viewports;
+
 };
 
 /* CPU snapshot used while encoding a draw and for adjacent state reuse.
@@ -337,6 +416,64 @@ struct agx_apple9_uniform_draw {
 };
 
 void agx_apple9_initialize_entries(struct agx_device *dev);
+
+/* A shader that chooses the viewport needs all of them: the index is not
+ * checked. Their scissors follow each other from the draw's index on. */
+#define AGX_APPLE9_MAX_VIEWPORTS 16
+struct agx_apple9_viewport {
+   float translate[3], scale[3];
+   uint16_t scissor_min[2], scissor_max[2];
+};
+
+uint32_t agx_apple9_upload_viewports(
+   struct agx_pool *context_pool,
+   const struct agx_apple9_viewport viewports[AGX_APPLE9_MAX_VIEWPORTS]);
+
+/* Contents of the private buffer at AGX_APPLE9_GRAPHICS_SYSVAL_BINDING, for
+ * graphics and compute. The compiler reads it at the offsets it defines. */
+struct agx_apple9_texture_info {
+   uint32_t width, height;
+   /* 3D depth, or layer count of the view. */
+   uint32_t depth;
+   uint32_t levels;
+   uint32_t samples;
+   /* Texel buffers only: width counts texels, and three-component 32-bit
+    * formats are read as single components with a swizzle of 3 bits each. */
+   uint32_t is_rgb32;
+   uint32_t swizzle;
+   /* Components that read one instead of zero outside of the texture. */
+   uint32_t outside_ones;
+};
+
+struct agx_apple9_sysvals {
+   float blend_constant[4];
+   float sampler_bias[AGX_APPLE9_SAMPLER_BIAS_COUNT];
+   struct agx_apple9_texture_info textures[32];
+   /* Zero if the vertex shader writes the point size. */
+   float point_size;
+   uint32_t pad[3];
+   uint32_t polygon_stipple[32];
+};
+
+static_assert(offsetof(struct agx_apple9_sysvals, sampler_bias) ==
+                 AGX_APPLE9_SAMPLER_BIAS_OFFSET, "compiler layout");
+static_assert(offsetof(struct agx_apple9_sysvals, textures) ==
+                 AGX_APPLE9_TEXTURE_INFO_OFFSET, "compiler layout");
+static_assert(sizeof(struct agx_apple9_texture_info) ==
+                 AGX_APPLE9_TEXTURE_INFO_STRIDE, "compiler layout");
+static_assert(offsetof(struct agx_apple9_sysvals, point_size) ==
+                 AGX_APPLE9_POINT_SIZE_OFFSET, "compiler layout");
+static_assert(offsetof(struct agx_apple9_sysvals, polygon_stipple) ==
+                 AGX_APPLE9_POLYGON_STIPPLE_OFFSET, "compiler layout");
+static_assert(sizeof(struct agx_apple9_sysvals) ==
+                 AGX_APPLE9_GRAPHICS_SYSVAL_SIZE, "compiler layout");
+
+/* Set the stage's table of buffer addresses (vertex = 0, fragment = 1) from
+ * draw->buffers, reusing the previous draw's table if the addresses match. */
+void agx_apple9_upload_buffer_table(struct agx_pool *pool,
+                                    struct agx_apple9_uniform_draw *draw,
+                                    const struct agx_apple9_uniform_draw *previous,
+                                    unsigned stage);
 
 bool agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
                              struct agx_pool *context_pool,
@@ -427,6 +564,17 @@ bool agx_apple9_prepare_compute_dispatch(
    const struct agx_apple9_compute_geometry *geometry,
    uint64_t preamble_address, uint64_t *launch_address);
 
+/* Append one dispatch record for a launch prepared from the same geometry.
+ * indirect is the address of the indirect command; with indirect_local it
+ * holds thread counts and local sizes. Returns the size of the record, or
+ * zero if the state is invalid. Its last word is the barrier. */
+size_t agx_apple9_dispatch_size(const struct agx_apple9_compute_geometry *geometry,
+                                bool indirect_local);
+size_t agx_apple9_emit_dispatch(
+   void *out, uint64_t launch,
+   const struct agx_apple9_compute_geometry *geometry, uint64_t indirect,
+   bool indirect_local, const struct agx_apple9_compute_profile *profile);
+
 bool agx_apple9_emit_direct_dispatch(
    void *out, uint64_t launch, const uint32_t global[3],
    const uint32_t local[3], const struct agx_apple9_compute_profile *profile);
@@ -446,12 +594,6 @@ bool agx_apple9_emit_indirect_dispatch(
 
 void agx_apple9_pack_r32f_texture(void *out, uint64_t address, uint32_t width,
                                   uint32_t height, uint32_t stride_B);
-
-bool agx_apple9_sampler_wrap_supported(unsigned wrap);
-void agx_apple9_pack_sampler(void *out, bool min_linear, bool mag_linear,
-                              unsigned mip_filter, float min_lod, float max_lod,
-                         unsigned wrap_s, unsigned wrap_t, unsigned max_anisotropy);
-void agx_apple9_pack_nearest_sampler(void *out);
 
 /*
  * Apple9 command and shader ABIs are intentionally kept outside the older

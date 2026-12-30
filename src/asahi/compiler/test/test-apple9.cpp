@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <string>
 #include "agx_apple9_ir.h"
 #include "agx_apple9_machine.h"
 #include "agx_compile_apple9.h"
@@ -249,6 +250,35 @@ TEST(Apple9Packer, PerspectiveMultiplyNamesCoefficientAndBoundsRegisters)
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&project, phys, &packed, &reason));
    EXPECT_FALSE(agx_apple9_encoding_accepts_gpr(
       AGX_APPLE9_ENC_FLOAT2_PROJECT, AGX_APPLE9_OPERAND_SRC0, 63, 16));
+}
+
+TEST(Apple9Packer, InterpolationPositionKeepsALiveSource)
+{
+   /* Bit 0 of the last byte ends the life of the source. */
+   const uint8_t phys[] = {3, 8};
+   agx_apple9_vir_instr position = {
+      .op = AGX_APPLE9_VIR_INTERPOLATION_POSITION,
+      .encoding = AGX_APPLE9_ENC_INTERPOLATION_POSITION,
+      .dest = 0,
+      .dest_components = 1,
+      .src = {1},
+      .nr_srcs = 1,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+   };
+   for (unsigned sample = 0; sample < 2; ++sample) {
+      for (unsigned live = 0; live < 2; ++live) {
+         position.immediate = sample;
+         position.live_after_mask = live;
+         agx_apple9_packed_instruction packed = {};
+         const char *reason = nullptr;
+         ASSERT_TRUE(
+            agx_apple9_pack_vir_instruction(&position, phys, &packed, &reason));
+         const uint8_t expected[] = {0xaf, 0x04, 0x54, 0x06, 0x03, 0x20, 0x0a,
+                                     (uint8_t)(sample * 2 + !live)};
+         ASSERT_EQ(packed.length, sizeof(expected));
+         EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
+      }
+   }
 }
 
 TEST(Apple9Packer, ReciprocalPacksHandoffLifetimeAndNativeResultHint)
@@ -3391,6 +3421,62 @@ apple9_counted_loop_shader(bool with_continue)
    return b.shader;
 }
 
+/* Both sides of the last if leave the loop, so the end of its body cannot be
+ * reached, but it is still a predecessor of the loop header. */
+static nir_shader *
+apple9_unreachable_latch_shader(bool nested_if)
+{
+   nir_builder b = apple9_compute_builder("apple9_unreachable_latch");
+   nir_def *gid = apple9_global_id_x(&b);
+   nir_def *initial = nir_iadd_imm(&b, gid, 5);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *entry = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   nir_block *header = nir_loop_first_block(loop);
+   nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+   nir_phi_instr_add_src(phi, entry, initial);
+
+   apple9_store_output(&b, gid, nir_imul_imm(&b, &phi->def, 3));
+   nir_def *next = nir_ixor(&b, &phi->def, gid);
+   nir_def *odd = nir_ine_imm(&b, nir_iand_imm(&b, next, 1), 0);
+   nir_if *nif = nir_push_if(&b, odd);
+   apple9_store_output(&b, gid, next);
+   nir_jump(&b, nir_jump_break);
+   nir_push_else(&b, nif);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, nif);
+   if (nested_if) {
+      nir_def *dead = nir_iadd_imm(&b, next, 9);
+      nir_if *inner = nir_push_if(&b, nir_ult_imm(&b, dead, 7));
+      apple9_store_output(&b, gid, dead);
+      nir_pop_if(&b, inner);
+   }
+   nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), next);
+   nir_pop_loop(&b, loop);
+
+   b.cursor = nir_after_phis(header);
+   nir_builder_instr_insert(&b, &phi->instr);
+   nir_validate_shader(b.shader, "Apple9 unreachable latch test");
+   return b.shader;
+}
+
+TEST(Apple9Compiler, UnreachableLoopLatch)
+{
+   for (bool nested_if : {false, true}) {
+      SCOPED_TRACE(nested_if);
+      nir_shader *nir = apple9_unreachable_latch_shader(nested_if);
+      struct agx_shader_part compiled = {};
+      struct agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      EXPECT_TRUE(
+         agx_compile_apple9_tiny(nir, &compiled, &profile, &reason))
+         << (reason ? reason : "unknown");
+      free(compiled.binary);
+      ralloc_free(nir);
+   }
+}
+
 static nir_shader *
 apple9_nested_loop_shader()
 {
@@ -5142,20 +5228,16 @@ TEST(Apple9Compiler, IntegerAndFloatDoNotDependOnInputCount)
    }
 }
 
-TEST(Apple9Compiler, CoherentAccessAndVolatileRestriction)
+TEST(Apple9Compiler, CoherentAndVolatileAccessCompile)
 {
    for (enum gl_access_qualifier access : {ACCESS_VOLATILE, ACCESS_COHERENT}) {
+      SCOPED_TRACE(access == ACCESS_VOLATILE ? "volatile" : "coherent");
       nir_shader *nir = apple9_ssbo_reduce_shader(2, false, access);
       struct agx_shader_part compiled = {};
       const char *reason = nullptr;
-      bool ok = agx_compile_apple9_tiny(nir, &compiled, nullptr, &reason);
-      if (access == ACCESS_COHERENT) {
-         EXPECT_TRUE(ok) << (reason ? reason : "no diagnostic");
-         free(compiled.binary);
-      } else {
-         EXPECT_FALSE(ok);
-         EXPECT_NE(reason, nullptr);
-      }
+      EXPECT_TRUE(agx_compile_apple9_tiny(nir, &compiled, nullptr, &reason))
+         << (reason ? reason : "no diagnostic");
+      free(compiled.binary);
       ralloc_free(nir);
    }
 }
@@ -7286,7 +7368,7 @@ TEST(Apple9Compiler, VertexTextureSamplingUsesExplicitLod)
 
 TEST(Apple9Compiler, VolumeCubeArrayAndShadowAcceptDynamicCoordinatesAndLod)
 {
-   for (unsigned kind = 0; kind < 5; ++kind)
+   for (unsigned kind = 0; kind < 6; ++kind)
    for (auto op : {nir_texop_txl, nir_texop_txb})
    for (bool reverse : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
@@ -7299,12 +7381,13 @@ TEST(Apple9Compiler, VolumeCubeArrayAndShadowAcceptDynamicCoordinatesAndLod)
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, shadow ? 3 : 2);
       tex->op = op;
       tex->sampler_dim = kind == 0 ? GLSL_SAMPLER_DIM_3D :
-                         kind == 1 ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D;
+                         kind == 1 || kind == 5 ? GLSL_SAMPLER_DIM_CUBE
+                                                : GLSL_SAMPLER_DIM_2D;
       tex->dest_type = nir_type_float32;
       tex->is_shadow = shadow;
-      tex->is_array = kind == 4;
+      tex->is_array = kind >= 4;
       tex->is_new_style_shadow = scalar;
-      tex->coord_components = shadow ? 2 : 3;
+      tex->coord_components = shadow ? 2 : kind == 5 ? 4 : 3;
       tex->texture_index = 3;
       tex->sampler_index = 7;
       unsigned c = reverse ? 1 : 0;
@@ -8026,10 +8109,11 @@ TEST(Apple9Compiler, SixteenApiSamplersLeaveRoomForTexelFetch)
    ralloc_free(b.shader);
 }
 
-TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
+TEST(Apple9Compiler, TextureOffsetsAreNativeOrFetchedPerMip)
 {
    for (unsigned kind = 0; kind < 3; ++kind)
-   for (bool shadow : {false, true}) {
+   for (bool shadow : {false, true})
+   for (bool constant : {false, true}) {
       if (kind == 2 && shadow)
          continue;
       nir_builder b = nir_builder_init_simple_shader(
@@ -8053,8 +8137,10 @@ TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
       tex->src[1].src_type = nir_tex_src_lod;
       tex->src[1].src = nir_src_for_ssa(lod);
       tex->src[2].src_type = nir_tex_src_offset;
-      tex->src[2].src = nir_src_for_ssa(kind == 2 ? nir_imm_ivec3(&b, 1, -2, 3)
-                                                      : nir_imm_ivec2(&b, 1, -2));
+      nir_def *x = constant ? nir_imm_int(&b, 1) : nir_f2i32(&b, lod);
+      nir_def *y = nir_imm_int(&b, -2);
+      tex->src[2].src = nir_src_for_ssa(
+         kind == 2 ? nir_vec3(&b, x, y, nir_imm_int(&b, 3)) : nir_vec2(&b, x, y));
       if (shadow) {
          tex->src[3].src_type = nir_tex_src_comparator;
          tex->src[3].src = nir_src_for_ssa(nir_imm_float(&b, .4));
@@ -8082,10 +8168,57 @@ TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
       agx_shader_part compiled = {};
       ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason)) << (reason ?: "");
       EXPECT_EQ(compiled.info.apple9_texture_mask, 1u << 7);
-      EXPECT_EQ(compiled.info.apple9_sampler_mask, 0u);
-      EXPECT_TRUE(compiled.info.apple9_uses_texel_fetch);
+      /* Constant offsets are part of the sample instruction, others of its
+       * operands. Only for 3D textures is it not known how. */
+      const bool native = constant || kind != 2;
+      EXPECT_EQ(compiled.info.apple9_sampler_mask, native ? 1u << 5 : 0u);
+      EXPECT_EQ(compiled.info.apple9_uses_texel_fetch, !native);
       free(compiled.binary);
       ralloc_free(b.shader);
+   }
+}
+
+/* Forms that ran on a T8122, against Aurora's encoder. */
+TEST(Apple9Compiler, TextureHandlesAreRegisterPairs)
+{
+   const struct {
+      uint8_t handles, dest, reg[2];
+      const char *bytes;
+   } cases[] = {
+      {1, 4, {2}, "25a00cb8b0008024000280000100002000000000"},
+      {2, 4, {2}, "25800cb8b4008024000200010100800000000000"},
+      {3, 8, {4, 6}, "45c00cb8bc008024000280010100802000000000"},
+   };
+   for (const auto &c : cases) {
+      struct agx_apple9_vir_instr ins = {};
+      ins.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
+      ins.encoding = AGX_APPLE9_ENC_TEXTURE_LOD;
+      ins.texture_fetch = true;
+      ins.dest_components = 4;
+      ins.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ins.texture_handles = c.handles;
+      uint8_t phys[12] = {0, 1, 2, 3, c.dest};
+      ins.dest = 4;
+      for (unsigned i = 0; i < 4; ++i)
+         ins.src[i] = i;
+      ins.nr_srcs = 4;
+      for (unsigned h = 0; h < (c.handles == 3 ? 2u : 1u); ++h) {
+         for (unsigned i = 0; i < 2; ++i) {
+            phys[8 + 2 * h + i] = c.reg[h] + i;
+            ins.src[ins.nr_srcs++] = 8 + 2 * h + i;
+         }
+      }
+      struct agx_apple9_packed_instruction packed;
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason))
+         << (reason ?: "");
+      std::string hex;
+      for (unsigned i = 0; i < packed.length; ++i) {
+         char byte[3];
+         snprintf(byte, sizeof(byte), "%02x", packed.bytes[i]);
+         hex += byte;
+      }
+      EXPECT_EQ(hex, c.bytes);
    }
 }
 

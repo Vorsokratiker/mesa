@@ -33,7 +33,7 @@
 #include "util/rwlock.h"
 #include "util/u_range.h"
 #include "agx_bg_eot.h"
-#include "agx_apple9.h"
+#include "asahi/lib/agx_apple9.h"
 #include "agx_helpers.h"
 #include "agx_nir_texture.h"
 
@@ -295,6 +295,8 @@ struct agx_uncompiled_shader {
       uint64_t inputs_read;
       uint64_t inputs_flat_shaded;
       uint64_t inputs_linear_shaded;
+      /* Colours with an explicit qualifier, which glShadeModel leaves alone */
+      uint64_t colors_qualified;
       uint8_t cull_distance_size;
       bool has_edgeflags;
       bool uses_draw_id;
@@ -586,7 +588,7 @@ struct asahi_fs_shader_key {
    struct agx_apple9_blend apple9_blend[PIPE_MAX_COLOR_BUFS];
    struct agx_apple9_sampler_key apple9_samplers[32];
 };
-static_assert(sizeof(struct asahi_fs_shader_key) == 1740, "no holes");
+static_assert(sizeof(struct asahi_fs_shader_key) == 1868, "no holes");
 
 union asahi_shader_key {
    struct asahi_vs_shader_key vs;

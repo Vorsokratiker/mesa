@@ -20,6 +20,7 @@
 #include "pool.h"
 #include "shader_enums.h"
 
+#include "hk_apple9.h"
 #include "hk_private.h"
 #include "hk_shader.h"
 
@@ -30,6 +31,8 @@
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
+#include "asahi/lib/agx_apple9.h"
+#include "asahi/lib/agx_apple9_descriptor.h"
 #include "vk_command_buffer.h"
 
 #include <stdio.h>
@@ -76,9 +79,15 @@ struct hk_root_descriptor_table {
          /* Address of geometry param buffer if GS is used, else 0 */
          uint64_t geometry_params;
 
+         /* Where the fragment shaders count samples (Apple9) */
+         uint64_t occlusion_query;
+
          /* Pipeline statistics queries. This is a base address with flags. */
          uint64_t pipeline_stats;
          VkQueryPipelineStatisticFlags pipeline_stats_flags;
+
+         /* The counter of the fragment shader among them (Apple9) */
+         uint64_t fs_statistic;
 
          float blend_constant[4];
          uint16_t no_epilog_discard;
@@ -250,6 +259,11 @@ struct hk_graphics_state {
     */
    uint64_t xfb_query[4];
 
+   /* VK_EXT_primitives_generated_query, and the counters of the current
+    * geometry shader draw that are for this query and for xfb_query. */
+   uint64_t prims_query[4];
+   uint64_t shared_prims[4];
+
    struct hk_index_buffer_state index;
    enum agx_primitive topology;
    enum agx_object_type object_type;
@@ -415,6 +429,16 @@ struct hk_cs {
     * restart indices is complicated and just checking the saved value is cheap.
     */
    uint32_t restart_index;
+
+   /* Apple9: memory of the targets and the primitives drawn so far */
+   struct drm_asahi_attachment apple9_color[HK_MAX_RTS], apple9_depth,
+      apple9_stencil;
+   uint64_t apple9_prims;
+   /* A draw of this render has a fragment shader that stores. Each pixel has
+    * one fragment waiting for its shader. An opaque draw replaces it, others
+    * shade it first: so no draw after it is opaque. */
+   bool apple9_keep_hidden;
+   bool apple9_writes_memory; /* a vertex or fragment shader stores */
 };
 
 /*
@@ -466,6 +490,14 @@ struct hk_cmd_buffer {
    struct {
       struct hk_graphics_state gfx;
       struct hk_compute_state cs;
+
+      /* VK_EXT_conditional_rendering, see hk_condition(). */
+      struct {
+         uint64_t address;
+         bool inverted;
+         /* Inside of vkCmdClearAttachments of the application */
+         bool clear;
+      } condition;
    } state;
 
    struct {
@@ -512,10 +544,37 @@ struct hk_cmd_buffer {
 
    /* Owned large BOs */
    struct util_dynarray large_bos;
+
+   /* Apple9 launch and resource records, and render state with the VDM
+    * streams. Set up by hk_apple9_init_pools.
+    */
+   struct agx_pool apple9_pool, apple9_context_pool;
+
+   /* Apple9: the draw before in the same control stream, for reuse */
+   struct agx_apple9_uniform_draw apple9_previous;
+   bool apple9_has_previous;
+
+   /* Apple9: draw parameters of the application, while the stages before the
+    * rasterizer are recorded */
+   struct agx_draw apple9_api_draw;
+   unsigned apple9_draw_id;
+
+   /* Apple9: last texture (0) and sampler (1) table per stage
+    * (vertex, fragment, compute), for reuse */
+   struct {
+      uint64_t address;
+      uint32_t size;
+      uint8_t data[17 * AGX_APPLE9_TEXTURE_TABLE_STRIDE];
+   } apple9_tables[3][2];
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
+
+bool hk_rast_discard(struct hk_cmd_buffer *cmd);
+
+uint64_t hk_condition(struct hk_cmd_buffer *cmd, uint64_t args, unsigned words,
+                      enum agx_barrier barrier);
 
 extern const struct vk_command_buffer_ops hk_cmd_buffer_ops;
 
@@ -584,6 +643,7 @@ hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
    return hk_pool_alloc_internal(cmd, size, alignment, true);
 }
 
+struct agx_ptr hk_alloc_vdm(struct hk_cmd_buffer *cmd, size_t size);
 void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 uint32_t hk_default_sample_positions(unsigned nr_samples);
 
@@ -594,7 +654,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if ((*ptr) == NULL) {
       /* Allocate root control stream */
       size_t initial_size = 65536;
-      struct agx_ptr root = hk_pool_alloc(cmd, initial_size, 1024);
+      struct agx_ptr root = compute ? hk_pool_alloc(cmd, initial_size, 1024)
+                                    : hk_alloc_vdm(cmd, initial_size);
       if (!root.cpu)
          return NULL;
 
@@ -709,13 +770,16 @@ hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 }
 
 void hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);
+void hk_apple9_fill_stream(struct hk_cmd_buffer *cmd, struct hk_cs **ptr);
+bool hk_cs_is_apple9(const struct hk_cs *cs);
 
 static void
 hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
 
-   if (cs && cs->stats.cmds == 0) {
+   if (cs && cs->stats.cmds == 0 &&
+       (!cs->cr.process_empty_tiles || !hk_cs_is_apple9(cs))) {
       hk_optimize_empty_vdm(cmd);
    } else if (cs) {
       /* Scissor and depth bias arrays are staged to dynamic arrays on the
@@ -844,10 +908,15 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_shader *s, struct agx_grid grid,
                             struct agx_workgroup local_size)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (hk_cs_is_apple9(cs)) {
+      hk_apple9_dispatch_prerast(cmd, s, grid, local_size);
+      return;
+   }
+
    if (agx_is_shader_empty(&s->b))
       return;
 
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    uint32_t usc = hk_upload_usc_words(cmd, s, s->only_linked);
 
    hk_reserve_scratch(cmd, cs, s);

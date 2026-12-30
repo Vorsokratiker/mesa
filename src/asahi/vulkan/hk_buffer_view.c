@@ -11,6 +11,7 @@
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
 
+#include "agx_apple9.h"
 #include "agx_helpers.h"
 #include "agx_nir_texture.h"
 #include "agx_pack.h"
@@ -32,6 +33,21 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
 
    if (agx_vbo_supports_format(p_format))
       features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+
+   if (hk_is_apple9(&pdev->dev)) {
+      if (agx_apple9_texture_format_supported(p_format) &&
+          !util_format_is_compressed(p_format) &&
+          !util_format_is_depth_or_stencil(p_format) &&
+          util_is_power_of_two_nonzero(util_format_get_blocksize(p_format)))
+         features |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+      if (hk_apple9_is_storage_format(p_format))
+         features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+      if (p_format == PIPE_FORMAT_R32_UINT || p_format == PIPE_FORMAT_R32_SINT)
+         features |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
+      return features;
+   }
 
    if (ail_pixel_format[p_format].texturable &&
        !util_format_is_depth_or_stencil(p_format)) {
@@ -156,6 +172,33 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       cfg.levels = 1;
    };
 
+   if (hk_is_apple9(&device->dev)) {
+      /* minTexelBufferOffsetAlignment */
+      assert(!tail_offset_B);
+      agx_apple9_pack_buffer_texture(
+         view->apple9_texture, &view->tex, ro_base,
+         AGX_TEXTURE_BUFFER_WIDTH * util_format_get_blocksize(format),
+         util_format_is_srgb(format));
+      view->apple9_storage = (struct hk_apple9_storage_image){
+         .address = rw_base,
+         .tile_w_log2 = HK_APPLE9_LINEAR,
+         .size = {view->vk.elements, 1, 1},
+         .format = hk_apple9_is_storage_format(format)
+                      ? hk_apple9_format_word(format)
+                      : 0,
+      };
+      view->apple9_info = (struct agx_apple9_texture_info){
+         .width = view->vk.elements,
+         .outside_ones = hk_apple9_outside_ones(format, NULL),
+      };
+      VkResult result = hk_apple9_add_texture(device, view->apple9_texture,
+                                              &view->apple9_index);
+      if (result != VK_SUCCESS) {
+         vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
+         return result;
+      }
+   }
+
    *pBufferView = hk_buffer_view_to_handle(view);
 
    return VK_SUCCESS;
@@ -171,5 +214,6 @@ hk_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
    if (!view)
       return;
 
+   hk_apple9_remove_texture(device, view->apple9_index);
    vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
 }

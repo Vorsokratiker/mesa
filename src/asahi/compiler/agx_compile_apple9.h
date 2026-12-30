@@ -69,6 +69,23 @@ bool agx_compile_apple9_fragment(nir_shader *nir,
 #define AGX_APPLE9_SAMPLER_BIAS_COUNT 32
 #define AGX_APPLE9_TEXTURE_INFO_OFFSET (16 + AGX_APPLE9_SAMPLER_BIAS_COUNT * sizeof(float))
 #define AGX_APPLE9_TEXTURE_INFO_STRIDE 32
+/* What a texel fetch outside of the texture returns; float or integer. */
+struct nir_builder;
+nir_def *agx_nir_apple9_outside_texel(struct nir_builder *b,
+                                      const nir_tex_instr *tex, bool floating);
+
+/* A texture may have a texture_handle source instead of its texture_index: a
+ * vector of the index in the texture table and the address (low, high) of its
+ * agx_apple9_texture_info. Its sampler_handle has the index in the sampler
+ * table and the LOD bias. Entry 0 of that sampler table is for fetches. Either
+ * all textures of a shader have handles or none. */
+nir_def *agx_nir_apple9_texture_info(struct nir_builder *b,
+                                     const nir_tex_instr *tex, unsigned field);
+static inline bool
+agx_apple9_has_texture_handle(const nir_tex_instr *tex)
+{
+   return nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0;
+}
 #define AGX_APPLE9_POINT_SIZE_OFFSET (AGX_APPLE9_TEXTURE_INFO_OFFSET + 32 * AGX_APPLE9_TEXTURE_INFO_STRIDE)
 #define AGX_APPLE9_POLYGON_STIPPLE_OFFSET (AGX_APPLE9_POINT_SIZE_OFFSET + 16)
 #define AGX_APPLE9_GRAPHICS_SYSVAL_SIZE (AGX_APPLE9_POLYGON_STIPPLE_OFFSET + 32 * 4)
@@ -93,6 +110,8 @@ struct agx_apple9_blend {
    uint8_t alpha_to_coverage : 1;
    uint8_t alpha_to_one : 1;
    uint8_t multisample_disabled : 1;
+   /* The shader's sample mask counts with one sample too (Vulkan). */
+   uint8_t single_sample_mask : 1;
    uint8_t logicop_enable : 1;
    uint8_t advanced_mode, advanced_overlap;
    uint8_t src_premultiplied, dst_premultiplied;
@@ -239,6 +258,8 @@ agx_apple9_block_export_format(enum pipe_format format)
 enum agx_apple9_sampler_flags {
    AGX_APPLE9_CUSTOM_BORDER = 1 << 0,
    AGX_APPLE9_CLAMP_SHADOW_REFERENCE = 1 << 1,
+   /* No texture is bound: everything reads zero. */
+   AGX_APPLE9_NULL_TEXTURE = 1 << 2,
 };
 
 struct agx_apple9_sampler_key {
@@ -246,10 +267,15 @@ struct agx_apple9_sampler_key {
    float border[4];
    uint8_t wrap[3];
    uint8_t min_filter, mag_filter, mip_filter, compare_func, seamless_cube_map;
+   /* Coordinates in texels of level 0, without mipmaps. */
+   uint32_t unnormalized;
    float min_lod, max_lod, lod_bias;
    unsigned max_anisotropy;
 };
 
+struct nir_builder;
+bool agx_nir_lower_apple9_unnormalized(struct nir_builder *b,
+                                       nir_tex_instr *tex, void *key);
 bool agx_nir_lower_apple9_texture_offsets(
    nir_shader *nir, const struct agx_apple9_sampler_key key[32],
    const char **reason);
@@ -262,6 +288,16 @@ struct agx_apple9_texture_mapping {
 
 #define AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY (1 << 0)
 #define AGX_APPLE9_TEXTURE_LOD_QUERY (1 << 1)
+/* A gather of tex->component, and an offset in the packed word of a gather or
+ * sample. */
+#define AGX_APPLE9_TEXTURE_GATHER (1 << 2)
+#define AGX_APPLE9_TEXTURE_OFFSET_WORD (1 << 3)
+/* A constant texel offset, four signed bits each for X, Y and Z. */
+#define AGX_APPLE9_TEXTURE_OFFSET_SHIFT 8
+
+/* The offset of a sample in that form, or -1 if it is not constant or out of
+ * range. */
+int agx_apple9_constant_texture_offset(const nir_tex_instr *tex);
 
 bool agx_nir_lower_apple9_sampler_state(
    nir_shader *nir, const struct agx_apple9_sampler_key key[32],
@@ -307,6 +343,10 @@ struct agx_apple9_vertex_layout {
    /* UBO containing first vertex/base vertex and base instance, respectively.
     * It may point into an indirect descriptor written by the GPU. */
    uint16_t draw_params_ubo;
+   /* For robust access: a UBO with the number of elements of each attribute, as
+    * 32-bit words from count_offset on. Others read zero. */
+   bool check_elements;
+   uint16_t count_ubo, count_offset;
    bool clip_halfz;      /* Convert GL [-w,w] depth to hardware [0,w]. */
    uint8_t clip_distance_enable;
    bool capture_xfb;
@@ -316,7 +356,7 @@ struct agx_apple9_vertex_layout {
    bool xfb_flatshade_first;
    bool
       ignore_point_size; /* Valid only when rasterizing non-point primitives. */
-   enum pipe_format format[16];
+   enum pipe_format format[16]; /* NONE reads 0, 0, 0, 1. */
    uint32_t offset[16]; /* Attribute byte offset within its vertex buffer. */
    uint8_t
       buffer[16]; /* Gallium vertex-buffer binding, independent of location. */

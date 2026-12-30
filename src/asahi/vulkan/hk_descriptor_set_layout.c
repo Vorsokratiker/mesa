@@ -6,6 +6,7 @@
  */
 #include "hk_descriptor_set_layout.h"
 
+#include "hk_apple9.h"
 #include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -33,6 +34,17 @@ hk_descriptor_stride_align_for_type(
    const VkMutableDescriptorTypeListEXT *type_list, uint32_t *stride,
    uint32_t *alignment)
 {
+   if (hk_is_apple9(&pdev->dev) &&
+       (type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+        type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+        type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+        type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+        type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)) {
+      *stride = sizeof(struct hk_apple9_image_descriptor);
+      *alignment = 16;
+      return;
+   }
+
    switch (type) {
    case VK_DESCRIPTOR_TYPE_SAMPLER:
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
@@ -67,7 +79,7 @@ hk_descriptor_stride_align_for_type(
    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
       *stride = *alignment = 0;
       if (type_list == NULL)
-         *stride = *alignment = HK_MAX_DESCRIPTOR_SIZE;
+         *stride = HK_MAX_DESCRIPTOR_SIZE, *alignment = 32;
       for (unsigned i = 0; type_list && i < type_list->descriptorTypeCount;
            i++) {
          /* This shouldn't recurse */

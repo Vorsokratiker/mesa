@@ -15,6 +15,9 @@
 #include "vulkan/vulkan_core.h"
 
 #include "agx_bo.h"
+#include "agx_apple9.h"
+#include "agx_g15_graphics.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
@@ -34,6 +37,17 @@
  */
 #define HK_SPARSE_ALIGN_B 65536
 
+/* ETC2 and ASTC are untested on Apple9. */
+static bool
+is_bc_format(enum pipe_format format)
+{
+   const enum util_format_layout layout =
+      util_format_description(format)->layout;
+   return layout == UTIL_FORMAT_LAYOUT_S3TC ||
+          layout == UTIL_FORMAT_LAYOUT_RGTC ||
+          layout == UTIL_FORMAT_LAYOUT_BPTC;
+}
+
 static VkFormatFeatureFlags2
 hk_get_image_plane_format_features(struct hk_physical_device *pdev,
                                    VkFormat vk_format, VkImageTiling tiling)
@@ -49,6 +63,53 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    enum pipe_format p_format = hk_format_to_pipe_format(vk_format);
    if (p_format == PIPE_FORMAT_NONE)
       return 0;
+
+   /* Proven on the GPU, by the OpenGL driver or here. */
+   if (hk_is_apple9(&pdev->dev)) {
+      if ((p_format == PIPE_FORMAT_Z32_FLOAT ||
+           p_format == PIPE_FORMAT_Z16_UNORM ||
+           p_format == PIPE_FORMAT_S8_UINT ||
+           p_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) &&
+          tiling == VK_IMAGE_TILING_OPTIMAL)
+         return VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT |
+                VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+      if (util_format_is_depth_or_stencil(p_format) ||
+          !util_is_power_of_two_nonzero(util_format_get_blocksize(p_format)) ||
+          !ail_pixel_format[p_format].texturable ||
+          (util_format_is_compressed(p_format)
+              ? tiling == VK_IMAGE_TILING_LINEAR || !is_bc_format(p_format)
+              : !agx_apple9_texture_format_supported(p_format)))
+         return 0;
+
+      VkFormatFeatureFlags2 features = VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                                       VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
+                                       VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                                       VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                                       VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+      const struct util_format_channel_description *channel =
+         &util_format_description(p_format)->channel[0];
+      if (!channel->pure_integer &&
+          !(channel->type == UTIL_FORMAT_TYPE_FLOAT && channel->size == 32))
+         features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+      if (hk_apple9_is_target_format(p_format,
+                                     tiling == VK_IMAGE_TILING_LINEAR))
+         features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                     VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
+                     (channel->pure_integer
+                         ? 0
+                         : VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
+      if (hk_apple9_is_storage_format(p_format))
+         features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                     VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+      if (p_format == PIPE_FORMAT_R32_UINT || p_format == PIPE_FORMAT_R32_SINT)
+         features |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
+      return features;
+   }
 
    /* NPOT formats only supported for texel buffers */
    if (!util_is_power_of_two_nonzero(util_format_get_blocksize(p_format)))
@@ -216,6 +277,10 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    } else if (format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
       format = (plane == 0) ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_S8_UINT;
    }
+
+   /* The Apple9 tile programs only take uncompressed images. */
+   if (hk_is_apple9(dev))
+      return false;
 
    /* Allow disabling compression for debugging */
    if (dev->debug & AGX_DBG_NOCOMPRESS)
@@ -650,7 +715,13 @@ hk_GetPhysicalDeviceSparseImageFormatProperties2(
    const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
    uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
 {
+   VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
    VkResult result;
+
+   if (!pdev->vk.supported_features.sparseResidencyImage2D) {
+      *pPropertyCount = 0;
+      return;
+   }
 
    /* Check if the given format info is valid first before returning sparse
     * props.  The easiest way to do this is to just call
@@ -903,6 +974,39 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       };
 
       ail_make_miptree(&image->planes[plane].layout);
+
+      /* The G15 kernel driver checks the size of a render target as if it
+       * were linear. Narrow tiled images are smaller, so pad them, as the
+       * OpenGL driver does (agx_resource_create_with_modifiers).
+       */
+      struct ail_layout *layout = &image->planes[plane].layout;
+      if (hk_is_apple9(&dev->dev) && layout->tiling != AIL_TILING_LINEAR &&
+          (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              /* blits */
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT))) {
+         uint64_t need = layout->level_offsets_B[0] +
+                         agx_g15_graphics_target_stride(layout->width_px) *
+                            (uint64_t)layout->height_px;
+         layout->size_B = MAX2(layout->size_B, align64(need, AIL_CACHELINE));
+      }
+
+      /* The depth unit works in whole pages, also at the edge of the last
+       * layer of a small image. The page sizes are those of the kernel driver
+       * (g15_zs_page_px).
+       */
+      if (hk_is_apple9(&dev->dev) && layout->tiling != AIL_TILING_LINEAR &&
+          (image->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+         const unsigned bytes = util_format_get_blocksize(layout->format) *
+                                layout->sample_count_sa;
+         const unsigned page_w = bytes <= 2 ? 128 : bytes <= 8 ? 64 : 32;
+         const unsigned page_h = bytes == 1 ? 128 : bytes <= 4 ? 64 : 32;
+         uint64_t need =
+            layout->level_offsets_B[0] +
+            (uint64_t)layout->layer_stride_B * (layout->depth_px - 1) +
+            (uint64_t)DIV_ROUND_UP(layout->width_px, page_w) *
+               DIV_ROUND_UP(layout->height_px, page_h) * AIL_PAGESIZE;
+         layout->size_B = MAX2(layout->size_B, need);
+      }
    }
 
    return VK_SUCCESS;

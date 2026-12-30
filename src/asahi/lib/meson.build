@@ -4,6 +4,11 @@
 # SPDX-License-Identifier: MIT
 
 libasahi_lib_files = files(
+  'agx_apple9.c',
+  'agx_apple9_descriptor.c',
+  'agx_apple9_geometry.c',
+  'agx_apple9_launch.c',
+  'agx_apple9_tile.c',
   'agx_bo.c',
   'agx_border.c',
   'agx_device.c',
@@ -72,6 +77,7 @@ if with_tests
     executable(
       'libasahi_tests',
       files(
+        'tests/test-apple9-descriptor.cpp',
         'tests/test-packing.cpp',
         'tests/test-tilebuffer.cpp',
       ),
@@ -79,6 +85,29 @@ if with_tests
       gnu_symbol_visibility : 'hidden',
       dependencies: [idep_gtest, idep_agx_pack, idep_mesautil],
       link_with : [libasahi_lib, libasahi_layout],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+  test(
+    'agx_apple9_launcher_tests',
+    executable(
+      'agx_apple9_launcher_tests',
+      files('tests/test-apple9-launch.cpp', 'tests/test-g15-compute.cpp',
+            'agx_apple9_launch.c'),
+      include_directories : [inc_src],
+      dependencies : [idep_gtest, idep_mesautil],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+  test(
+    'agx_apple9_geometry_tests',
+    executable(
+      'agx_apple9_geometry_tests',
+      files('tests/test-apple9-geometry.cpp', 'agx_apple9_geometry.c'),
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir],
     ),
     suite : ['asahi'],
     protocol : 'gtest',

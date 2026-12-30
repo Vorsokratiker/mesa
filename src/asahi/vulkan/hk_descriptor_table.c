@@ -89,6 +89,7 @@ hk_descriptor_table_finish(struct hk_device *dev,
                            struct hk_descriptor_table *table)
 {
    agx_bo_unreference(&dev->dev, table->bo);
+   table->bo = NULL;
    vk_free(&dev->vk.alloc, table->free_table);
    simple_mtx_destroy(&table->mutex);
 }

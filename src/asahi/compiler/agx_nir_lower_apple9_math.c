@@ -151,6 +151,9 @@ math_filter(const nir_instr *instr, UNUSED const void *data)
    if (instr->type != nir_instr_type_alu)
       return false;
    const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   /* Half precision sine and cosine take the same way at full precision. */
+   if (alu->def.bit_size == 16)
+      return alu->op == nir_op_fsin || alu->op == nir_op_fcos;
    return alu->def.bit_size == 32 &&
           (alu->op == nir_op_iabs || alu->op == nir_op_fsin || alu->op == nir_op_fcos ||
            alu->op == nir_op_fcanonicalize);
@@ -162,6 +165,9 @@ lower_math(nir_builder *b, nir_instr *instr, UNUSED void *data)
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    nir_def *source = nir_mov_alu(b, alu->src[0], alu->def.num_components);
    nir_def *components[NIR_MAX_VEC_COMPONENTS];
+   const bool half = alu->def.bit_size == 16;
+   if (half)
+      source = nir_f2f32(b, source);
    for (unsigned i = 0; i < alu->def.num_components; ++i) {
       nir_def *x = nir_channel(b, source, i);
       if (alu->op == nir_op_iabs) {
@@ -175,7 +181,8 @@ lower_math(nir_builder *b, nir_instr *instr, UNUSED void *data)
          components[i] = lower_sincos(b, x, alu->op == nir_op_fcos);
       }
    }
-   return nir_vec(b, components, alu->def.num_components);
+   nir_def *result = nir_vec(b, components, alu->def.num_components);
+   return half ? nir_f2f16(b, result) : result;
 }
 
 bool

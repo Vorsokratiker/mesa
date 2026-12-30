@@ -11,6 +11,7 @@
 #include "agx_pack.h"
 #include "agx_scratch.h"
 #include "agx_tilebuffer.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_descriptor_set.h"
@@ -45,6 +46,11 @@ void
 hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
 {
    assert(cs->type == HK_CS_CDM);
+
+   /* Every Apple9 dispatch record ends in a barrier */
+   if (hk_is_apple9(&dev->dev))
+      return;
+
    assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
           "caller must ensure space");
 
@@ -88,6 +94,31 @@ static void
 dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid)
 {
    struct hk_shader *s = hk_only_variant(cmd->state.cs.shader);
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
+      uint64_t *args = &cmd->state.cs.descriptors.root.cs.group_count_addr;
+      const uint64_t conditional = hk_condition(cmd, *args, 3, AGX_BARRIER_ALL);
+      if (conditional) {
+         *args = conditional;
+         grid = agx_grid_indirect(conditional);
+      }
+      const uint16_t *size = s->b.info.workgroup_size;
+      const uint64_t stat = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT);
+      if (hk_stat_enabled(stat)) {
+         libagx_increment_cs_invocations(
+            cmd, agx_1d(1), AGX_BARRIER_ALL,
+            cmd->state.cs.descriptors.root.cs.group_count_addr, stat,
+            size[0] * size[1] * size[2]);
+      }
+      if (!agx_is_indirect(grid)) {
+         for (unsigned i = 0; i < 3; ++i)
+            grid.count[i] *= size[i];
+      }
+      hk_apple9_dispatch(cmd, &cmd->current_cs.cs, s, grid,
+                         agx_workgroup(size[0], size[1], size[2]));
+      return;
+   }
+
    if (agx_is_shader_empty(&s->b))
       return;
 

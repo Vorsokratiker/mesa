@@ -20,6 +20,13 @@ struct hk_buffer {
 
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
+
+   /** Memory of a non-sparse buffer. */
+   struct agx_bo *bo;
+   uint64_t bo_offset;
+
+   /** Second mapping for index fetch on Apple9, made on first use. */
+   struct agx_va *low_va;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_buffer, vk.base, VkBuffer,

@@ -18,6 +18,7 @@
 #include "agx_tilebuffer.h"
 #include "agx_usc.h"
 #include "agx_uvs.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -102,10 +103,13 @@ print_draw(struct agx_draw d, FILE *fp)
    fprintf(fp, "\n");
 }
 
-static bool
+bool
 hk_rast_discard(struct hk_cmd_buffer *cmd)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+
+   if (dyn->rs.rasterizer_discard_enable)
+      return true;
 
    /* A non-zero rasterization stream acts as a rasterizer discard unless
     * there's a multistream geometry shader bound.
@@ -115,7 +119,7 @@ hk_rast_discard(struct hk_cmd_buffer *cmd)
       return !gs || !gs->variants[HK_GS_VARIANT_COUNT].info.gs.multistream;
    }
 
-   return dyn->rs.rasterizer_discard_enable;
+   return false;
 }
 
 static void
@@ -568,6 +572,17 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    hk_merge_render_iview(
       render, render->depth_att.iview ?: render->stencil_att.iview, true);
 
+   /* On Apple9 the render is as large as the depth buffer: that size is the
+    * only one that is known to work. The render area is inside of all
+    * attachments, and tiles leave the rest of a larger colour target alone.
+    */
+   const unsigned full_width = render->cr.width;
+   const unsigned full_height = render->cr.height;
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev) && render->cr.zls_width) {
+      render->cr.width = render->cr.zls_width;
+      render->cr.height = render->cr.zls_height;
+   }
+
    /* Infer for attachmentless. samples is inferred at draw-time. */
    render->cr.width =
       MAX2(render->cr.width, render->area.offset.x + render->area.extent.width);
@@ -610,8 +625,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     */
    bool incomplete_render_area =
       render->area.offset.x > 0 || render->area.offset.y > 0 ||
-      render->area.extent.width < render->cr.width ||
-      render->area.extent.height < render->cr.height ||
+      render->area.extent.width < MAX2(render->cr.width, full_width) ||
+      render->area.extent.height < MAX2(render->cr.height, full_height) ||
       (render->view_mask &&
        render->view_mask != BITFIELD64_MASK(render->cr.layers));
 
@@ -621,15 +636,24 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
               render->view_mask ? " multiview" : "",
               incomplete_render_area ? " incomplete" : "");
 
-   render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
-                                        incomplete_render_area);
-   render->cr.bg.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, false, true, incomplete_render_area);
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
+      if (!hk_apple9_begin_rendering(cmd, pRenderingInfo,
+                                     incomplete_render_area)) {
+         /* Draws check for the programs. */
+         memset(&render->cr.eot, 0, sizeof(render->cr.eot));
+         return;
+      }
+   } else {
+      render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
+                                           incomplete_render_area);
+      render->cr.bg.partial = hk_build_bg_eot(cmd, pRenderingInfo, false, true,
+                                              incomplete_render_area);
 
-   render->cr.eot.main =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, false, incomplete_render_area);
-   render->cr.eot.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, true, incomplete_render_area);
+      render->cr.eot.main = hk_build_bg_eot(cmd, pRenderingInfo, true, false,
+                                            incomplete_render_area);
+      render->cr.eot.partial = hk_build_bg_eot(cmd, pRenderingInfo, true, true,
+                                               incomplete_render_area);
+   }
 
    render->cr.isp_bgobjvals = 0x300;
 
@@ -887,8 +911,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          .layerCount = render->view_mask ? 1 : render->layer_count,
       };
 
+      /* The clear of a load operation has no condition. */
+      const uint64_t condition = cmd->state.condition.address;
+      cmd->state.condition.address = 0;
       hk_CmdClearAttachments(hk_cmd_buffer_to_handle(cmd), clear_count,
                              clear_att, 1, &clear_rect);
+      cmd->state.condition.address = condition;
    } else {
       /* If a tile is empty, we do not want to process it, as the redundant
        * roundtrip of memory-->tilebuffer-->memory wastes a tremendous amount of
@@ -985,6 +1013,21 @@ hk_CmdEndRendering(VkCommandBuffer commandBuffer)
    }
 }
 
+/* For programs, which write to it */
+static uint64_t
+hk_heap_address(struct hk_device *dev)
+{
+   return dev->apple9.heap ? dev->apple9.heap->addr : dev->heap->va->addr;
+}
+
+/* For the index buffer of a draw */
+static uint64_t
+hk_heap_index_address(struct hk_device *dev)
+{
+   return dev->apple9.heap_indices ? dev->apple9.heap_indices->addr
+                                   : dev->heap->va->addr;
+}
+
 static void
 hk_init_heap(const void *data)
 {
@@ -995,6 +1038,10 @@ hk_init_heap(const void *data)
 
    size_t size = 128 * 1024 * 1024;
    dev->heap = agx_bo_create(&dev->dev, size, 0, 0, "Geometry heap");
+   if (hk_is_apple9(&dev->dev) && !hk_apple9_map_heap(dev)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      vk_device_set_lost(&dev->vk, "no address space for the geometry heap");
+   }
 
    /* The geometry state buffer is initialized here and then is treated by
     * the CPU as rodata, even though the GPU uses it for scratch internally.
@@ -1003,7 +1050,7 @@ hk_init_heap(const void *data)
    struct poly_heap *map = agx_bo_map(dev->rodata.bo) + off;
 
    *map = (struct poly_heap){
-      .base = dev->heap->va->addr,
+      .base = hk_heap_address(dev),
       .size = size,
    };
 }
@@ -1065,6 +1112,8 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
                                             range_el, 0, index_size_B);
 
       params.index_buffer_range_el = range_el;
+      /* Apple9 shaders read the size, others have it in their prolog. */
+      params.index_size_B = index_size_B;
    }
 
    if (gfx->shaders[MESA_SHADER_TESS_EVAL] ||
@@ -1107,7 +1156,7 @@ hk_gs_in_prim(struct hk_cmd_buffer *cmd)
       return vk_topology_to_mesa(dyn->ia.primitive_topology);
 }
 
-static enum mesa_prim
+enum mesa_prim
 hk_rast_prim(struct hk_cmd_buffer *cmd)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -1128,6 +1177,18 @@ hk_rast_prim(struct hk_cmd_buffer *cmd)
          return hk_gs_in_prim(cmd);
       }
    }
+}
+
+/* A counter for libagx_move_statistic(). */
+static uint64_t
+hk_alloc_counter(struct hk_cmd_buffer *cmd)
+{
+   struct agx_ptr T = hk_pool_alloc(cmd, 16, 16);
+   if (!T.cpu)
+      return AGX_SCRATCH_PAGE_ADDRESS;
+
+   memset(T.cpu, 0, 16);
+   return T.gpu;
 }
 
 static uint64_t
@@ -1154,7 +1215,12 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct poly_geometry_params params;
    poly_geometry_params_init(&params, mode, wg_size);
 
-   params.flat_outputs = fs->info.fs.interp.flat;
+   if (!fs)
+      params.flat_outputs = 0;
+   else if (hk_is_apple9(&dev->dev))
+      params.flat_outputs = fs->info.fs_flat;
+   else
+      params.flat_outputs = fs->info.fs.interp.flat;
 
    if (gfx->xfb_enabled) {
       for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
@@ -1179,6 +1245,14 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       } else {
          params.xfb_prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
          params.prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
+      }
+
+      gfx->shared_prims[i] = 0;
+      if (gfx->prims_query[i] && !q) {
+         params.prims_generated_counter[i] = gfx->prims_query[i];
+      } else if (gfx->prims_query[i]) {
+         gfx->shared_prims[i] = hk_alloc_counter(cmd);
+         params.prims_generated_counter[i] = gfx->shared_prims[i];
       }
 
       /* TODO: Optimize out? */
@@ -1206,7 +1280,7 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          /* Need to allocate heap if we haven't yet */
          hk_heap(cmd);
 
-         cmd->geom_index_buffer = dev->heap->va->addr;
+         cmd->geom_index_buffer = hk_heap_index_address(dev);
          cmd->geom_index_count = dev->heap->size;
       } else {
          cmd->geom_index_count =
@@ -1225,16 +1299,21 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       cmd->geom_instance_count = params.draw.instance_count;
 
       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+         /* The hardware reads it, see hk_apple9_map_heap. */
          params.output_index_buffer =
-            hk_pool_alloc(cmd, cmd->geom_index_count * 4, 4).gpu;
+            hk_pool_alloc_internal(cmd, cmd->geom_index_count * 4, 4,
+                                   hk_is_apple9(&dev->dev)).gpu;
 
          cmd->geom_index_buffer = params.output_index_buffer;
       }
    }
 
    if (gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED) {
-      cmd->geom_index_buffer =
-         hk_pool_upload(cmd, count->info.gs.topology, gsi->max_indices * 4, 4);
+      struct agx_ptr indices = hk_pool_alloc_internal(
+         cmd, align(gsi->max_indices, 4), 4, hk_is_apple9(&dev->dev));
+      if (indices.cpu)
+         memcpy(indices.cpu, count->info.gs.topology, gsi->max_indices);
+      cmd->geom_index_buffer = indices.gpu;
    }
 
    desc->root_dirty = true;
@@ -1283,7 +1362,7 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
    size_t draw_stride_B = draw_stride_el * sizeof(uint32_t);
 
    /* heap is allocated by hk_heap */
-   args.patch_coord_buffer = dev->heap->va->addr;
+   args.patch_coord_buffer = hk_heap_address(dev);
 
    if (!agx_is_indirect(draw.b)) {
       unsigned in_patches = draw.b.count[0] / args.input_patch_size;
@@ -1351,7 +1430,7 @@ hk_build_meta_shader_locked(struct hk_device *dev, struct hk_internal_key *key,
    hk_preprocess_nir_internal(dev->vk.physical, b.shader);
 
    struct hk_api_shader *s;
-   if (hk_compile_shader(dev, &info, NULL, NULL, NULL, &s) != VK_SUCCESS)
+   if (hk_compile_shader(dev, &info, NULL, NULL, NULL, NULL, &s) != VK_SUCCESS)
       return NULL;
 
    /* ..and cache it before we return. The key is on the stack right now, so
@@ -1441,7 +1520,7 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
                                 AGX_BARRIER_ALL | AGX_PREGFX, ia,
                                 poly_compact_prim(prim));
 
-   return agx_draw_indexed_indirect(ia.out_draw, dev->heap->va->addr,
+   return agx_draw_indexed_indirect(ia.out_draw, hk_heap_index_address(dev),
                                     dev->heap->size, draw.index_size,
                                     false /* restart */);
 }
@@ -1514,13 +1593,18 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Launch the vertex shader first */
-   hk_reserve_scratch(cmd, cs, vs);
-   hk_dispatch_with_usc(dev, cs, &vs->b.info,
-                        hk_upload_usc_words(cmd, vs,
-                                            vs->info.stage == MESA_SHADER_VERTEX
-                                               ? gfx->linked[MESA_SHADER_VERTEX]
-                                               : vs->only_linked),
-                        grid_vs, wg);
+   if (hk_is_apple9(&dev->dev)) {
+      hk_apple9_dispatch_prerast(cmd, vs, grid_vs, wg);
+   } else {
+      hk_reserve_scratch(cmd, cs, vs);
+      hk_dispatch_with_usc(
+         dev, cs, &vs->b.info,
+         hk_upload_usc_words(cmd, vs,
+                             vs->info.stage == MESA_SHADER_VERTEX
+                                ? gfx->linked[MESA_SHADER_VERTEX]
+                                : vs->only_linked),
+         grid_vs, wg);
+   }
 
    /* Transform feedback and various queries require extra dispatching,
     * determine if we need that here.
@@ -1534,6 +1618,8 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
    bool xfb_or_queries =
       main->info.gs.xfb || (root->draw.pipeline_stats_flags & gs_queries);
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx->prims_query); ++i)
+      xfb_or_queries |= gfx->prims_query[i] != 0;
 
    if (xfb_or_queries) {
       /* If we need counts, launch the count shader and prefix sum the results. */
@@ -1552,6 +1638,16 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       perf_debug(dev, "Transform feedback / geometry query");
       hk_dispatch_with_local_size(cmd, cs, pre_gs, agx_1d(1),
                                   agx_workgroup(1, 1, 1));
+
+      for (unsigned i = 0; i < ARRAY_SIZE(gfx->shared_prims); ++i) {
+         if (gfx->shared_prims[i]) {
+            libagx_move_statistic(cmd, agx_1d(1),
+                                  AGX_BARRIER_ALL | AGX_PREGFX,
+                                  gfx->shared_prims[i], gfx->prims_query[i],
+                                  gfx->xfb_query[i] + sizeof(uint64_t),
+                                  AGX_SCRATCH_PAGE_ADDRESS);
+         }
+      }
    }
 
    /* Pre-rast geometry shader */
@@ -1569,7 +1665,9 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          return agx_draw_indexed(cmd->geom_index_count,
                                  cmd->geom_instance_count, 0, 0, 0,
                                  cmd->geom_index_buffer,
-                                 cmd->geom_index_count * 4, index_size, true);
+                                 cmd->geom_index_count *
+                                    agx_index_size_to_B(index_size),
+                                 index_size, true);
       }
    } else {
       if (agx_is_indirect(draw.b)) {
@@ -1648,17 +1746,24 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* First launch the VS and TCS */
-   hk_reserve_scratch(cmd, cs, vs);
-   hk_reserve_scratch(cmd, cs, tcs);
+   struct agx_workgroup wg_tcs =
+      agx_workgroup(tcs->info.tess.tcs_output_patch_size, 1, 1);
+   if (hk_is_apple9(&dev->dev)) {
+      hk_apple9_dispatch_prerast(cmd, vs, grid_vs, agx_workgroup(64, 1, 1));
+      hk_apple9_dispatch_prerast(cmd, tcs, grid_tcs, wg_tcs);
+   } else {
+      hk_reserve_scratch(cmd, cs, vs);
+      hk_reserve_scratch(cmd, cs, tcs);
 
-   hk_dispatch_with_usc(
-      dev, cs, &vs->b.info,
-      hk_upload_usc_words(cmd, vs, gfx->linked[MESA_SHADER_VERTEX]), grid_vs,
-      agx_workgroup(64, 1, 1));
+      hk_dispatch_with_usc(
+         dev, cs, &vs->b.info,
+         hk_upload_usc_words(cmd, vs, gfx->linked[MESA_SHADER_VERTEX]), grid_vs,
+         agx_workgroup(64, 1, 1));
 
-   hk_dispatch_with_usc(
-      dev, cs, &tcs->b.info, hk_upload_usc_words(cmd, tcs, tcs->only_linked),
-      grid_tcs, agx_workgroup(tcs->info.tess.tcs_output_patch_size, 1, 1));
+      hk_dispatch_with_usc(dev, cs, &tcs->b.info,
+                           hk_upload_usc_words(cmd, tcs, tcs->only_linked),
+                           grid_tcs, wg_tcs);
+   }
 
    /* First generate counts, then prefix sum them, and then tessellate. */
    libagx_tessellate(cmd, grid_tess, AGX_BARRIER_ALL | AGX_PREGFX, info.mode,
@@ -1670,7 +1775,8 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    libagx_tessellate(cmd, grid_tess, AGX_BARRIER_ALL | AGX_PREGFX, info.mode,
                      POLY_TESS_MODE_WITH_COUNTS, state);
 
-   return agx_draw_indexed_indirect(gfx->tess.out_draws, dev->heap->va->addr,
+   return agx_draw_indexed_indirect(gfx->tess.out_draws,
+                                    hk_heap_index_address(dev),
                                     dev->heap->size, AGX_INDEX_SIZE_U32, false);
 }
 
@@ -3213,7 +3319,9 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
 
-   if (!IS_SHADER_DIRTY(VERTEX) && !IS_SHADER_DIRTY(GEOMETRY))
+   /* On Apple9 it depends on more than the shaders. */
+   if (!hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev) &&
+       !IS_SHADER_DIRTY(VERTEX) && !IS_SHADER_DIRTY(GEOMETRY))
       return;
 
    /* If there's an application geometry shader, there's nothing to un/bind */
@@ -3224,6 +3332,15 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_shader *last_sw = hk_bound_sw_vs_before_gs(gfx);
    uint32_t xfb_outputs = last_sw->info.xfb_info.output_count;
    bool needs_gs = xfb_outputs;
+
+   /* Apple9 has no index buffer fetch in hardware vertex shaders. */
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
+      needs_gs = (xfb_outputs && gfx->xfb_enabled) ||
+                 (!gfx->shaders[MESA_SHADER_TESS_EVAL] &&
+                  (mesa_prim_has_adjacency(hk_gs_in_prim(cmd)) ||
+                   hk_apple9_fan_needs_gs(cmd)));
+      xfb_outputs = needs_gs ? xfb_outputs : 0;
+   }
 
    /* If we don't need a GS but we do have a passthrough, unbind it */
    if (!needs_gs) {
@@ -3240,9 +3357,16 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    *key = (struct poly_passthrough_gs_key){
       .prim = u_decomposed_prim(hk_gs_in_prim(cmd)),
-      .outputs = last_sw->b.info.outputs,
+      /* The patch ID is for geometry shaders of applications. */
+      .outputs = last_sw->b.info.outputs &
+                 ~BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID),
       .clip_distance_array_size = last_sw->info.clip_distance_array_size,
       .cull_distance_array_size = last_sw->info.cull_distance_array_size,
+      .primitive_id = hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev) &&
+                      gfx->shaders[MESA_SHADER_FRAGMENT] &&
+                      (hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT])
+                          ->info.fs_flat &
+                       BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID)),
    };
 
    for (uint32_t i = 0; i < NUM_TOTAL_VARYING_SLOTS; i++) {
@@ -3260,8 +3384,12 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       key->output_components[i] = num_comps ?: 4;
 
       /* We don't care about VS varying types in AGX, just set everything to
-       * uint32 to improve cache hits. */
-      key->output_types[i] = nir_type_uint32;
+       * uint32 to improve cache hits. What the hardware interprets stays float:
+       * the Apple9 compiler checks it.
+       */
+      key->output_types[i] = i == VARYING_SLOT_POS || i == VARYING_SLOT_PSIZ
+                                ? nir_type_float32
+                                : nir_type_uint32;
    }
 
    if (xfb_outputs) {
@@ -3278,6 +3406,114 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    gs = hk_meta_shader(dev, poly_nir_passthrough_gs, key, key_size);
    gs->is_passthrough = true;
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, gs);
+}
+
+/* Merge tess info before GS construction since that depends on gfx->tess.prim */
+static void
+hk_merge_tess_info(struct hk_graphics_state *gfx)
+{
+   if (gfx->shaders[MESA_SHADER_TESS_CTRL]) {
+      struct hk_api_shader *tcs = gfx->shaders[MESA_SHADER_TESS_CTRL];
+      struct hk_api_shader *tes = gfx->shaders[MESA_SHADER_TESS_EVAL];
+      struct hk_shader *tese = hk_any_variant(tes);
+      struct hk_shader *tesc = hk_only_variant(tcs);
+
+      gfx->tess.info =
+         hk_tess_info_merge(tese->info.tess.info, tesc->info.tess.info);
+
+      /* Determine primitive based on the merged state */
+      if (gfx->tess.info.points) {
+         gfx->tess.prim = MESA_PRIM_POINTS;
+      } else if (gfx->tess.info.mode == TESS_PRIMITIVE_ISOLINES) {
+         gfx->tess.prim = MESA_PRIM_LINES;
+      } else {
+         gfx->tess.prim = MESA_PRIM_TRIANGLES;
+      }
+   }
+}
+
+/* What hk_flush_gfx_state does for the older generations, for draws with stages
+ * before the rasterizer. */
+bool
+hk_apple9_needs_prerast(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   hk_merge_tess_info(gfx);
+   hk_handle_passthrough_gs(cmd, draw);
+   return gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+          gfx->shaders[MESA_SHADER_GEOMETRY];
+}
+
+struct agx_draw
+hk_apple9_launch_prerast(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
+   const bool tess = gfx->shaders[MESA_SHADER_TESS_EVAL];
+   const struct agx_draw nothing = {.b = agx_3d(0, 0, 0)};
+
+   /* Not a single patch */
+   if (tess && !agx_is_indirect(draw.b) &&
+       draw.b.count[0] < dyn->ts.patch_control_points)
+      return nothing;
+
+   desc->root.draw.provoking =
+      dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT ? 2
+      : hk_rast_prim(cmd) == MESA_PRIM_TRIANGLE_FAN                        ? 1
+                                                                           : 0;
+   desc->root.draw.api_gs = gs && !gs->is_passthrough;
+   desc->root.draw.rasterization_stream = dyn->rs.rasterization_stream;
+   desc->root.draw.vertex_params = hk_upload_vertex_params(cmd, draw);
+
+   struct agx_ptr tess_args = {0};
+   if (tess) {
+      tess_args = hk_pool_alloc(cmd, sizeof(struct poly_tess_params), 4);
+      if (!tess_args.cpu)
+         return nothing;
+      desc->root.draw.tess_params = tess_args.gpu;
+   }
+   if (gs)
+      desc->root.draw.geometry_params = hk_upload_geometry_params(cmd, draw);
+
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   desc->root_dirty = false;
+
+   if (tess)
+      hk_upload_tess_params(cmd, tess_args.cpu, draw);
+
+   struct hk_cs *cs =
+      hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+   if (!cs) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return nothing;
+   }
+   if (tess) {
+      /* With a geometry shader, that one counts. */
+      const uint64_t prims = gs ? 0 : gfx->prims_query[0];
+      const uint64_t c_prims =
+         gs ? 0
+            : hk_pipeline_stat_addr(
+                 cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT);
+      const uint64_t c_inv =
+         gs ? 0
+            : hk_pipeline_stat_addr(
+                 cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT);
+      const uint64_t counter = prims ? hk_alloc_counter(cmd) : 0;
+
+      draw = hk_launch_tess(cmd, cs, draw, prims ? counter : c_prims,
+                            prims ? AGX_SCRATCH_PAGE_ADDRESS : c_inv);
+      if (prims) {
+         libagx_move_statistic(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                               counter, prims, c_prims, c_inv);
+      }
+   }
+   if (gs)
+      draw = hk_launch_gs_prerast(cmd, cs, draw);
+   return draw;
 }
 
 static struct hk_cs *
@@ -3336,28 +3572,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    }
 #endif
 
-   /* Merge tess info before GS construction since that depends on
-    * gfx->tess.prim
-    */
-   if ((IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL)) &&
-       gfx->shaders[MESA_SHADER_TESS_CTRL]) {
-      struct hk_api_shader *tcs = gfx->shaders[MESA_SHADER_TESS_CTRL];
-      struct hk_api_shader *tes = gfx->shaders[MESA_SHADER_TESS_EVAL];
-      struct hk_shader *tese = hk_any_variant(tes);
-      struct hk_shader *tesc = hk_only_variant(tcs);
-
-      gfx->tess.info =
-         hk_tess_info_merge(tese->info.tess.info, tesc->info.tess.info);
-
-      /* Determine primitive based on the merged state */
-      if (gfx->tess.info.points) {
-         gfx->tess.prim = MESA_PRIM_POINTS;
-      } else if (gfx->tess.info.mode == TESS_PRIMITIVE_ISOLINES) {
-         gfx->tess.prim = MESA_PRIM_LINES;
-      } else {
-         gfx->tess.prim = MESA_PRIM_TRIANGLES;
-      }
-   }
+   if (IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL))
+      hk_merge_tess_info(gfx);
 
    /* TODO: Try to reduce draw overhead of this */
    hk_handle_passthrough_gs(cmd, draw);
@@ -3391,6 +3607,9 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    /* TODO: check if necessary, blob does this */
    cmd->state.gfx.index.buffer.range =
       align(cmd->state.gfx.index.buffer.range, 4);
+
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev))
+      hk_apple9_bind_index_buffer(cmd, buffer, offset);
 }
 
 void
@@ -3494,6 +3713,88 @@ hk_ia_update(struct hk_cmd_buffer *cmd, struct agx_draw draw,
    }
 }
 
+/* Counters that do not depend on what the shaders do. */
+void
+hk_apple9_count_input(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+{
+   static const VkQueryPipelineStatisticFlagBits bits[] = {
+      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT,
+   };
+   uint64_t stat[ARRAY_SIZE(bits)];
+   bool enabled = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(bits); ++i) {
+      stat[i] = hk_pipeline_stat_addr(cmd, bits[i]);
+      enabled |= hk_stat_enabled(stat[i]);
+   }
+   if (enabled)
+      hk_ia_update(cmd, draw, stat[0], stat[1], stat[2], stat[3], stat[4]);
+
+   /* The geometry shader or the tessellator counts what it generates. */
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (gfx->prims_query[0] && !gfx->shaders[MESA_SHADER_GEOMETRY] &&
+       !gfx->shaders[MESA_SHADER_TESS_EVAL]) {
+      const uint64_t none = AGX_SCRATCH_PAGE_ADDRESS;
+      hk_ia_update(cmd, draw, none, none, none, none, gfx->prims_query[0]);
+   }
+}
+
+/* VK_EXT_conditional_rendering, G15 only: commands of the application get
+ * indirect arguments, which are zeros if the condition does not hold. Copies
+ * and clears of the driver itself always run. Returns the address of the
+ * arguments to use, and 0 if there is no condition. */
+uint64_t
+hk_condition(struct hk_cmd_buffer *cmd, uint64_t args, unsigned words,
+             enum agx_barrier barrier)
+{
+   if (!cmd->state.condition.address ||
+       (cmd->in_meta && !cmd->state.condition.clear))
+      return 0;
+
+   uint64_t patched = hk_pool_alloc(cmd, words * sizeof(uint32_t), 8).gpu;
+   if (!patched)
+      return 0;
+
+   libagx_conditional_args(cmd, agx_1d(1), barrier, patched, args,
+                           cmd->state.condition.address, words,
+                           cmd->state.condition.inverted);
+   return patched;
+}
+
+static struct agx_draw
+hk_conditional_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+{
+   if (!cmd->state.condition.address ||
+       (cmd->in_meta && !cmd->state.condition.clear))
+      return draw;
+
+   uint64_t args = draw.b.ptr;
+   if (!agx_is_indirect(draw.b)) {
+      const uint32_t indexed[] = {draw.b.count[0], draw.b.count[1], draw.start,
+                                  draw.index_bias, draw.start_instance};
+      const uint32_t array[] = {draw.b.count[0], draw.b.count[1], draw.start,
+                                draw.start_instance};
+      args = draw.indexed ? hk_pool_upload(cmd, indexed, sizeof(indexed), 4)
+                          : hk_pool_upload(cmd, array, sizeof(array), 4);
+   }
+
+   uint64_t patched = args ? hk_condition(cmd, args, draw.indexed ? 5 : 4,
+                                          AGX_BARRIER_ALL | AGX_PREGFX)
+                           : 0;
+   if (!patched) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return draw;
+   }
+   return draw.indexed
+             ? agx_draw_indexed_indirect(patched, draw.index_buffer,
+                                         draw.index_buffer_range_B,
+                                         draw.index_size, draw.restart)
+             : agx_draw_indirect(patched);
+}
+
 static void
 hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
 {
@@ -3505,8 +3806,15 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
        (draw_.b.count[0] == 0 || draw_.b.count[1] == 0))
       return;
 
+   draw_ = hk_conditional_draw(cmd, draw_);
    draw_.restart = dyn->ia.primitive_restart_enable && draw_.indexed;
    draw_.index_size = cmd->state.gfx.index.size;
+
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
+      hk_foreach_view(cmd)
+         hk_apple9_draw(cmd, draw_id, draw_);
+      return;
+   }
 
    uint64_t stat_ia_verts = hk_pipeline_stat_addr(
       cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT);
@@ -3879,7 +4187,23 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
                                VkDeviceSize counterBufferOffset,
                                uint32_t counterOffset, uint32_t vertexStride)
 {
-   UNREACHABLE("TODO");
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_buffer, buffer, counterBuffer);
+
+   perf_debug(cmd, "Draw indirect byte count");
+
+   struct agx_ptr draw =
+      hk_pool_alloc(cmd, sizeof(VkDrawIndirectCommand), 4);
+   if (!draw.gpu)
+      return;
+
+   libagx_draw_byte_count(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                          draw.gpu,
+                          hk_buffer_address_ro(buffer, counterBufferOffset),
+                          counterOffset, vertexStride, instanceCount,
+                          firstInstance);
+
+   hk_draw_indirect_inner(commandBuffer, draw.gpu, 1, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3928,7 +4252,8 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       }
    }
 
-   for (unsigned i = 0; i < counterBufferCount; ++i) {
+   /* The array is optional whatever the count */
+   for (unsigned i = 0; pCounterBuffers && i < counterBufferCount; ++i) {
       if (pCounterBuffers[i] == VK_NULL_HANDLE)
          continue;
 
@@ -3986,11 +4311,18 @@ hk_CmdBeginConditionalRenderingEXT(
    VkCommandBuffer commandBuffer,
    const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
 {
-   UNREACHABLE("stub");
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_buffer, buffer, pConditionalRenderingBegin->buffer);
+
+   cmd->state.condition.address =
+      hk_buffer_address_ro(buffer, pConditionalRenderingBegin->offset);
+   cmd->state.condition.inverted = pConditionalRenderingBegin->flags &
+                                   VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
 }
 
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 {
-   UNREACHABLE("stub");
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.condition.address = 0;
 }

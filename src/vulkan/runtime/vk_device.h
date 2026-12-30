@@ -322,6 +322,10 @@ struct vk_device {
    uint32_t memory_report_count;
 
    struct vk_pipeline_robustness_state robustness_state;
+
+   /* Buffers need bounds checks even if a pipeline turns robustness off, for
+    * drivers whose null descriptors are buffers of size zero. */
+   bool always_check_buffers;
 };
 
 VK_DEFINE_HANDLE_CASTS(vk_device, base, VkDevice,

@@ -10,6 +10,8 @@
 #include "vulkan/vulkan_core.h"
 
 #include "agx_helpers.h"
+#include "hk_apple9.h"
+#include "pipe/p_defines.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_descriptor_set_layout.h"
@@ -58,6 +60,48 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
                               uint32_t binding, uint32_t elem,
                               VkDescriptorType descriptor_type)
 {
+   struct hk_device *dev =
+      container_of(set->layout->vk.base.device, struct hk_device, vk);
+   if (hk_is_apple9(&dev->dev)) {
+      const struct hk_descriptor_set_binding_layout *layout =
+         &set->layout->binding[binding];
+      struct hk_apple9_image_descriptor desc = {0};
+
+      if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER && info)
+         desc.view = hk_image_view_from_handle(info->imageView);
+      if (desc.view) {
+         desc.texture = descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+                           ? desc.view->apple9_input_index
+                           : desc.view->apple9_index;
+         if (desc.view->vk.format == VK_FORMAT_D16_UNORM)
+            desc.texture |= HK_APPLE9_TEXTURE_CLAMP_REFERENCE;
+         desc.info = desc.view->apple9_info;
+      }
+
+      if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+          descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+         desc.sampler = layout->immutable_samplers
+                           ? layout->immutable_samplers[elem]
+                           : hk_sampler_from_handle(info->sampler);
+      if (desc.sampler) {
+         const struct agx_apple9_sampler_key *key = &desc.sampler->apple9_key;
+         desc.sampler_word =
+            desc.sampler->apple9_index |
+            (desc.sampler->apple9_white_index
+             << HK_APPLE9_SAMPLER_WHITE_SHIFT);
+         if (key->flags & AGX_APPLE9_CUSTOM_BORDER)
+            desc.sampler_word |= HK_APPLE9_SAMPLER_CUSTOM_BORDER;
+         if (key->mip_filter == PIPE_TEX_MIPFILTER_NEAREST)
+            desc.sampler_word |= HK_APPLE9_SAMPLER_MIP_NEAREST;
+         if (key->unnormalized)
+            desc.sampler_word |= HK_APPLE9_SAMPLER_UNNORMALIZED;
+         desc.lod_bias = key->lod_bias;
+         memcpy(desc.border, key->border, sizeof(desc.border));
+      }
+      write_desc(set, binding, elem, &desc, sizeof(desc));
+      return;
+   }
+
    struct hk_sampled_image_descriptor desc[3] = {};
 
    /* "Zero" initialize */
@@ -151,12 +195,24 @@ write_storage_image_view_desc(struct hk_descriptor_set *set,
       assert(view->plane_count == 1);
       uint8_t plane = 0;
 
+      if (view->vk.base.device &&
+          hk_is_apple9(&container_of(view->vk.base.device, struct hk_device,
+                                     vk)->dev)) {
+         struct hk_apple9_storage_image image;
+         static_assert(sizeof(image) <= sizeof(desc), "fits the descriptor");
+         hk_apple9_fill_storage_image(&image, view);
+         write_desc(set, binding, elem, &image, sizeof(image));
+         return;
+      }
+
       desc.tex = view->planes[plane].ro_storage;
       desc.pbe = view->planes[plane].storage;
-   } else {
+   } else if (!hk_is_apple9(&container_of(set->layout->vk.base.device,
+                                          struct hk_device, vk)->dev)) {
       agx_set_null_texture(&desc.tex);
       agx_set_null_pbe(&desc.pbe);
    }
+   /* On Apple9, a null image is one of size zero. */
 
    write_desc(set, binding, elem, &desc, sizeof(desc));
 }
@@ -202,9 +258,28 @@ write_dynamic_buffer_desc(struct hk_descriptor_set *set,
 static void
 write_buffer_view_desc(struct hk_descriptor_set *set,
                        const VkBufferView bufferView, uint32_t binding,
-                       uint32_t elem)
+                       uint32_t elem, VkDescriptorType type)
 {
    struct hk_storage_image_descriptor desc = {};
+   if (hk_is_apple9(&container_of(set->layout->vk.base.device, struct hk_device,
+                                  vk)->dev)) {
+      const struct hk_buffer_view *view = hk_buffer_view_from_handle(bufferView);
+      static_assert(sizeof(struct hk_apple9_storage_image) <= sizeof(desc),
+                    "fits the descriptor");
+      if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
+         struct hk_apple9_image_descriptor texture = {.buffer = view};
+         if (view) {
+            texture.texture = view->apple9_index;
+            texture.info = view->apple9_info;
+         }
+         write_desc(set, binding, elem, &texture, sizeof(texture));
+         return;
+      }
+      if (view)
+         memcpy(&desc, &view->apple9_storage, sizeof(view->apple9_storage));
+      write_desc(set, binding, elem, &desc, sizeof(desc));
+      return;
+   }
    if (bufferView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(hk_buffer_view, view, bufferView);
 
@@ -262,7 +337,8 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
             write_buffer_view_desc(set, write->pTexelBufferView[j],
                                    write->dstBinding,
-                                   write->dstArrayElement + j);
+                                   write->dstArrayElement + j,
+                                   write->descriptorType);
          }
          break;
 
@@ -380,7 +456,8 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
          for (uint32_t j = 0; j < write->descriptorCount; j++) {
             write_buffer_view_desc(&set, write->pTexelBufferView[j],
                                    write->dstBinding,
-                                   write->dstArrayElement + j);
+                                   write->dstArrayElement + j,
+                                   write->descriptorType);
          }
          break;
 
@@ -740,7 +817,8 @@ hk_descriptor_set_write_template(
                data + entry->offset + j * entry->stride;
 
             write_buffer_view_desc(set, *bview, entry->binding,
-                                   entry->array_element + j);
+                                   entry->array_element + j,
+                                   entry->type);
          }
          break;
 

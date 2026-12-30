@@ -4,6 +4,7 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "hk_apple9.h"
 #include "hk_cmd_buffer.h"
 
 #include "agx_abi.h"
@@ -25,6 +26,7 @@
 #include "hk_shader.h"
 
 #include "libagx_dgc.h"
+#include "libagx_shaders.h"
 #include "pool.h"
 #include "shader_enums.h"
 #include "vk_pipeline_layout.h"
@@ -69,6 +71,12 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    }
 
    util_dynarray_clear(&cmd->large_bos);
+
+   if (cmd->apple9_pool.dev) {
+      agx_pool_cleanup(&cmd->apple9_pool);
+      agx_pool_cleanup(&cmd->apple9_context_pool);
+      cmd->apple9_pool.dev = NULL;
+   }
 }
 
 static void
@@ -155,6 +163,10 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->uses_heap = false;
 
    memset(&cmd->state, 0, sizeof(cmd->state));
+
+   /* These point into the memory that was just given back. */
+   memset(cmd->apple9_tables, 0, sizeof(cmd->apple9_tables));
+   cmd->apple9_has_previous = false;
 }
 
 const struct vk_command_buffer_ops hk_cmd_buffer_ops = {
@@ -193,7 +205,11 @@ hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
    if (size > HK_CMD_BO_SIZE) {
       uint32_t flags = usc ? AGX_BO_LOW_VA : 0;
       struct agx_bo *bo =
-         agx_bo_create(&dev->dev, size, flags, 0, "Large pool allocation");
+         agx_bo_create(&dev->dev, size, 0, flags, "Large pool allocation");
+      if (!bo) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return (struct agx_ptr){0};
+      }
 
       util_dynarray_append(&cmd->large_bos, bo);
       return (struct agx_ptr){
@@ -294,6 +310,46 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* On G15, a render leaves the stores of its shaders in a cache of the GPU, and
+ * the CPU does not see them. A compute stream after it writes them back. */
+static void
+flush_render_stores(struct hk_cmd_buffer *cmd)
+{
+   if (!hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev))
+      return;
+
+   bool pending = false;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM)
+         pending |= cs->apple9_writes_memory;
+      else if (cs->stats.cmds)
+         pending = false;
+   }
+   if (!pending)
+      return;
+
+   uint64_t address = hk_pool_alloc(cmd, 16, 16).gpu;
+   if (address)
+      libagx_fill_uint4(cmd, agx_1d(1), AGX_BARRIER_ALL, address, 0, 0, 0, 0,
+                        0);
+}
+
+/* A dispatch without a visible effect, for a stream that has to run. */
+void
+hk_apple9_fill_stream(struct hk_cmd_buffer *cmd, struct hk_cs **ptr)
+{
+   const uint64_t address = hk_pool_alloc(cmd, 16, 16).gpu;
+   if (!address)
+      return;
+
+   struct hk_cs *current = cmd->current_cs.cs;
+   cmd->current_cs.cs = *ptr;
+   libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL, address, 0);
+   *ptr = cmd->current_cs.cs;
+   if (ptr != &cmd->current_cs.cs)
+      cmd->current_cs.cs = current;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -303,11 +359,20 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           "must end rendering before ending the command buffer");
 
    perf_debug(cmd, "End command buffer");
+   flush_render_stores(cmd);
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
+   if (hk_is_apple9(&dev->dev)) {
+      /* Streams cannot be linked. Drop those that got no dispatch. */
+      list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+         if (cs->type == HK_CS_CDM && !cs->stats.cmds) {
+            list_del(&cs->node);
+            hk_cs_destroy(cs);
+         }
+      }
+   } else if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
       merge_control_streams(cmd);
    }
 
@@ -764,6 +829,12 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
                                                     : &cmd->current_cs.cs;
 
+   if (hk_is_apple9(&dev->dev)) {
+      hk_apple9_dispatch_precomp(cmd, target, prog, grid,
+                                 hk_pool_upload(cmd, data, data_size, 8));
+      return;
+   }
+
    struct hk_cs *cs = hk_cmd_buffer_get_cs_general(cmd, target, true);
    if (!cs)
       return;
@@ -776,6 +847,21 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
                                agx_usc_addr(&dev->dev, t.gpu), grid,
                                prog->b.workgroup);
+}
+
+bool
+hk_cs_is_apple9(const struct hk_cs *cs)
+{
+   return hk_is_apple9(&hk_cmd_buffer_device(cs->cmd)->dev);
+}
+
+struct agx_ptr
+hk_alloc_vdm(struct hk_cmd_buffer *cmd, size_t size)
+{
+   if (hk_is_apple9(&hk_cmd_buffer_device(cmd)->dev))
+      return hk_apple9_alloc_vdm(cmd, size);
+
+   return hk_pool_alloc(cmd, size, 1024);
 }
 
 void
@@ -794,6 +880,15 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;
    cs->cr.zls_control = render->cr.zls_control_partial;
+
+   if (hk_cs_is_apple9(cs)) {
+      hk_apple9_init_vdm(cmd, cs);
+      hk_apple9_set_attachments(cs, render);
+      cs->scissor = UTIL_DYNARRAY_INIT;
+      cs->depth_bias = UTIL_DYNARRAY_INIT;
+      hk_cmd_buffer_dirty_all(cmd);
+      return;
+   }
 
    /* Barrier to enforce GPU-CPU coherency, in case this batch is back to back
     * with another that caused stale data to be cached and the CPU wrote to it
@@ -862,10 +957,20 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * by the batch to simplify lifetime management for the BO.
     */
    size_t size = 65536;
-   struct agx_ptr T = hk_pool_alloc(cmd, size, 256);
+   struct agx_ptr T =
+      vdm ? hk_alloc_vdm(cmd, size) : hk_pool_alloc(cmd, size, 256);
 
    /* Jump from the old control stream to the new control stream */
-   agx_cs_jump(cs->current, T.gpu, vdm);
+   uint64_t target = T.gpu;
+   if (vdm && hk_cs_is_apple9(cs)) {
+      /* Links are relative to the render context, as the stream base and the
+       * state records are.
+       */
+      assert(target >= AGX_APPLE9_RENDER_CONTEXT_BASE &&
+             target - AGX_APPLE9_RENDER_CONTEXT_BASE <= UINT32_MAX);
+      target -= AGX_APPLE9_RENDER_CONTEXT_BASE;
+   }
+   agx_cs_jump(cs->current, target, vdm);
 
    /* Swap out the control stream */
    cs->current = T.cpu;
@@ -914,6 +1019,23 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   /* Nothing to do on Apple9: a clear that is stored keeps its stream. */
+   if (hk_cs_is_apple9(cs)) {
+      if (cs->timestamp.end.handle) {
+         /* Something has to take the time. */
+         struct hk_cs *stamp = NULL;
+         hk_apple9_fill_stream(cmd, &stamp);
+         if (stamp) {
+            stamp->timestamp = cs->timestamp;
+            list_del(&stamp->node);
+            list_add(&stamp->node, &cs->node);
+         }
+      }
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+      return;
+   }
 
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       clear_attachment_as_image(cmd, render, &render->color_att[i], ~0);

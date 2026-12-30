@@ -45,8 +45,13 @@ lower_texture_lod(nir_builder *b, nir_instr *instr, UNUSED void *data)
       packed = nir_ishl_imm(b, nir_iand_imm(b, fixed, 0xfff), 16);
       b->fp_math_ctrl = fp_math_ctrl;
    }
+   int offset = nir_tex_instr_src_index(tex, nir_tex_src_backend2);
+   if (offset >= 0)
+      packed = nir_ior(b, packed, tex->src[offset].src.ssa);
    nir_src_rewrite(&tex->src[source].src, packed);
    tex->src[source].src_type = nir_tex_src_backend1;
+   if (offset >= 0)
+      nir_tex_instr_remove_src(tex, offset);
    return true;
 }
 
@@ -57,16 +62,73 @@ agx_nir_lower_apple9_texture_lod(nir_shader *shader)
                                        nir_metadata_control_flow, NULL);
 }
 
-/* A texel offset is applied separately at each selected mip level, before
+int
+agx_apple9_constant_texture_offset(const nir_tex_instr *tex)
+{
+   int source = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   if (source < 0)
+      return -1;
+   nir_def *offset = tex->src[source].src.ssa;
+   unsigned packed = 0;
+   for (unsigned c = 0; c < offset->num_components; ++c) {
+      nir_scalar s = nir_scalar_resolved(offset, c);
+      if (c >= 3 || !nir_scalar_is_const(s))
+         return -1;
+      int64_t value = nir_scalar_as_int(s);
+      if (value < -8 || value > 7)
+         return -1;
+      packed |= (value & 0xf) << (4 * c);
+   }
+   return packed;
+}
+
+/* An offset from a register is in the word that also has the layer and the
+ * level, bias or, for gradients, only the layer. */
+static void
+lower_offset_word(nir_builder *b, nir_tex_instr *tex)
+{
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *offset = nir_steal_tex_src(tex, nir_tex_src_offset);
+   nir_def *x = nir_iand_imm(b, nir_channel(b, offset, 0), 0xf);
+   nir_def *word = nir_ishl_imm(b, x, 12);
+   if (offset->num_components > 1)
+      word = nir_ior(b, word,
+                     nir_ishl_imm(b, nir_channel(b, offset, 1), 28));
+   nir_tex_instr_add_src(tex, nir_tex_src_backend2, word);
+   tex->backend_flags |= AGX_APPLE9_TEXTURE_OFFSET_WORD;
+
+   if (tex->op == nir_texop_tex) {
+      const bool implicit = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+      tex->op = implicit ? nir_texop_txb : nir_texop_txl;
+      nir_tex_instr_add_src(tex, implicit ? nir_tex_src_bias : nir_tex_src_lod,
+                            nir_imm_float(b, 0));
+   }
+}
+
+/* The instruction itself takes constant offsets, and others of 2D textures.
+ * This is for 3D textures.
+ * A texel offset is applied separately at each selected mip level, before
  * wrapping and filtering. Express that contract with ordinary NIR fetches;
  * the backend supplies its private nearest sampler for those fetches. */
-static nir_def *
-texture_info(nir_builder *b, unsigned texture, unsigned field)
+nir_def *
+agx_nir_apple9_texture_info(nir_builder *b, const nir_tex_instr *tex,
+                            unsigned field)
 {
+   const int handle = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   if (handle >= 0) {
+      nir_def *base = nir_pack_64_2x32(
+         b, nir_channels(b, tex->src[handle].src.ssa, 0x6));
+      return nir_load_global(b, 1, 32, nir_iadd_imm(b, base, field * 4),
+                             .align_mul = 4,
+                             .access = ACCESS_NON_WRITEABLE |
+                                       ACCESS_CAN_REORDER |
+                                       ACCESS_CAN_SPECULATE);
+   }
    return nir_load_ubo(
       b, 1, 32, nir_imm_int(b, AGX_APPLE9_GRAPHICS_SYSVAL_BINDING),
       nir_imm_int(b, AGX_APPLE9_TEXTURE_INFO_OFFSET +
-                        texture * AGX_APPLE9_TEXTURE_INFO_STRIDE + field * 4),
+                        tex->texture_index * AGX_APPLE9_TEXTURE_INFO_STRIDE +
+                        field * 4),
       .align_mul = 4, .range = 4);
 }
 
@@ -80,6 +142,8 @@ wrap_texel(nir_builder *b, nir_def *i, nir_def *size, unsigned wrap)
       nir_def *j = nir_imod(b, i, period);
       return nir_imin(b, j, nir_isub(b, nir_iadd_imm(b, period, -1), j));
    }
+   if (wrap == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE)
+      i = nir_bcsel(b, nir_ilt_imm(b, i, 0), nir_inot(b, i), i);
    return nir_iclamp(b, i, nir_imm_int(b, 0), nir_iadd_imm(b, size, -1));
 }
 
@@ -124,7 +188,7 @@ struct offset_sample {
 
 static nir_def *
 fetch(nir_builder *b, const struct offset_sample *s, nir_def *coord,
-      nir_def *lod)
+      nir_def *lod, nir_def *outside)
 {
    nir_tex_instr *txf = nir_tex_instr_create(b->shader, 2);
    txf->op = nir_texop_txf;
@@ -141,10 +205,18 @@ fetch(nir_builder *b, const struct offset_sample *s, nir_def *coord,
    nir_def_init(&txf->instr, &txf->def,
                 s->tex->is_shadow ? 4 : s->tex->def.num_components, 32);
    nir_builder_instr_insert(b, &txf->instr);
+   nir_def *texel = &txf->def;
+   if (outside) {
+      nir_def *border[4];
+      for (unsigned c = 0; c < texel->num_components; ++c)
+         border[c] = nir_imm_int(b, fui(s->state->border[c]));
+      texel = nir_bcsel(b, outside, nir_vec(b, border, texel->num_components),
+                        texel);
+   }
    if (s->tex->is_shadow)
-      return compare_depth(b, s->comparator, nir_channel(b, &txf->def, 0),
+      return compare_depth(b, s->comparator, nir_channel(b, texel, 0),
                            s->state->compare_func);
-   return &txf->def;
+   return texel;
 }
 
 static nir_def *
@@ -166,14 +238,20 @@ filter_level(nir_builder *b, const struct offset_sample *s, nir_def *lod,
    unsigned count = linear ? 1u << s->dims : 1;
    nir_def *taps[8];
    for (unsigned tap = 0; tap < count; ++tap) {
-      nir_def *coord[4];
-      for (unsigned c = 0; c < s->dims; ++c)
-         coord[c] = wrap_texel(b, nir_iadd_imm(b, base[c], (tap >> c) & 1),
-                               size[c], s->state->wrap[c]);
+      nir_def *coord[4], *outside = NULL;
+      for (unsigned c = 0; c < s->dims; ++c) {
+         nir_def *i = nir_iadd_imm(b, base[c], (tap >> c) & 1);
+         if (s->state->wrap[c] == PIPE_TEX_WRAP_CLAMP_TO_BORDER) {
+            nir_def *out = nir_uge(b, i, size[c]);
+            outside = outside ? nir_ior(b, outside, out) : out;
+         }
+         coord[c] = wrap_texel(b, i, size[c], s->state->wrap[c]);
+      }
       if (s->tex->is_array)
          coord[s->dims] = s->layer;
       taps[tap] =
-         fetch(b, s, nir_vec(b, coord, s->dims + s->tex->is_array), lod);
+         fetch(b, s, nir_vec(b, coord, s->dims + s->tex->is_array), lod,
+               outside);
    }
    /* Pair adjacent X taps, then Y and Z; no fixed registers or sampled values
     * escape this ordinary SSA filtering expression. */
@@ -240,6 +318,28 @@ sample_lod(nir_builder *b, const struct offset_sample *s)
                      nir_imm_float(b, s->state->max_lod));
 }
 
+/* The sample instruction takes normalized coordinates only. */
+bool
+agx_nir_lower_apple9_unnormalized(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct agx_apple9_sampler_key *key = data;
+   int index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (index < 0 || !nir_tex_instr_need_sampler(tex) ||
+       tex->sampler_index >= 32 || !key[tex->sampler_index].unnormalized)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *coord = tex->src[index].src.ssa;
+   nir_def *out[4];
+   for (unsigned c = 0; c < coord->num_components; ++c) {
+      out[c] = nir_fdiv(b, nir_channel(b, coord, c),
+                        nir_u2f32(b, agx_nir_apple9_texture_info(b, tex, c)));
+   }
+   nir_src_rewrite(&tex->src[index].src,
+                   nir_vec(b, out, coord->num_components));
+   return true;
+}
+
 bool
 agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
                                      const struct agx_apple9_sampler_key key[32],
@@ -254,8 +354,19 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
             continue;
          nir_tex_instr *tex = nir_instr_as_tex(instr);
          int offset = nir_tex_instr_src_index(tex, nir_tex_src_offset);
-         if (offset < 0 || tex->op == nir_texop_txf)
+         if (offset < 0 || tex->op == nir_texop_txf ||
+             tex->op == nir_texop_tg4 ||
+             agx_apple9_constant_texture_offset(tex) >= 0)
             continue;
+         if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D) {
+            lower_offset_word(&b, tex);
+            progress = true;
+            continue;
+         }
+         if (agx_apple9_has_texture_handle(tex)) {
+            *reason = "Apple9 offset filtering needs the sampler's state";
+            return false;
+         }
          if (tex->texture_index >= 32 || tex->sampler_index >= 32 ||
              (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
               tex->sampler_dim != GLSL_SAMPLER_DIM_3D)) {
@@ -274,15 +385,17 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
             unsigned wrap = s.state->wrap[c];
             if (wrap != PIPE_TEX_WRAP_REPEAT &&
                 wrap != PIPE_TEX_WRAP_MIRROR_REPEAT &&
-                wrap != PIPE_TEX_WRAP_CLAMP_TO_EDGE) {
+                wrap != PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
+                wrap != PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE &&
+                wrap != PIPE_TEX_WRAP_CLAMP_TO_BORDER) {
                *reason =
-                  "Apple9 offset filtering requires repeat, mirror repeat, or edge clamping";
+                  "Apple9 offset filtering does not have this wrap mode";
                return false;
             }
          }
          b.cursor = nir_before_instr(instr);
          for (unsigned c = 0; c < s.dims; ++c)
-            s.base_size[c] = texture_info(&b, tex->texture_index, c);
+            s.base_size[c] = agx_nir_apple9_texture_info(&b, tex, c);
          if (tex->is_array) {
             s.layer = nir_f2i32(
                &b,
@@ -290,7 +403,7 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
                   &b, nir_fadd_imm(&b, nir_channel(&b, s.coord, s.dims), 0.5)));
             s.layer = nir_iclamp(
                &b, s.layer, nir_imm_int(&b, 0),
-               nir_iadd_imm(&b, texture_info(&b, tex->texture_index, 2), -1));
+               nir_iadd_imm(&b, agx_nir_apple9_texture_info(&b, tex, 2), -1));
          }
          if (tex->is_shadow)
             s.comparator =
@@ -298,7 +411,7 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
                   .src.ssa;
          nir_def *lambda = sample_lod(&b, &s);
          nir_def *last =
-            nir_iadd_imm(&b, texture_info(&b, tex->texture_index, 3), -1);
+            nir_iadd_imm(&b, agx_nir_apple9_texture_info(&b, tex, 3), -1);
          nir_def *level =
             nir_fclamp(&b, lambda, nir_imm_float(&b, 0), nir_i2f32(&b, last));
          nir_def *lod =

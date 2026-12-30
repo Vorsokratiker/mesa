@@ -6,7 +6,7 @@
 #include "gtest/gtest.h"
 
 extern "C" {
-#include "agx_apple9_launch.h"
+#include "asahi/lib/agx_apple9_launch.h"
 #include "asahi/compiler/agx_apple9_profile.h"
 }
 
@@ -251,6 +251,10 @@ TEST(Apple9Launcher, InvalidParametersCannotPublishPartialCode)
       reject(bad, AGX_APPLE9_LAUNCH_FRAGMENT);
    }
    bad = p;
+   bad.samples = 4;
+   bad.tile_bytes = 40;
+   reject(bad, AGX_APPLE9_LAUNCH_FRAGMENT);
+   bad = p;
    for (unsigned bytes : {129u}) {
       bad.tile_bytes = bytes;
       reject(bad, AGX_APPLE9_LAUNCH_FRAGMENT);
@@ -301,8 +305,10 @@ TEST(Apple9Launcher, TileModesDoNotChangeEntryOrResources)
                                        AGX_APPLE9_LAUNCH_FRAGMENT, &p));
    struct {
       unsigned samples, bytes, mode, low;
-   } cases[] = {{1, 8, 0x4b, 0x43}, {2, 24, 0x4b, 0x46}, {4, 64, 0x43, 16},
-               {1, 128, 0x4b, 0x61}, {1, 0, 0x4b, 0x41},
+   } cases[] = {{1, 8, 0x4b, 0x43}, {1, 32, 0x4b, 0x49}, {2, 16, 0x4b, 0x44},
+               {4, 16, 0x43, 4}, {1, 40, 0x43, 0x0b}, {1, 64, 0x43, 0x11},
+               {2, 24, 0x43, 6}, {1, 72, 0x41, 0x13}, {1, 128, 0x41, 0x21},
+               {2, 64, 0x41, 16}, {4, 32, 0x41, 8}, {1, 0, 0x4b, 0x41},
                {2, 0, 0x4b, 0x40}, {4, 0, 0x43, 0}};
    for (auto c : cases) {
       p.samples = c.samples;

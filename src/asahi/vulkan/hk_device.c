@@ -4,6 +4,7 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "hk_apple9.h"
 #include "hk_device.h"
 
 #include "agx_bg_eot.h"
@@ -304,6 +305,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS)
       goto fail_alloc;
 
+   /* A null buffer is one of size zero, so it needs the checks. Without them
+    * the G15 kernel counts every read of it as a GPU fault. */
+   if (hk_is_apple9(&pdev->dev) && dev->vk.enabled_features.nullDescriptor)
+      dev->vk.always_check_buffers = true;
+
    dev->vk.shader_ops = &hk_device_shader_ops;
    dev->vk.command_dispatch_table = &dev->cmd_dispatch;
 
@@ -406,6 +412,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_queues;
    }
 
+   result = hk_apple9_init_device(dev);
+   if (result != VK_SUCCESS)
+      goto fail_pipeline_cache;
+
    result = hk_device_init_meta(dev);
    if (result != VK_SUCCESS)
       goto fail_mem_cache;
@@ -414,6 +424,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * null fragment shaders. We do this at device-time to make binds cheap.
     * Regardless, compiling this shader should be fast.
     */
+   if (hk_is_apple9(&dev->dev)) /* TODO: draws without a fragment shader */
+      goto done;
+
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
                                                   &agx_nir_options, "empty FS");
    struct vk_shader_compile_info info = {
@@ -421,12 +434,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       .robustness = &vk_robustness_disabled,
       .stage = MESA_SHADER_FRAGMENT,
    };
-   hk_compile_shader(dev, &info, NULL, NULL, pAllocator, &dev->null_fs);
+   hk_compile_shader(dev, &info, NULL, NULL, NULL, pAllocator, &dev->null_fs);
    if (!dev->null_fs) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_meta;
    }
 
+done:
    *pDevice = hk_device_to_handle(dev);
 
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
@@ -443,6 +457,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 fail_meta:
    hk_device_finish_meta(dev);
 fail_mem_cache:
+   hk_apple9_finish_device(dev);
+fail_pipeline_cache:
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
 fail_queues:
    vk_foreach_queue_safe(iter, &dev->vk) {
@@ -504,6 +520,8 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->null_fs) {
       hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
    }
+
+   hk_apple9_finish_device(dev);
 
    hk_destroy_sampler_heap(dev, &dev->samplers);
    hk_descriptor_table_finish(dev, &dev->occlusion_queries);

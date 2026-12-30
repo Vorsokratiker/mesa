@@ -62,6 +62,30 @@ hk_tess_info_merge(struct hk_tess_info a, struct hk_tess_info b)
    return out;
 }
 
+/* Apple9: descriptors behind the texture and sampler slots of a shader. */
+struct hk_apple9_binding {
+   uint32_t set, offset_B;
+   bool input; /* a texture that is an input attachment */
+};
+
+/* Textures (with input attachments and texel buffers) of a shader, and
+ * samplers. */
+#define HK_APPLE9_MAX_TEXTURES 16
+
+struct hk_apple9_bindings {
+   /* A plane of a multi-plane format. */
+   bool unsupported;
+   /* Textures and samplers are in the tables of the device, not in slots. */
+   bool heap;
+   bool heap_inputs; /* some of them are input attachments */
+   /* Offsets and level queries are lowered with the sampler's state, which
+    * makes a variant per sampler. */
+   bool uses_sampler_state;
+   uint8_t texture_count, sampler_count;
+   struct hk_apple9_binding textures[HK_APPLE9_MAX_TEXTURES],
+      samplers[HK_APPLE9_MAX_TEXTURES];
+};
+
 struct hk_shader_info {
    union {
       struct {
@@ -109,6 +133,26 @@ struct hk_shader_info {
    uint8_t cull_distance_array_size;
    uint8_t set_count;
 
+   /* Launch state of an Apple9 compute shader. empty: no visible effect. */
+   struct {
+      struct agx_apple9_compute_profile profile;
+      bool empty;
+      /* Kept as NIR and compiled per sampler state. */
+      bool textures;
+   } apple9;
+
+   /* Fragment inputs by interpolation, for the vertex shader's outputs
+    * (Apple9).
+    */
+   uint64_t fs_flat, fs_linear;
+   uint8_t fs_colors; /* mask of written colour outputs */
+   bool writes_memory; /* vertex and fragment shaders (Apple9) */
+   bool fs_early_tests;
+   /* It removes samples; it writes their depth or stencil */
+   bool fs_kills, fs_writes_zs;
+
+   struct hk_apple9_bindings bindings;
+
    /* XXX: is there a less goofy way to do this? I really don't want dynamic
     * allocation here.
     */
@@ -131,6 +175,8 @@ struct hk_fast_link_key_fs {
    struct agx_fs_epilog_key epilog;
 };
 
+struct hk_apple9_variant;
+
 struct hk_shader {
    struct agx_shader_part b;
 
@@ -152,6 +198,9 @@ struct hk_shader {
       simple_mtx_t lock;
       struct hash_table *ht;
    } linked;
+
+   /* Apple9 graphics shaders: compiled variants, protected by linked.lock */
+   struct hk_apple9_variant *apple9_variants;
 
    /* If there's only a single possibly linked variant, direct pointer. TODO:
     * Union with the cache to save some space?
@@ -354,6 +403,7 @@ VkResult hk_compile_shader(struct hk_device *dev,
                            struct vk_shader_compile_info *info,
                            const struct vk_graphics_pipeline_state *state,
                            const struct vk_features *features,
+                           const struct hk_apple9_bindings *apple9_bindings,
                            const VkAllocationCallbacks *pAllocator,
                            struct hk_api_shader **shader_out);
 

@@ -8,7 +8,6 @@
 #include "asahi/lib/agx_g15_graphics.h"
 #include "asahi/compiler/agx_apple9_ir.h"
 #include "asahi/lib/pool.h"
-#include "pipe/p_defines.h"
 #include "agx_apple9_launch.h"
 #include "asahi/lib/agx_g15_compute.h"
 
@@ -434,8 +433,9 @@ agx_apple9_prepare_compute_dispatch(
       return false;
    if (agx_g15_runs_compute(dev) &&
        (!agx_g15_compute_shader_supported(profile) || !resources[0] ||
-        textures || samplers ||
-        geometry->mode != AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT ||
+        ((textures || samplers) && !agx_g15_compute_allowed("tables")) ||
+        (geometry->mode != AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT &&
+         !agx_g15_compute_allowed("indirect")) ||
         (!agx_g15_compute_allowed("grid") &&
          (geometry->threads[0] != geometry->local[0] ||
           geometry->threads[1] != geometry->local[1] ||
@@ -575,6 +575,50 @@ agx_apple9_emit_indirect_dispatch(
    return true;
 }
 
+size_t
+agx_apple9_dispatch_size(const struct agx_apple9_compute_geometry *geometry,
+                         bool indirect_local)
+{
+   if (geometry->mode == AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT)
+      return AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE;
+   return indirect_local ? AGX_APPLE9_COMPUTE_INDIRECT_LOCAL_CDM_RECORD_SIZE
+                         : AGX_APPLE9_COMPUTE_INDIRECT_CDM_RECORD_SIZE;
+}
+
+size_t
+agx_apple9_emit_dispatch(void *out, uint64_t launch,
+                         const struct agx_apple9_compute_geometry *geometry,
+                         uint64_t indirect, bool indirect_local,
+                         const struct agx_apple9_compute_profile *profile)
+{
+   bool ok = geometry->mode == AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT
+      ? agx_apple9_emit_direct_dispatch(out, launch, geometry->threads,
+                                        geometry->local, profile)
+      : agx_apple9_emit_indirect_dispatch(out, launch, indirect,
+                                          geometry->local, indirect_local,
+                                          profile);
+   return ok ? agx_apple9_dispatch_size(geometry, indirect_local) : 0;
+}
+
+void
+agx_apple9_upload_buffer_table(struct agx_pool *pool,
+                               struct agx_apple9_uniform_draw *draw,
+                               const struct agx_apple9_uniform_draw *previous,
+                               unsigned stage)
+{
+   const unsigned count = draw->buffer_count[stage];
+   const size_t size = count * sizeof(draw->buffers[stage][0]);
+   uint64_t *table = stage ? &draw->fragment_table : &draw->vertex_table;
+
+   if (previous && previous->buffer_count[stage] == count &&
+       !memcmp(previous->buffers[stage], draw->buffers[stage], size))
+      *table = stage ? previous->fragment_table : previous->vertex_table;
+   else
+      *table = count ? agx_pool_upload_aligned(pool, draw->buffers[stage],
+                                               size, 64)
+                     : 0;
+}
+
 void
 agx_apple9_pack_r32f_texture(void *out, uint64_t address, uint32_t width,
                              uint32_t height, uint32_t stride_B)
@@ -637,55 +681,6 @@ agx_apple9_texture_format_supported(enum pipe_format format)
    default:
       return false;
    }
-}
-
-bool
-agx_apple9_sampler_wrap_supported(unsigned wrap)
-{
-   return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE || wrap == PIPE_TEX_WRAP_REPEAT ||
-          wrap == PIPE_TEX_WRAP_MIRROR_REPEAT || wrap == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-          wrap == PIPE_TEX_WRAP_CLAMP;
-}
-
-static unsigned
-apple9_sampler_address(unsigned wrap)
-{
-   /* EXP-M4-08: native descriptor address codes, independently captured for
-    * each axis. Wrapping in hardware preserves filtering across seams. */
-   switch (wrap) {
-   case PIPE_TEX_WRAP_CLAMP_TO_EDGE: return 0;
-   case PIPE_TEX_WRAP_REPEAT: return 1;
-   case PIPE_TEX_WRAP_MIRROR_REPEAT: return 2;
-   case PIPE_TEX_WRAP_CLAMP_TO_BORDER: return 3;
-   case PIPE_TEX_WRAP_CLAMP: return 4;
-   default: UNREACHABLE("unsupported Apple9 sampler address mode");
-   }
-}
-
-void
-agx_apple9_pack_sampler(void *out, bool min_linear, bool mag_linear,
-                         unsigned mip_filter, float min_lod, float max_lod,
-                         unsigned wrap_s, unsigned wrap_t, unsigned max_anisotropy)
-{
-   assert(mip_filter <= 2);
-   unsigned anisotropy = util_logbase2(util_next_power_of_two(
-      CLAMP(max_anisotropy, 1, 16)));
-   max_lod = CLAMP(max_lod, 0.0f, 14.0f);
-   min_lod = CLAMP(min_lod, 0.0f, max_lod);
-   const uint32_t words[2] = {
-      (uint32_t)roundf(min_lod * 64) | ((uint32_t)roundf(max_lod * 8) << 13) |
-      (anisotropy << 20) | (mag_linear << 23) | (min_linear << 25) | (mip_filter << 27) |
-      (apple9_sampler_address(wrap_s) << 29),
-      apple9_sampler_address(wrap_t) | (1u << 7) | (7u << 8),
-   };
-   memcpy(out, words, sizeof(words));
-}
-
-void
-agx_apple9_pack_nearest_sampler(void *out)
-{
-   agx_apple9_pack_sampler(out, false, false, 0, 0, 14,
-                            PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 1);
 }
 
 /* The default coefficient table occupies the end of the graphics resource
@@ -760,7 +755,7 @@ apple9_build_cf_bindings(uint8_t *table, unsigned components,
 
 static void
 apple9_build_direct_bind_group(uint8_t *page, unsigned varying_components,
-                                bool g15)
+                                bool coefficients, bool g15)
 {
    static const struct {
       uint16_t offset;
@@ -792,7 +787,7 @@ apple9_build_direct_bind_group(uint8_t *page, unsigned varying_components,
     * words +4/+8/+0x18, with the launch at +0x14. With varyings, G15 takes
     * the T8132 coefficient layout below: smooth gradients are exact, and
     * without its byte deltas the fragment shader reads no varyings. */
-   if (g15 && !varying_components)
+   if (g15 && !coefficients)
       return;
 
    /* Small G16 packing deltas established independently on T8132. */
@@ -848,7 +843,8 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
            (pipeline->color_formats[0] == PIPE_FORMAT_B8G8R8A8_UNORM ||
             pipeline->color_formats[0] == PIPE_FORMAT_B8G8R8X8_UNORM ||
             pipeline->color_formats[0] == PIPE_FORMAT_R8G8B8X8_UNORM ||
-            agx_g15_extra_rt_format(pipeline->color_formats[0]))))))
+            agx_g15_extra_rt_format(pipeline->color_formats[0]) ||
+            agx_apple9_more_rt_format(pipeline->color_formats[0]))))))
       return false;
    const struct agx_apple9_render_stage *stages[] = {&pipeline->vertex,
                                                      &pipeline->fragment};
@@ -856,7 +852,7 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    for (unsigned rt = 0; rt < pipeline->fragment.render_targets; rt++)
       tile_bytes += 4 * agx_apple9_color_words(pipeline->color_formats[rt]);
    unsigned samples = MAX2(pipeline->samples, 1);
-   if (tile_bytes > (samples == 1 ? 128 : 64)) {
+   if (!agx_apple9_utile_px(samples, tile_bytes)) {
       fprintf(stderr, "Apple9 draw: unsupported tile allocation %u bytes, %u samples\n",
               tile_bytes, samples);
       return false;
@@ -927,7 +923,8 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
          .resource_table = state.gpu,
          .entry_offset = offsets[stage],
          .publication_count = shader->publication_count,
-         .frame_extent_a = shader->scratch_size,
+         .frame_extent_a =
+            MAX2(shader->scratch_size, shader->atomic_frame_size),
          .frame_extent_b = shader->scratch_size,
          .tile_bytes = stage ? tile_bytes : 0,
          .samples = stage ? samples : 0,
@@ -966,7 +963,16 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
                              previous->program_id[1] == draw->program_id[1] &&
                              previous->flatshade_first == draw->flatshade_first;
    unsigned cf_count;
-   if (dev->g15_graphics && !pipeline->vertex.varying_components) {
+   /* Values made by the rasterizer are coefficients, too. Without the layout
+    * that goes with them, the address of the table lacks its upper bits and
+    * the firmware faults. */
+   const bool coefficients =
+      pipeline->vertex.varying_components ||
+      pipeline->fragment.apple9_reads_z ||
+      pipeline->fragment.apple9_reads_w ||
+      pipeline->fragment.reads_point_coord ||
+      pipeline->fragment.reads_primitive_id;
+   if (dev->g15_graphics && !coefficients) {
       draw->coefficients = 0;
       cf_count = 0;
    } else if (reuse_coefficients) {
@@ -996,8 +1002,8 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    apple9_put_u32(ppp + 4, counts[0] | (counts[1] << 8) | (counts[2] << 16));
    uint8_t *group = ppp + 0x40;
    apple9_build_direct_bind_group(group, pipeline->vertex.varying_components,
-                                   dev->g15_graphics);
-   if (!dev->g15_graphics || pipeline->vertex.varying_components)
+                                  coefficients, dev->g15_graphics);
+   if (!dev->g15_graphics || coefficients)
       apple9_put_u32(group + 8, draw->coefficients);
    if (pipeline->fragment.apple9_reads_z)
       apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | (1u << 21));
@@ -1018,7 +1024,7 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    /* Match the textured setup's native state, including with two user
     * varyings. This field's full resource-count formula is unresolved;
     * the varying-only estimate is insufficient to describe the captures. */
-   if (!dev->g15_graphics || pipeline->vertex.varying_components)
+   if (!dev->g15_graphics || coefficients)
       apple9_put_u32(group + 0x18, MAX2(apple9_get_u32(group + 0x18), 1));
    apple9_put_u32(group + 0x14, draw->launch[1] / 0x40);
    apple9_put_u32(group + 0x5c, tile_bytes ? 0x1ffff : 0);
@@ -1123,6 +1129,39 @@ agx_apple9_prepare_draw(struct agx_device *dev, struct agx_pool *usc_pool,
    return true;
 }
 
+/* Bits 12 to 15 of the header are the number of viewports less one; the clip
+ * regions of all come first, then the control word and the transforms. */
+#define AGX_APPLE9_VIEWPORTS_WORDS (2 + 8 * AGX_APPLE9_MAX_VIEWPORTS)
+
+uint32_t
+agx_apple9_upload_viewports(
+   struct agx_pool *context_pool,
+   const struct agx_apple9_viewport viewports[AGX_APPLE9_MAX_VIEWPORTS])
+{
+   uint32_t words[AGX_APPLE9_VIEWPORTS_WORDS] = {
+      0xc00 | ((AGX_APPLE9_MAX_VIEWPORTS - 1) << 12)};
+   uint32_t *clip = words + 1;
+   uint32_t *transform = words + 2 + 2 * AGX_APPLE9_MAX_VIEWPORTS;
+
+   for (unsigned i = 0; i < AGX_APPLE9_MAX_VIEWPORTS; ++i) {
+      const struct agx_apple9_viewport *vp = &viewports[i];
+      for (unsigned axis = 0; axis < 2; ++axis) {
+         uint32_t lo = vp->scissor_min[axis] / 32;
+         uint32_t hi = DIV_ROUND_UP(MAX2(vp->scissor_max[axis], 1), 32) - 1;
+         *(clip++) = (axis ? 0 : 0x80000000u) | (lo << 16) | hi;
+      }
+      for (unsigned axis = 0; axis < 3; ++axis) {
+         *(transform++) = fui(vp->translate[axis]);
+         *(transform++) = fui(vp->scale[axis]);
+      }
+   }
+   uint64_t address =
+      agx_pool_upload_aligned(context_pool, words, sizeof(words), 64);
+   assert(address >= AGX_APPLE9_RENDER_CONTEXT_BASE &&
+          address - AGX_APPLE9_RENDER_CONTEXT_BASE <= UINT32_MAX);
+   return address - AGX_APPLE9_RENDER_CONTEXT_BASE;
+}
+
 struct agx_apple9_ppp_update {
    uint32_t relative;
    uint32_t control;
@@ -1221,6 +1260,11 @@ agx_apple9_emit_draw_state(uint8_t *out,
    for (unsigned i = 0; i < ARRAY_SIZE(ppp); i++) {
       ppp[i] = direct_ppp[i];
       ppp[i].relative += pipeline->ppp;
+   }
+   if (pipeline->viewports) {
+      assert(ppp[5].relative == pipeline->ppp + 0xc0);
+      ppp[4].control = AGX_APPLE9_VIEWPORTS_WORDS << 8;
+      ppp[5].relative = pipeline->viewports;
    }
    memcpy(out, ppp, sizeof(ppp));
    out += sizeof(ppp);

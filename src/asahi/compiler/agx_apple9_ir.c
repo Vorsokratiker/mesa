@@ -685,6 +685,34 @@ agx_apple9_vir_emit_publication_pair(struct agx_apple9_vir_program *program,
    return result;
 }
 
+bool
+agx_apple9_vir_set_texture_handles(struct agx_apple9_vir_program *program,
+                                   uint32_t texture, uint32_t sampler,
+                                   uint32_t zero)
+{
+   struct agx_apple9_vir_instr *sample =
+      program->instructions[program->instruction_count - 1];
+   assert(sample->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE);
+   const uint32_t handles[] = {texture, sampler};
+   for (unsigned i = 0; i < 2; ++i) {
+      if (handles[i] == AGX_APPLE9_VREG_INVALID)
+         continue;
+      const uint32_t halves[] = {handles[i], zero};
+      const uint32_t pair = agx_apple9_vir_emit_collect(program, halves, 2);
+      if (pair == AGX_APPLE9_VREG_INVALID ||
+          sample->nr_srcs + 2 > AGX_APPLE9_MAX_VIR_SRCS)
+         return false;
+      agx_apple9_vir_move_before(
+         program, program->instructions[program->instruction_count - 1],
+         sample);
+      sample->src[sample->nr_srcs++] = pair;
+      sample->src[sample->nr_srcs++] = pair + 1;
+      sample->texture_handles |= BITFIELD_BIT(i);
+   }
+   agx_apple9_invalidate_uses(program);
+   return true;
+}
+
 /* Publish a coordinate/byte-offset tuple, then export the implicit tile.
  * The synchronous store contract releases its publication and joins the
  * memory operation before the next VIR instruction. */
@@ -782,7 +810,7 @@ agx_apple9_vir_emit_texture_volume(struct agx_apple9_vir_program *program,
                                   unsigned dimension, bool bias, bool shadow)
 {
    if (!program || !coords || coords[2] >= program->value_count ||
-       (shadow ? dimension > 2 : (dimension != 1 && dimension != 2 && dimension != 3)))
+       (shadow ? dimension > 4 || dimension == 3 : !dimension || dimension > 4))
       return AGX_APPLE9_VREG_INVALID;
    uint32_t result = apple9_vir_emit_texture(program, coords, packed_lod,
       texture, sampler, true, bias);
@@ -801,13 +829,16 @@ agx_apple9_vir_emit_texture_volume(struct agx_apple9_vir_program *program,
 uint32_t
 agx_apple9_vir_emit_texture_grad(struct agx_apple9_vir_program *program,
                                 const uint32_t *src, unsigned texture,
-                                unsigned sampler, unsigned dimension, bool shadow)
+                                unsigned sampler, unsigned dimension, bool shadow,
+                                bool offset_word)
 {
-   unsigned count = dimension == 3 ? 9 : (dimension || shadow) ? 8 : 6;
+   const bool long_form = dimension || shadow || offset_word;
+   unsigned count = dimension == 3 ? 9 : long_form ? 8 : 6;
    /* The 3D gradient consumer reserves a full 16-word parameter block,
     * although coordinates and derivatives publish only nine words. */
    unsigned components = dimension == 3 ? 16 : 8;
-   if (dimension == 1 || dimension > 3 || (dimension == 3 && shadow))
+   if (dimension == 1 || dimension > 3 ||
+       (dimension == 3 && (shadow || offset_word)))
       return AGX_APPLE9_VREG_INVALID;
    if (!program || !src || texture >= 16 || sampler >= AGX_APPLE9_GRAPHICS_MAX_SAMPLERS)
       return AGX_APPLE9_VREG_INVALID;
@@ -823,8 +854,8 @@ agx_apple9_vir_emit_texture_grad(struct agx_apple9_vir_program *program,
    *instruction = (struct agx_apple9_vir_instr){
       .op = AGX_APPLE9_VIR_PUBLICATION_TUPLE,
       .encoding = dimension == 3 ? AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_PARAMS
-         : (dimension || shadow) ? AGX_APPLE9_ENC_TEXTURE_GRAD_ARRAY_PARAMS
-                                 : AGX_APPLE9_ENC_TEXTURE_GRAD_PARAMS,
+         : long_form ? AGX_APPLE9_ENC_TEXTURE_GRAD_ARRAY_PARAMS
+                     : AGX_APPLE9_ENC_TEXTURE_GRAD_PARAMS,
       .dest = published, .dest_components = components, .nr_srcs = count,
    };
    memcpy(instruction->src, src, count * sizeof(src[0]));
@@ -1459,13 +1490,20 @@ encoding_tuple(const struct agx_apple9_vir_instr *instruction,
       gpr_operand_count += !!(info->operands[i].files & AGX_APPLE9_FILE_GPR);
 
    const bool has_destination = instruction->dest != AGX_APPLE9_VREG_INVALID;
-   if (gpr_operand_count != instruction->nr_srcs + has_destination)
+   /* Descriptor indices are not in the table: any pair will do. */
+   const unsigned nr_srcs = agx_apple9_first_handle(instruction);
+   for (unsigned i = nr_srcs; i < instruction->nr_srcs; i += 2) {
+      if (phys[instruction->src[i]] + 1 >= AGX_APPLE9_GPR_COUNT ||
+          phys[instruction->src[i + 1]] != phys[instruction->src[i]] + 1)
+         return false;
+   }
+   if (gpr_operand_count != nr_srcs + has_destination)
       return false;
 
    unsigned base = 0;
    if (has_destination)
       gprs[base++] = phys[instruction->dest];
-   for (unsigned i = 0; i < instruction->nr_srcs; ++i)
+   for (unsigned i = 0; i < nr_srcs; ++i)
       gprs[base + i] = phys[instruction->src[i]];
    *count = gpr_operand_count;
    return true;
@@ -1685,7 +1723,8 @@ apple9_validate_value_files(const struct agx_apple9_vir_program *program,
              program->publication[ins->src[j]] !=
                 (ins->op == AGX_APPLE9_VIR_COVERAGE || ins->op == AGX_APPLE9_VIR_DEPTH_STORE ||
                  ins->op == AGX_APPLE9_VIR_VARY_STORE ||
-                 ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
+                 (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
+                  j < agx_apple9_first_handle(ins)) ||
                  ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE))
             goto invalid;
       }
@@ -2509,7 +2548,7 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
              constraint->max_index < program->max_phys[value])
             program->max_phys[value] = constraint->max_index;
       }
-      if (source != instruction->nr_srcs)
+      if (source != agx_apple9_first_handle(instruction))
          goto invalid;
    }
 
@@ -5668,6 +5707,41 @@ pack_predicate_compare(const struct agx_apple9_vir_instr *instruction,
    return true;
 }
 
+/* Texture instructions are 14 bytes long, or 20 if an index comes from a pair
+ * of registers. The register number takes the place of the immediate and has
+ * its upper bits elsewhere. The encoding is that of Aurora's agx3_tex_core.c
+ * for G15 to G17P, whose immediate form is byte for byte the one above. */
+static void
+pack_texture_handles(const struct agx_apple9_vir_instr *ins,
+                     const uint8_t *phys,
+                     struct agx_apple9_packed_instruction *packed,
+                     const uint8_t short_form[14])
+{
+   uint8_t bytes[20] = {0};
+   memcpy(bytes, short_form, 14);
+   unsigned src = agx_apple9_first_handle(ins);
+   if (ins->texture_handles & AGX_APPLE9_TEXTURE_HANDLE) {
+      const unsigned reg = phys[ins->src[src]];
+      set_bits(bytes, 11, 4, (reg & 7) << 1);
+      set_bits(bytes, 71, 1, 0);
+      set_bits(bytes, 68, 3, reg >> 3);
+      set_bits(bytes, 87, 1, 1);
+      set_bits(bytes, 125, 1, 1);
+      src += 2;
+   }
+   if (ins->texture_handles & AGX_APPLE9_SAMPLER_HANDLE) {
+      const unsigned reg = phys[ins->src[src]];
+      set_bits(bytes, 32, 4, (reg & 7) << 1);
+      set_bits(bytes, 72, 1, 0);
+      set_bits(bytes, 65, 3, reg >> 3);
+      set_bits(bytes, 88, 1, 1);
+      set_bits(bytes, 119, 1, 1);
+   }
+   if (ins->texture_handles)
+      set_bits(bytes, 73, 1, 1);
+   packed_init(packed, bytes, ins->texture_handles ? 20 : 14);
+}
+
 static bool
 pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
                           const uint8_t *phys,
@@ -6319,6 +6393,20 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
+   case AGX_APPLE9_VIR_QUAD_SHUFFLE: {
+      /* Immediate: the lane to read, or the mask that it differs in + 4. */
+      if (instruction->encoding != AGX_APPLE9_ENC_QUAD_SHUFFLE ||
+          instruction->nr_srcs != 1 || instruction->immediate >= 8 ||
+          phys[instruction->dest] >= 64 || phys[instruction->src[0]] >= 64)
+         return false;
+      /* The source stays valid (byte 8). */
+      const uint8_t bytes[] = {instruction->immediate & 4 ? 0xc7 : 0x47, 0x00,
+         0x54, phys[instruction->dest] << 1, 0x03,
+         phys[instruction->src[0]] << 2, (instruction->immediate & 3) << 1,
+         0x2c, 0x02, 0};
+      packed_init(packed, bytes, sizeof(bytes));
+      return true;
+   }
    case AGX_APPLE9_VIR_MATRIX_FMA: {
       if (instruction->encoding != AGX_APPLE9_ENC_MATRIX_FMA ||
           instruction->nr_srcs != 6 || instruction->dest_components != 2 ||
@@ -6383,7 +6471,9 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
          return false;
       /* Centroid consumes raster coverage; sample mode consumes a sample
-       * index. Both produce a packed position for coefficient evaluation. */
+       * index. Both produce a packed position for coefficient evaluation.
+       * Bit 0 of the last byte ends the life of the source: a loop counter
+       * used as the sample index must survive, or the loop never ends. */
       const uint8_t bytes[] = {0xaf,
                                0x04,
                                0x54,
@@ -6391,7 +6481,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
                                0x03,
                                (phys[instruction->src[0]] & 63) << 2,
                                0x0a | (phys[instruction->src[0]] >> 6),
-                               instruction->immediate ? 0x03 : 0x01};
+                               (instruction->immediate ? 0x02 : 0) |
+                                  !(instruction->live_after_mask & 1)};
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
@@ -6622,7 +6713,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       unsigned mask = instruction->texture_result_mask ?
          instruction->texture_result_mask : 0xf;
       if ((!extended && instruction->encoding != AGX_APPLE9_ENC_TEXTURE_SAMPLE) ||
-          instruction->nr_srcs != (gradient ? 1 : extended ? 4 : 2) ||
+          agx_apple9_first_handle(instruction) !=
+             (gradient ? 1 : extended ? 4 : 2) ||
           mask > 0xf || instruction->dest_components != util_bitcount(mask) ||
           instruction->texture_index >= 16 || instruction->sampler_index >= AGX_APPLE9_GRAPHICS_MAX_SAMPLERS ||
           instruction->immediate > (lod ? 1u : 0u) ||
@@ -6683,10 +6775,15 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       } else if (!gradient && instruction->texture_dimension == 1) {
          bytes[6] = instruction->immediate ? 0x14 : 0x00;
          bytes[7] = instruction->immediate ? 0x00 : 0x03;
+      } else if (!gradient && instruction->texture_dimension == 4) {
+         /* A cube array: the layer, the face from bit 12 and the level. */
+         bytes[6] = instruction->immediate ? 0x18 : 0x08;
+         bytes[7] = instruction->immediate ? 0x00 : 0x03;
       }
       if (instruction->texture_fetch) {
          if (!lod || instruction->texture_shadow || instruction->immediate ||
-             instruction->texture_dimension == 1)
+             instruction->texture_dimension == 1 ||
+             instruction->texture_dimension == 4)
             return false;
          bytes[6] = instruction->texture_dimension == 2 ? 0xa0 :
                     instruction->texture_dimension == 3 ? 0x98 : 0x80;
@@ -6720,6 +6817,61 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
             return false;
          bytes[10] = 0x20;
       }
+      if (instruction->texture_offset) {
+         if (!extended || multisampled || instruction->texture_fetch ||
+             instruction->texture_lod_query || instruction->texture_gather ||
+             instruction->texture_dimension == 1 ||
+             instruction->texture_dimension == 4)
+            return false;
+         /* The modes with an offset in the instruction, by operands (level,
+          * bias, gradients) and dimension (2D, array, 3D). */
+         static const uint8_t modes[3][3][2] = {
+            {{0x11, 0x02}, {0x51, 0x02}, {0x19, 0x02}},
+            {{0x81, 0x02}, {0x81, 0x03}, {0x99, 0x02}},
+            {{0x09, 0x02}, {0x09, 0x03}, {0x19, 0x03}},
+         };
+         const unsigned dim = instruction->texture_dimension;
+         const uint8_t *mode =
+            modes[gradient ? 2 : instruction->immediate][dim ? dim - 1 : 0];
+         bytes[6] = mode[0] | (instruction->texture_shadow ? 0x20 : 0);
+         bytes[7] = mode[1];
+         const unsigned offset = instruction->texture_offset;
+         set_bits(bytes, 75, 5, offset & 31);
+         set_bits(bytes, 105, 6, (offset >> 5) & 63);
+         set_bits(bytes, 21, 1, offset >> 11);
+      }
+      if (instruction->texture_offset_word && !instruction->texture_gather) {
+         if (!extended || multisampled || instruction->texture_fetch ||
+             instruction->texture_lod_query || instruction->texture_offset ||
+             (instruction->texture_dimension != 0 &&
+              instruction->texture_dimension != 2))
+            return false;
+         bytes[6] |= 0x40;
+      }
+      if (instruction->texture_gather) {
+         if (!lod || !instruction->immediate || multisampled ||
+             instruction->texture_fetch || instruction->texture_lod_query ||
+             instruction->texture_dimension == 3 ||
+             instruction->texture_gather > 4 || mask != 0xf)
+            return false;
+         /* A gather reads level zero. It has the operands of the biased
+          * sample, but the implicit level mode: the bias field of the last
+          * word is not used. A coordinate offset is in the same word, X in
+          * bits 12..15 and Y in bits 28..31. */
+         bytes[6] = (instruction->texture_dimension == 1 ||
+                     instruction->texture_dimension == 4 ? 0x10 : 0) |
+                    (instruction->texture_shadow ? 0x20 : 0) |
+                    (instruction->texture_offset_word ? 0x40 : 0);
+         bytes[7] = instruction->texture_dimension == 2 ||
+                    instruction->texture_dimension == 4 ? 4 : 0;
+         bytes[10] = 0;
+         /* The component takes the place of the result selector. */
+         set_bits(bytes, 26, 1, 1);
+         set_bits(bytes, 27, 2, instruction->texture_gather - 1);
+         set_bits(bytes, 37, 1, 0);
+         pack_texture_handles(instruction, phys, packed, bytes);
+         return true;
+      }
       /* T8132 authored read/sample probes cover all 15 nonempty masks.
        * This four-bit selector has a permuted encoding; it is independent
        * of the resource, sampler, coordinate, LOD and completion fields.
@@ -6731,7 +6883,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       set_bits(bytes, 27, 2, selector & 3);
       set_bits(bytes, 37, 1, (selector >> 2) & 1);
       set_bits(bytes, 86, 1, selector >> 3);
-      packed_init(packed, bytes, sizeof(bytes));
+      pack_texture_handles(instruction, phys, packed, bytes);
       return true;
    }
    case AGX_APPLE9_VIR_TILE_LOAD: {

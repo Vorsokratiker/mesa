@@ -6,6 +6,7 @@
  * Copyright 2018 Intel Corporation
  * SPDX-License-Identifier: MIT
  */
+#include "hk_apple9.h"
 #include "hk_shader.h"
 
 #include "poly/nir/poly_nir.h"
@@ -107,6 +108,10 @@ const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs)
 {
+   if (hk_is_apple9(&container_of(vk_pdev, struct hk_physical_device, vk)->dev) &&
+       (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT))
+      return hk_apple9_graphics_nir_options();
+
    return &agx_nir_options;
 }
 
@@ -175,7 +180,10 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
    /* Optimize but allow copies because we haven't lowered them yet */
-   agx_preprocess_nir(nir);
+   if (hk_is_apple9(&container_of(vk_pdev, struct hk_physical_device, vk)->dev))
+      hk_apple9_preprocess_nir(nir);
+   else
+      agx_preprocess_nir(nir);
 
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_lower_var_copies);
@@ -785,7 +793,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
              const struct vk_pipeline_robustness_state *rs, bool is_multiview,
              uint32_t set_layout_count,
              struct vk_descriptor_set_layout *const *set_layouts,
-             enum hk_feature_key features)
+             enum hk_feature_key features,
+             struct hk_apple9_bindings *bindings)
 {
    if (HK_PERF(dev, NOROBUST)) {
       rs = &vk_robustness_disabled;
@@ -834,12 +843,20 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    /* Turn cache flushes into image coherency bits while we still have derefs */
    NIR_PASS(_, nir, nir_lower_memory_model);
 
-   NIR_PASS(_, nir, nir_lower_robust_access, should_lower_robust, NULL);
+   if (!hk_is_apple9(&dev->dev))
+      NIR_PASS(_, nir, nir_lower_robust_access, should_lower_robust, NULL);
 
    /* We must do early lowering before hk_nir_lower_descriptors, since this will
     * create lod_bias instructions.
     */
-   NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);
+   if (hk_is_apple9(&dev->dev)) {
+      hk_apple9_lower_textures(
+         nir, bindings, set_layouts,
+         rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+         features & HK_FEAT_CUSTOM_BORDER);
+      hk_apple9_lower_storage_images(nir, bindings, set_layouts);
+   } else
+      NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);
 
    struct hk_instance *instance = hk_physical_device_instance(
       (struct hk_physical_device *)dev->vk.physical);
@@ -848,9 +865,14 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_image_view_min_lod);
    }
 
-   if ((features & HK_FEAT_CUSTOM_BORDER) && !HK_PERF(dev, NOBORDER)) {
+   /* With the sampler state on Apple9. */
+   if ((features & HK_FEAT_CUSTOM_BORDER) && !HK_PERF(dev, NOBORDER) &&
+       !hk_is_apple9(&dev->dev)) {
       NIR_PASS(_, nir, agx_nir_lower_custom_border);
    }
+
+   if (hk_is_apple9(&dev->dev))
+      hk_apple9_lower_draw_params(nir);
 
    NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count,
             set_layouts);
@@ -878,7 +900,10 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(progress, nir, nir_opt_sink, opts);
    NIR_PASS(progress, nir, nir_opt_move, opts);
 
-   bool soft_fault = agx_has_soft_fault(&dev->dev);
+   /* The G15 kernel reports soft faults, but a load past the end still counts
+    * as a GPU fault there. Bounded loads read the zero page instead. */
+   const bool apple9 = hk_is_apple9(&dev->dev);
+   bool soft_fault = agx_has_soft_fault(&dev->dev) && !apple9;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
             lower_load_global_constant_offset_instr, nir_metadata_none,
             &soft_fault);
@@ -910,17 +935,32 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    else if (nir->info.stage == MESA_SHADER_VERTEX)
       lower_indirect_modes |= nir_var_shader_in | nir_var_shader_out;
 
+   /* An index into the tessellation levels or the clip distances is a component,
+    * but nir_lower_io would make it a slot. The pass takes these arrays, whatever
+    * the modes are, if the options do not have indirect access.
+    */
+   const nir_shader_compiler_options *options = nir->options;
+   nir_shader_compiler_options direct = *options;
+   direct.support_indirect_inputs = direct.support_indirect_outputs = 0;
+   nir->options = &direct;
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
             lower_indirect_modes, UINT32_MAX);
+   nir->options = options;
 
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             glsl_type_size,
             nir_lower_io_lower_64bit_to_32 |
                nir_lower_io_use_interpolated_input_intrinsics);
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+   /* Apple9 links the shaders and knows whether there is one. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !apple9) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_viewport_fs,
                nir_metadata_control_flow, NULL);
+   }
+
+   if (apple9) {
+      hk_apple9_preprocess_nir(nir);
+      return;
    }
 
    NIR_PASS(_, nir, agx_nir_lower_texture);
@@ -1062,6 +1102,92 @@ hk_lower_hw_vs(nir_shader *nir, struct hk_shader *shader, bool kill_psiz)
    NIR_PASS(_, nir, agx_nir_lower_uvs, &shader->info.uvs);
 }
 
+static void
+hk_gather_tess_info(const nir_shader *nir, struct hk_shader *shader)
+{
+   shader->info.tess.info.ccw = nir->info.tess.ccw;
+   shader->info.tess.info.points = nir->info.tess.point_mode;
+   shader->info.tess.info.spacing = nir->info.tess.spacing;
+   shader->info.tess.info.mode = nir->info.tess._primitive_mode;
+
+   if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
+      shader->info.tess.tcs_output_patch_size = nir->info.tess.tcs_vertices_out;
+      shader->info.tess.tcs_per_vertex_outputs =
+         poly_tcs_per_vertex_outputs(nir);
+      shader->info.tess.tcs_nr_patch_outputs =
+         util_last_bit(nir->info.patch_outputs_written);
+      shader->info.tess.tcs_output_stride = poly_tcs_output_stride(nir);
+   }
+}
+
+static VkResult
+hk_gather_xfb_info(struct hk_device *dev, const nir_shader *nir,
+                   const nir_xfb_info *xfb_info, struct hk_shader *shader)
+{
+   if (!xfb_info)
+      return VK_SUCCESS;
+   if (xfb_info->output_count > ARRAY_SIZE(shader->info.xfb_outputs))
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "too many transform feedback outputs");
+
+   memcpy(&shader->info.xfb_info, xfb_info,
+          nir_xfb_info_size(xfb_info->output_count));
+   typed_memcpy(shader->info.xfb_stride, nir->info.xfb_stride, 4);
+   return VK_SUCCESS;
+}
+
+/* Vertex, tessellation and geometry shaders on Apple9, after the lowering that
+ * the generations share. Does not free nir. */
+static VkResult
+hk_compile_apple9_vgt(struct hk_device *dev, nir_shader *nir,
+                      struct hk_shader *shader, mesa_shader_stage sw_stage,
+                      bool hw, const nir_xfb_info *xfb_info, bool *prerast)
+{
+   /* The number of the patch, also for the fragment shader: the hardware would
+    * count triangles. */
+   if (sw_stage == MESA_SHADER_TESS_EVAL)
+      NIR_PASS(_, nir, poly_nir_store_patch_id);
+   const uint64_t outputs = nir->info.outputs_written;
+   shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
+   shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
+   VkResult result = hk_gather_xfb_info(dev, nir, xfb_info, shader);
+   if (result != VK_SUCCESS)
+      return result;
+
+   unsigned local_size = HK_APPLE9_VS_GROUP_SIZE;
+   if (sw_stage == MESA_SHADER_TESS_CTRL ||
+       sw_stage == MESA_SHADER_TESS_EVAL) {
+      hk_gather_tess_info(nir, shader);
+      if (sw_stage == MESA_SHADER_TESS_CTRL)
+         local_size = shader->info.tess.tcs_output_patch_size;
+      else
+         NIR_PASS(_, nir, poly_nir_lower_tes, hw);
+   }
+
+   if (sw_stage == MESA_SHADER_GEOMETRY) {
+      /* The stages that poly_nir_lower_gs gives its programs */
+      hw = nir->info.stage == MESA_SHADER_VERTEX;
+      if (nir->info.stage == MESA_SHADER_COMPUTE)
+         local_size = 1;
+   } else if (sw_stage == MESA_SHADER_TESS_CTRL) {
+      hw = false;
+   } else if (!hw) {
+      NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
+   }
+
+   if (hw) {
+      if (sw_stage != MESA_SHADER_VERTEX)
+         hk_apple9_lower_poly_sysvals(nir);
+      result = hk_apple9_store_graphics(dev, nir, shader);
+   } else {
+      *prerast = true;
+      shader->info.writes_memory = nir->info.writes_memory;
+      result = hk_apple9_store_prerast(dev, nir, shader, local_size);
+   }
+   shader->b.info.outputs = outputs;
+   return result;
+}
+
 static VkResult
 hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
@@ -1070,6 +1196,42 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                struct hk_shader *shader, mesa_shader_stage sw_stage, bool hw,
                nir_xfb_info *xfb_info, unsigned set_count)
 {
+   if (hk_is_apple9(&dev->dev)) {
+      /* A stage before the rasterizer, as a compute shader */
+      bool prerast = false;
+      VkResult result;
+      if (sw_stage == MESA_SHADER_COMPUTE)
+         result = hk_apple9_compile_compute(dev, nir, shader);
+      else if (sw_stage == MESA_SHADER_FRAGMENT)
+         result = hk_apple9_store_graphics(dev, nir, shader);
+      else
+         result =
+            hk_compile_apple9_vgt(dev, nir, shader, sw_stage, hw, xfb_info,
+                                  &prerast);
+      ralloc_free(nir);
+      if (result != VK_SUCCESS)
+         return result;
+
+      if (sw_stage == MESA_SHADER_COMPUTE && !shader->info.apple9.textures) {
+         shader->code_ptr = shader->b.binary;
+         shader->code_size = shader->b.info.binary_size;
+      }
+      shader->info.stage = sw_stage;
+      shader->info.set_count = set_count;
+      result = hk_init_link_ht(shader, sw_stage);
+      if (result != VK_SUCCESS)
+         return vk_error(dev, result);
+      /* Vertex shaders wait for the formats of their attributes. */
+      if (shader->info.apple9.textures ||
+          (prerast && sw_stage != MESA_SHADER_VERTEX &&
+           !shader->info.apple9.empty)) {
+         const struct agx_apple9_render_stage *stage;
+         const struct agx_apple9_compute_profile *profile;
+         return hk_apple9_get_compute(dev, shader, NULL, &stage, &profile);
+      }
+      return hk_apple9_upload_shader(dev, shader);
+   }
+
    unsigned nr_vbos = 0;
    bool kill_psiz = false;
 
@@ -1256,6 +1418,7 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s)
 {
    free((void *)s->code_ptr);
    free((void *)s->data_ptr);
+   hk_apple9_finish_shader(dev, s);
    agx_bo_unreference(&dev->dev, s->bo);
 
    simple_mtx_destroy(&s->linked.lock);
@@ -1290,10 +1453,14 @@ VkResult
 hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                   const struct vk_graphics_pipeline_state *state,
                   const struct vk_features *vk_features,
+                  const struct hk_apple9_bindings *apple9_bindings,
                   const VkAllocationCallbacks *pAllocator,
                   struct hk_api_shader **shader_out)
 {
    VkResult result;
+   struct hk_apple9_bindings bindings = {0};
+   if (apple9_bindings)
+      bindings = *apple9_bindings;
    enum hk_feature_key features = hk_make_feature_key(vk_features);
 
    /* We consume the NIR, regardless of success or failure */
@@ -1311,10 +1478,24 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
    if (!nir->info.io_lowered) {
       hk_lower_nir(dev, nir, info->robustness, false, info->set_layout_count,
-                   info->set_layouts, features);
+                   info->set_layouts, features, &bindings);
+   }
+
+   hk_foreach_variant(obj, shader) {
+      shader->info.bindings = bindings;
    }
 
    mesa_shader_stage sw_stage = nir->info.stage;
+
+   /* These run as other stages, for which the declarations are not valid. The
+    * I/O is lowered: nothing refers to them. */
+   if (hk_is_apple9(&dev->dev) && (sw_stage == MESA_SHADER_TESS_CTRL ||
+                                   sw_stage == MESA_SHADER_TESS_EVAL ||
+                                   sw_stage == MESA_SHADER_GEOMETRY)) {
+      nir_foreach_variable_with_modes_safe(
+         var, nir, nir_var_shader_in | nir_var_shader_out)
+         exec_node_remove(&var->node);
+   }
 
    union hk_key key_tmp, *key = NULL;
    if (sw_stage == MESA_SHADER_FRAGMENT) {
@@ -1333,7 +1514,8 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
          nir->info.fs.uses_discard = true;
       }
 
-      NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, false);
+      if (!hk_is_apple9(&dev->dev))
+         NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, false);
    } else if (sw_stage == MESA_SHADER_VERTEX) {
       hk_populate_vs_key(&key_tmp.vs, state);
       key = &key_tmp;
@@ -1348,15 +1530,25 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
       nir_shader *count = NULL, *rast = NULL, *pre_gs = NULL;
 
+      if (hk_is_apple9(&dev->dev))
+         NIR_PASS(_, nir, poly_nir_load_patch_id);
       NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre_gs,
                &count_variant->info.gs);
 
-      agx_preprocess_nir(count);
-      agx_preprocess_nir(rast);
-      agx_preprocess_nir(pre_gs);
-
       struct hk_shader *shader = &obj->variants[HK_GS_VARIANT_RAST];
-      hk_lower_hw_vs(rast, shader, false);
+      if (hk_is_apple9(&dev->dev)) {
+         hk_apple9_preprocess_nir(nir);
+         if (count)
+            hk_apple9_preprocess_nir(count);
+         hk_apple9_preprocess_nir(rast);
+         hk_apple9_preprocess_nir(pre_gs);
+      } else {
+         agx_preprocess_nir(count);
+         agx_preprocess_nir(rast);
+         agx_preprocess_nir(pre_gs);
+
+         hk_lower_hw_vs(rast, shader, false);
+      }
       shader->info.gs = count_variant->info.gs;
       main_variant->info.gs = count_variant->info.gs;
 
@@ -1379,10 +1571,9 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
             if (result != VK_SUCCESS) {
                hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-               ralloc_free(nir);
-               ralloc_free(pre_gs);
-               ralloc_free(count);
-               ralloc_free(rast);
+               /* hk_compile_nir has freed the others. */
+               for (unsigned i = v + 1; i < ARRAY_SIZE(variants); ++i)
+                  ralloc_free(variants[i].in);
                return result;
             }
          }
@@ -1417,7 +1608,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
           * unconditionally to handle the VS -> null FS case, which does not
           * require setting the FRAGMENT bit.
           */
-         if (v == HK_VS_VARIANT_SW &&
+         if (v == HK_VS_VARIANT_SW && !hk_is_apple9(&dev->dev) &&
              !(next_stage & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
                              VK_SHADER_STAGE_GEOMETRY_BIT)))
             continue;
@@ -1431,15 +1622,20 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
           */
          nir_shader *clone = last ? nir : nir_shader_clone(NULL, nir);
 
-         NIR_PASS(_, clone, agx_nir_gather_vs_inputs,
-                  shader->info.vs.attrib_components_read);
+         /* The inputs of evaluation shaders are no attributes, and may be
+          * indexed by variables. */
+         if (sw_stage == MESA_SHADER_VERTEX)
+            NIR_PASS(_, clone, agx_nir_gather_vs_inputs,
+                     shader->info.vs.attrib_components_read);
 
          if (sw_stage == MESA_SHADER_VERTEX) {
             shader->info.vs.use_prolog = !(key && key->vs.skip_prolog);
             shader->info.vs.attribs_read =
                nir->info.inputs_read >> VERT_ATTRIB_GENERIC0;
 
-            if (shader->info.vs.use_prolog) {
+            if (hk_is_apple9(&dev->dev)) {
+               /* The vertex fetch is added at draw time. */
+            } else if (shader->info.vs.use_prolog) {
                NIR_PASS(_, clone, agx_nir_lower_vs_input_to_prolog);
             } else {
                struct agx_velem_key attribs[AGX_MAX_ATTRIBS];
@@ -1477,7 +1673,8 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                            hw, nir->xfb_info, info->set_layout_count);
          if (result != VK_SUCCESS) {
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-            ralloc_free(nir);
+            if (!last)
+               ralloc_free(nir);
             return result;
          }
       }
@@ -1541,6 +1738,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 {
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
    nir_shader *shaders[shader_count];
+   struct hk_apple9_bindings bindings[shader_count];
+   memset(bindings, 0, sizeof(bindings));
 
    /* Lower shaders, notably lowering I/O. This is a prerequisite for
     * intershader optimization.
@@ -1553,7 +1752,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       nir_shader *nir = info->nir;
 
       hk_lower_nir(dev, nir, info->robustness, is_multiview,
-                   info->set_layout_count, info->set_layouts, hk_features);
+                   info->set_layout_count, info->set_layouts, hk_features,
+                   &bindings[i]);
 
       if (nir->xfb_info) {
          /* Fold constant offset srcs for IO. */
@@ -1570,7 +1770,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    for (uint32_t i = 0; i < shader_count; i++) {
       VkResult result =
-         hk_compile_shader(dev, &infos[i], state, features, pAllocator,
+         hk_compile_shader(dev, &infos[i], state, features, &bindings[i], pAllocator,
                            (struct hk_api_shader **)&shaders_out[i]);
       if (result != VK_SUCCESS) {
          /* Clean up all the shaders before this point */
@@ -1616,7 +1816,6 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
    shader->info = info;
    shader->code_size = code_size;
    shader->data_size = data_size;
-   shader->b.info.binary_size = code_size;
 
    shader->code_ptr = malloc(code_size);
    if (shader->code_ptr == NULL)
@@ -1632,6 +1831,9 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    shader->b.binary = (void *)shader->code_ptr;
+   if (hk_is_apple9(&dev->dev))
+      return hk_apple9_upload_shader(dev, shader);
+
    hk_upload_shader(dev, shader);
    return VK_SUCCESS;
 }

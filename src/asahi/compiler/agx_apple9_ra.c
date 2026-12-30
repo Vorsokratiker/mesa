@@ -215,6 +215,8 @@ apple9_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
       return 2;
    if (ins->encoding == AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT && source == 1)
       return 2;
+   if (ins->texture_handles && source >= agx_apple9_first_handle(ins))
+      return 2;
    return 1;
 }
 
@@ -506,6 +508,44 @@ apple9_shared_pair(struct apple9_shared_ra *ra,
    return collect->dest[0];
 }
 
+/* NIR can contain blocks without predecessors, for example after an if whose
+ * two sides both jump. They still have successors, so their edges would bring
+ * undefined values into phis. Same problem as in agx_remove_unreachable_blocks
+ * for the older ISA. */
+static bool *
+apple9_reachable_blocks(struct apple9_shared_ra *ra)
+{
+   struct agx_apple9_vir_program *p = ra->program;
+   bool *reachable = rzalloc_array(ra->ctx, bool, p->last_block->index + 1);
+   if (!reachable)
+      return NULL;
+   reachable[p->blocks->index] = true;
+
+   bool progress;
+   do {
+      progress = false;
+      for (struct agx_apple9_block *block = p->blocks; block;
+           block = block->next) {
+         if (!reachable[block->index])
+            continue;
+         struct agx_apple9_block *succ[2] = {NULL, NULL};
+         if (block->nir) {
+            for (unsigned s = 0; s < 2; ++s)
+               succ[s] = apple9_nir_block(ra, block->nir->successors[s]);
+         } else {
+            succ[0] = block->next;
+            while (succ[0] && !succ[0]->nir)
+               succ[0] = succ[0]->next;
+         }
+         for (unsigned s = 0; s < 2; ++s) {
+            if (succ[s] && !reachable[succ[s]->index])
+               progress = reachable[succ[s]->index] = true;
+         }
+      }
+   } while (progress);
+   return reachable;
+}
+
 static bool
 apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
                        const char **reason)
@@ -582,10 +622,14 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       ra->blocks[block->index] = common;
    }
 
+   const bool *reachable = apple9_reachable_blocks(ra);
+   if (!reachable)
+      return false;
+
    for (struct agx_apple9_block *block = p->blocks; block;
         block = block->next) {
       agx_block *common = apple9_shared_block(ra, block);
-      if (!common)
+      if (!common || !reachable[block->index])
          continue;
       if (block->nir) {
          for (unsigned s = 0; s < 2; ++s) {
@@ -613,6 +657,8 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       if (ins->op != AGX_APPLE9_VIR_PHI)
          continue;
       agx_block *block = apple9_shared_block(ra, ins->phi_block);
+      if (block && !reachable[ins->phi_block->index])
+         continue;
       if (!block || !agx_num_predecessors(block)) {
          *reason = "Apple9 shared allocation requires a logical phi CFG";
          return false;
@@ -637,6 +683,13 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
          }
          continue;
       }
+      /* An unreachable block runs with every thread masked off. Only its mask
+       * and branch instructions matter, since they are nested with those of
+       * other blocks. */
+      bool dead = !reachable[owner->index];
+      if (dead && (ins->dest_components || ins->nr_srcs) &&
+          !apple9_after_logical_end(ins))
+         continue;
       if (ins->op == AGX_APPLE9_VIR_PHI_SRC) {
          agx_instr *phi = ra->phis[ins->target];
          struct agx_apple9_vir_instr const *definition =
@@ -676,7 +729,15 @@ apple9_shared_dataflow(struct apple9_shared_ra *ra, nir_shader *nir,
       for (unsigned s = 0; s < ins->nr_srcs;) {
          unsigned width = apple9_source_width(ins, s);
          first_source[nr_srcs] = s;
-         if (width == 1) {
+         if (dead) {
+            /* The value has no definition that reaches this block. */
+            if (width != 1) {
+               *reason = "Apple9 mask instruction with a wide source";
+               return false;
+            }
+            sources[nr_srcs] = agx_temp(ctx, AGX_SIZE_32);
+            agx_mov_imm_to(&b, sources[nr_srcs], 0);
+         } else if (width == 1) {
             sources[nr_srcs] = ra->values[ins->src[s]];
          } else {
             agx_index vector = ra->vectors[ins->src[s]];
@@ -1013,10 +1074,20 @@ apple9_retire(struct agx_apple9_vir_program *out,
       return true;
    const struct agx_apple9_vir_instr *producer = &pending[slot].producer;
    unsigned reg = producer->dest;
-   if (producer->op == AGX_APPLE9_VIR_SPILL_STORE ||
-       apple9_scalar_publication(producer)) {
+   if (producer->op == AGX_APPLE9_VIR_SPILL_STORE) {
+      /* The store may not have read its operand yet, so nothing may write
+       * that register before the wait. The value is not used again. */
+      reg = producer->src[0];
+   } else if (apple9_scalar_publication(producer)) {
       /* Publications have no GPR result to materialize. Wait using the
-       * reserved scratch operand while retaining the publication itself. */
+       * reserved scratch operand while retaining the publication itself.
+       * A pending spill store still reads that register. */
+      for (unsigned other = 1; other <= 6; ++other) {
+         if (pending[other].active &&
+             pending[other].producer.op == AGX_APPLE9_VIR_SPILL_STORE &&
+             !apple9_retire(out, pending, other))
+            return false;
+      }
       reg = WAIT_REG;
       if (!apple9_physical_immediate(out, reg, 0))
          return false;
@@ -1453,7 +1524,18 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
       goto cleanup;
    unsigned spill_bytes = ALIGN_POT(ra.ctx->scratch_size_B, 16);
    out.private_size = program->private_size;
-   out.scratch_size = spill_bytes + ALIGN_POT(out.private_size, 16);
+   /* The hardware puts the results of returning atomics into the first word of
+    * the frame on their way to the register. Nothing else may live there. */
+   unsigned atomic_bytes = 0;
+   if (spill_bytes || out.private_size) {
+      for (unsigned i = 0; i < out.instruction_count; ++i) {
+         if (out.instructions[i]->op == AGX_APPLE9_VIR_DEVICE_ATOMIC &&
+             !out.instructions[i]->atomic_discard)
+            atomic_bytes = 16;
+      }
+   }
+   out.scratch_size =
+      atomic_bytes + spill_bytes + ALIGN_POT(out.private_size, 16);
    out.spill_slots = spill_bytes / 4;
    if (out.scratch_size > AGX_APPLE9_MAX_SCRATCH_BYTES) {
       *reason = "Apple9 private arrays and spills exceed the scratch frame";
@@ -1465,7 +1547,10 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
       struct agx_apple9_vir_instr *ins = out.instructions[i];
       if (ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
           ins->op == AGX_APPLE9_VIR_PRIVATE_STORE)
-         ins->immediate += spill_bytes / 4;
+         ins->immediate += (atomic_bytes + spill_bytes) / 4;
+      else if (ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
+               ins->op == AGX_APPLE9_VIR_SPILL_STORE)
+         ins->immediate += atomic_bytes / 4;
    }
    unsigned reserved = ra.ctx->has_spill_pcopy_reserved ? 4 : 2;
    for (unsigned r = 0; r < reserved; ++r)

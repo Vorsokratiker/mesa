@@ -123,6 +123,20 @@ libagx_increment_statistic(global uint32_t *statistic, uint32_t delta)
    *statistic += delta;
 }
 
+/* One count for up to three counters. The source starts over from zero, since
+ * its command buffer may be submitted again.
+ */
+KERNEL(1)
+libagx_move_statistic(global uint32_t *src, global uint32_t *a,
+                      global uint32_t *b, global uint32_t *c)
+{
+   uint32_t delta = *src;
+   *a += delta;
+   *b += delta;
+   *c += delta;
+   *src = 0;
+}
+
 KERNEL(1)
 libagx_increment_cs_invocations(global uint *grid, global uint32_t *statistic,
                                 uint32_t local_size_threads)

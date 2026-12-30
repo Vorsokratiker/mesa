@@ -31,7 +31,8 @@ agx_g15_graphics_select(const struct drm_asahi_params_global *p,
       return !compute_requested || returned_size >=
          offsetof(struct drm_asahi_params_global, render_context_start);
    bool compute_contract;
-   if (compute_requested || returned_size < sizeof(*p) ||
+   if (compute_requested || returned_size < offsetof(struct drm_asahi_params_global,
+                                render_max_layers) ||
        !agx_g15_compute_select(p, returned_size, true, virtio, &compute_contract) ||
        !compute_contract)
       return false;

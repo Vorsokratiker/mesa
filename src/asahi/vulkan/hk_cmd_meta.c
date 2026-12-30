@@ -10,6 +10,7 @@
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
 #include "agx_pack.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -62,7 +63,9 @@ hk_device_init_meta(struct hk_device *dev)
       return result;
 
    dev->meta.use_gs_for_layer = false;
-   dev->meta.use_stencil_export = true;
+   dev->meta.use_single_layer_blits = hk_is_apple9(&dev->dev);
+   /* Apple9 shaders cannot write stencil yet: one draw per bit instead. */
+   dev->meta.use_stencil_export = !hk_is_apple9(&dev->dev);
    dev->meta.use_rect_list_pipeline = true;
    dev->meta.cmd_bind_map_buffer = hk_cmd_bind_map_buffer;
    dev->meta.max_bind_map_buffer_size_B = 64 * 1024;
@@ -602,6 +605,158 @@ build_image_copy_shader(const struct vk_meta_image_copy_key *key)
    }
 
    return b->shader;
+}
+
+/* Copies on Apple9 address the texels of both sides in a compute kernel, so
+ * they need no image writes and work for every uncompressed layout.
+ */
+struct hk_surface {
+   uint64_t address, layer_stride_B;
+   uint32_t pitch, tile_w_log2, tile_h_log2, x, y;
+};
+
+static struct hk_surface
+hk_image_surface(const struct hk_image *image,
+                 const VkImageSubresourceLayers *subresource, VkOffset3D offset)
+{
+   const uint8_t plane =
+      hk_image_aspects_to_plane(image, subresource->aspectMask);
+   const struct ail_layout *layout = &image->planes[plane].layout;
+   const unsigned level = subresource->mipLevel;
+   const unsigned layer = image->vk.image_type == VK_IMAGE_TYPE_3D
+                             ? offset.z
+                             : subresource->baseArrayLayer;
+   struct hk_surface surface = {
+      .address = hk_image_base_address(image, plane) +
+                 (uint64_t)layer * layout->layer_stride_B +
+                 layout->level_offsets_B[level],
+      .layer_stride_B = layout->layer_stride_B,
+      .x = util_format_get_nblocksx(layout->format, offset.x),
+      .y = util_format_get_nblocksy(layout->format, offset.y),
+   };
+
+   if (layout->tiling == AIL_TILING_LINEAR) {
+      surface.pitch = ail_get_linear_stride_B(layout, level);
+      surface.tile_w_log2 = ~0u;
+   } else {
+      const struct ail_tile tile = layout->tilesize_el[level];
+      surface.pitch = DIV_ROUND_UP(layout->stride_el[level], tile.width_el);
+      surface.tile_w_log2 = util_logbase2(tile.width_el);
+      surface.tile_h_log2 = util_logbase2(tile.height_el);
+   }
+   return surface;
+}
+
+static struct hk_surface
+hk_buffer_surface(uint64_t address, const VkBufferImageCopy2 *region,
+                  enum pipe_format format)
+{
+   const uint32_t width =
+      region->bufferRowLength ?: region->imageExtent.width;
+   const uint32_t height =
+      region->bufferImageHeight ?: region->imageExtent.height;
+   const uint32_t row_B = util_format_get_stride(format, width);
+
+   return (struct hk_surface){
+      .address = address,
+      .layer_stride_B =
+         (uint64_t)util_format_get_nblocksy(format, height) * row_B,
+      .pitch = row_B,
+      .tile_w_log2 = ~0u,
+   };
+}
+
+/* The extent is in texels of `format`. */
+static void
+hk_copy_surface(struct hk_cmd_buffer *cmd, struct hk_surface dst,
+                struct hk_surface src, enum pipe_format format,
+                unsigned samples, VkExtent3D extent, unsigned layers)
+{
+   struct agx_grid grid =
+      agx_3d(util_format_get_nblocksx(format, extent.width),
+             util_format_get_nblocksy(format, extent.height),
+             MAX2(extent.depth, layers));
+
+   libagx_copy_surface(cmd, grid, AGX_BARRIER_ALL, dst.address,
+                       dst.layer_stride_B, dst.pitch, dst.tile_w_log2,
+                       dst.tile_h_log2, dst.x, dst.y, src.address,
+                       src.layer_stride_B, src.pitch, src.tile_w_log2,
+                       src.tile_h_log2, src.x, src.y,
+                       util_logbase2(util_format_get_blocksize(format) * samples));
+}
+
+static bool
+hk_apple9_can_copy(struct hk_cmd_buffer *cmd, const struct hk_image *image)
+{
+   if (!image->planes[0].layout.compressed)
+      return true;
+
+   vk_command_buffer_set_error(
+      &cmd->vk,
+      vk_errorf(hk_cmd_buffer_device(cmd), VK_ERROR_FEATURE_NOT_PRESENT,
+                "copies of compressed layouts are not supported on G15"));
+   return false;
+}
+
+static void
+hk_apple9_copy_buffer_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                            struct hk_buffer *buffer, uint32_t region_count,
+                            const VkBufferImageCopy2 *regions, bool to_image)
+{
+   if (!hk_apple9_can_copy(cmd, image))
+      return;
+
+   for (uint32_t i = 0; i < region_count; ++i) {
+      const VkBufferImageCopy2 *region = &regions[i];
+      const enum pipe_format format =
+         image
+            ->planes[hk_image_aspects_to_plane(
+               image, region->imageSubresource.aspectMask)]
+            .layout.format;
+      const uint64_t address =
+         to_image ? hk_buffer_address_ro(buffer, region->bufferOffset)
+                  : hk_buffer_address_rw(buffer, region->bufferOffset);
+      struct hk_surface buf = hk_buffer_surface(address, region, format);
+      struct hk_surface img = hk_image_surface(image, &region->imageSubresource,
+                                               region->imageOffset);
+
+      hk_copy_surface(cmd, to_image ? img : buf, to_image ? buf : img, format, 1,
+                      region->imageExtent,
+                      vk_image_subresource_layer_count(
+                         &image->vk, &region->imageSubresource));
+   }
+}
+
+static void
+hk_apple9_copy_image(struct hk_cmd_buffer *cmd, const VkCopyImageInfo2 *info)
+{
+   VK_FROM_HANDLE(hk_image, src, info->srcImage);
+   VK_FROM_HANDLE(hk_image, dst, info->dstImage);
+   if (!hk_apple9_can_copy(cmd, src) || !hk_apple9_can_copy(cmd, dst))
+      return;
+
+   for (uint32_t i = 0; i < info->regionCount; ++i) {
+      const VkImageCopy2 *region = &info->pRegions[i];
+      const bool same_aspects = region->srcSubresource.aspectMask ==
+                                region->dstSubresource.aspectMask;
+
+      u_foreach_bit(aspect, region->srcSubresource.aspectMask) {
+         VkImageSubresourceLayers from = region->srcSubresource;
+         VkImageSubresourceLayers to = region->dstSubresource;
+         from.aspectMask = 1u << aspect;
+         if (same_aspects)
+            to.aspectMask = from.aspectMask;
+
+         /* The extent is in texels of the source. */
+         const enum pipe_format format =
+            src->planes[hk_image_aspects_to_plane(src, from.aspectMask)]
+               .layout.format;
+         hk_copy_surface(cmd, hk_image_surface(dst, &to, region->dstOffset),
+                         hk_image_surface(src, &from, region->srcOffset),
+                         format, src->vk.samples, region->extent,
+                         vk_image_subresource_layer_count(&src->vk, &from));
+      }
+   }
 }
 
 static VkResult
@@ -1359,6 +1514,16 @@ hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 }
 
+/* Apple9 dispatches have at most 65535 groups per axis, so split long copies
+ * and fills there. Whole groups per piece.
+ */
+static unsigned
+hk_max_linear_threads(struct hk_cmd_buffer *cmd, unsigned local_size)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   return hk_is_apple9(&dev->dev) ? 65535 * local_size : UINT32_MAX;
+}
+
 static void
 hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
 {
@@ -1366,9 +1531,9 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
     * that dst, src, and size are all properly aligned. Failing to check for
     * alignment on the buffers causes subtle and hard-to-debug issues!
     */
-   if (size >= 16 && (dst & 0xf) == 0 && (src & 0xf) == 0) {
-      unsigned uint4s = size / 16;
-      unsigned bytes = uint4s * 16;
+   while (size >= 16 && (dst & 0xf) == 0 && (src & 0xf) == 0) {
+      unsigned uint4s = MIN2(size / 16, hk_max_linear_threads(cmd, 32));
+      size_t bytes = (size_t)uint4s * 16;
 
       libagx_copy_uint4(cmd, agx_1d(uint4s), AGX_BARRIER_ALL, dst, src);
 
@@ -1377,8 +1542,13 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
       size -= bytes;
    }
 
-   if (size) {
-      libagx_copy_uchar(cmd, agx_1d(size), AGX_BARRIER_ALL, dst, src);
+   while (size) {
+      unsigned bytes = MIN2(size, hk_max_linear_threads(cmd, 16));
+      libagx_copy_uchar(cmd, agx_1d(bytes), AGX_BARRIER_ALL, dst, src);
+
+      dst += bytes;
+      src += bytes;
+      size -= bytes;
    }
 }
 
@@ -1419,6 +1589,14 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   if (hk_is_apple9(&dev->dev)) {
+      VK_FROM_HANDLE(hk_buffer, buffer, pCopyBufferToImageInfo->srcBuffer);
+      hk_apple9_copy_buffer_image(cmd, dst_image, buffer,
+                                  pCopyBufferToImageInfo->regionCount,
+                                  pCopyBufferToImageInfo->pRegions, true);
+      return;
+   }
+
    bool gfx = hk_copy_requires_gfx(dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 
@@ -1446,6 +1624,15 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   if (hk_is_apple9(&dev->dev)) {
+      VK_FROM_HANDLE(hk_image, image, pCopyImageToBufferInfo->srcImage);
+      VK_FROM_HANDLE(hk_buffer, buffer, pCopyImageToBufferInfo->dstBuffer);
+      hk_apple9_copy_buffer_image(cmd, image, buffer,
+                                  pCopyImageToBufferInfo->regionCount,
+                                  pCopyImageToBufferInfo->pRegions, false);
+      return;
+   }
+
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    hk_meta_copy_image_to_buffer2(&cmd->vk, &dev->meta, pCopyImageToBufferInfo);
@@ -1460,6 +1647,12 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(hk_image, dst_image, pCopyImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (hk_is_apple9(&dev->dev)) {
+      hk_apple9_copy_image(cmd, pCopyImageInfo);
+      return;
+   }
+
    bool gfx = hk_copy_requires_gfx(dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 
@@ -1493,11 +1686,21 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    uint64_t addr =
       vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
 
-   if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
-      libagx_fill_uint4(cmd, agx_2d(range / 16, 1), AGX_BARRIER_ALL,
-                        addr, 0, data, data, data, data);
-   } else {
-      libagx_fill(cmd, agx_1d(range / 4), AGX_BARRIER_ALL, addr, data);
+   bool vectorized = util_is_aligned(addr, 16) && util_is_aligned(range, 16);
+   unsigned element = vectorized ? 16 : 4;
+
+   for (size_t left = range / element; left;) {
+      unsigned count = MIN2(left, hk_max_linear_threads(cmd, 32));
+
+      if (vectorized) {
+         libagx_fill_uint4(cmd, agx_2d(count, 1), AGX_BARRIER_ALL, addr, 0,
+                           data, data, data, data);
+      } else {
+         libagx_fill(cmd, agx_1d(count), AGX_BARRIER_ALL, addr, data);
+      }
+
+      addr += (uint64_t)count * element;
+      left -= count;
    }
 }
 
@@ -1529,7 +1732,9 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   cmd->state.condition.clear = true;
    vk_meta_clear_attachments(&cmd->vk, &dev->meta, &render_info,
                              attachmentCount, pAttachments, rectCount, pRects);
+   cmd->state.condition.clear = false;
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 }

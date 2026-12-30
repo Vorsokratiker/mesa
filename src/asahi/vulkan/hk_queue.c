@@ -12,6 +12,7 @@
  * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
  */
+#include "hk_apple9.h"
 #include "hk_queue.h"
 #include "hk_buffer.h"
 
@@ -81,6 +82,11 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
                        struct drm_asahi_cmd_compute *cmd)
 {
    size_t len = cs->stream_linked ? 65536 /* XXX */ : (cs->current - cs->start);
+
+   /* The G15 bound is just past the first word of the terminator, as in the GL
+    * driver. */
+   if (hk_is_apple9(&dev->dev))
+      len -= AGX_CDM_STREAM_TERMINATE_LENGTH - sizeof(uint32_t);
 
    *cmd = (struct drm_asahi_cmd_compute){
       .cdm_ctrl_stream_base = cs->addr,
@@ -253,6 +259,10 @@ union drm_asahi_cmd {
 static inline unsigned
 max_commands_per_submit(struct hk_device *dev)
 {
+   /* The G15 kernel driver takes one at a time. */
+   if (hk_is_apple9(&dev->dev))
+      return 1;
+
    return HK_PERF(dev, BATCH) ? 64 : 1;
 }
 
@@ -277,7 +287,7 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
    /* XXX: don't trap */
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_SUBMIT failed: %m\n");
-      assert(0);
+      return VK_ERROR_DEVICE_LOST;
    }
 
    return VK_SUCCESS;
@@ -319,6 +329,12 @@ queue_submit_looped(struct hk_device *dev, struct drm_asahi_submit *submit,
          struct drm_asahi_cmd_header *cmd = (void *)(cmdbuf + offs);
          offs += sizeof(*cmd) + cmd->size;
 
+         /* The attachments belong to the render that follows. */
+         if (cmd->cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS) {
+            cmd = (void *)(cmdbuf + offs);
+            offs += sizeof(*cmd) + cmd->size;
+         }
+
          if (cmd->cmd_type == DRM_ASAHI_CMD_RENDER)
             vdm_count++;
          else if (cmd->cmd_type == DRM_ASAHI_CMD_COMPUTE)
@@ -342,6 +358,9 @@ queue_submit_looped(struct hk_device *dev, struct drm_asahi_submit *submit,
        */
       if (last && !first) {
          struct drm_asahi_cmd_header *cmd = (void *)(cmdbuf + base_offs);
+
+         if (cmd->cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS)
+            cmd = (void *)((uint8_t *)(cmd + 1) + cmd->size);
 
          if (cmd->vdm_barrier == DRM_ASAHI_BARRIER_NONE)
             cmd->vdm_barrier = 0;
@@ -821,6 +840,27 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          /* Barrier on previous command */
          struct drm_asahi_cmd_header header =
             agx_cmd_header(cs->type == HK_CS_CDM, nr_vdm, nr_cdm);
+
+         if (cs->type == HK_CS_VDM && hk_is_apple9(&dev->dev)) {
+            struct drm_asahi_cmd_render cmd;
+            struct drm_asahi_attachment att[HK_MAX_RTS + 3];
+            unsigned att_count;
+            hk_apple9_fill_render(dev, cs, &cmd, att, &att_count);
+
+            const struct drm_asahi_cmd_header att_header = {
+               .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
+               .size = att_count * sizeof(att[0]),
+               .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+               .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+            };
+            util_dynarray_append(&payload, att_header);
+            for (unsigned j = 0; j < att_count; ++j)
+               util_dynarray_append(&payload, att[j]);
+            util_dynarray_append(&payload, header);
+            util_dynarray_append(&payload, cmd);
+            nr_vdm++;
+            continue;
+         }
 
          util_dynarray_append(&payload, header);
 

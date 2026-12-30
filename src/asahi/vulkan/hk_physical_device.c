@@ -13,6 +13,7 @@
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "git_sha1.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
@@ -786,7 +787,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampledImageStencilSampleCounts = sample_counts,
       .storageImageSampleCounts = sample_counts,
       .maxSampleMaskWords = 1,
-      .timestampComputeAndGraphics = true,
+      .timestampComputeAndGraphics = hk_has_timestamps(dev),
       /* FIXME: Is timestamp period actually 1? */
       .timestampPeriod = 1.0f,
       .maxClipDistances = 8,
@@ -1024,7 +1025,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .transformFeedbackQueries = true,
       .transformFeedbackStreamsLinesTriangles = true,
       .transformFeedbackRasterizationStreamSelect = true,
-      .transformFeedbackDraw = false,
+      .transformFeedbackDraw = true,
 
       /* VK_KHR_vertex_attribute_divisor */
       .maxVertexAttribDivisor = UINT32_MAX,
@@ -1257,10 +1258,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       result = VK_ERROR_INCOMPATIBLE_DRIVER;
       goto fail_pdev_alloc;
    }
-   if (pdev->dev.g15_compute || pdev->dev.g15_graphics) {
-      result = vk_error(instance, VK_ERROR_INCOMPATIBLE_DRIVER);
+   if ((pdev->dev.g15_compute || pdev->dev.g15_graphics) &&
+       !hk_apple9_device_allowed(&pdev->dev)) {
+      result = VK_ERROR_INCOMPATIBLE_DRIVER;
       goto fail_agx_device;
    }
+   const bool apple9 = hk_is_apple9(&pdev->dev);
 
    struct vk_physical_device_dispatch_table dispatch_table;
    vk_physical_device_dispatch_table_from_entrypoints(
@@ -1270,13 +1273,19 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(instance, &supported_extensions);
+   if (apple9)
+      hk_apple9_limit_extensions(&pdev->dev, &supported_extensions);
 
    struct vk_features supported_features;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
                           &supported_features);
+   if (apple9)
+      hk_apple9_limit_features(&pdev->dev, &supported_features);
 
    struct vk_properties properties;
    hk_get_device_properties(&pdev->dev, instance, &properties);
+   if (apple9)
+      hk_apple9_limit_properties(&properties);
 
    properties.drmHasRender = true;
    properties.drmRenderMajor = major(render_dev);
@@ -1330,8 +1339,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 
    pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-      .queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
-                     VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT,
+      /* TODO: sparse binding on Apple9 */
+      .queue_flags = apple9 ? VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                                 VK_QUEUE_TRANSFER_BIT
+                            : VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                                 VK_QUEUE_TRANSFER_BIT |
+                                 VK_QUEUE_SPARSE_BINDING_BIT,
 
       .queue_count = 1,
    };
@@ -1492,7 +1505,8 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
       {
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         p->queueFamilyProperties.timestampValidBits = 64;
+         p->queueFamilyProperties.timestampValidBits =
+            hk_has_timestamps(&pdev->dev) ? 64 : 0;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
 

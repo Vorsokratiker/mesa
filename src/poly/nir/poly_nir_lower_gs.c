@@ -532,6 +532,22 @@ struct lower_gs_rast_state {
    nir_def *xfb_count[NIR_MAX_XFB_STREAMS];
 };
 
+/*
+ * A vertex without a point size has the size 1.0, also if another vertex of the
+ * same shader writes one.
+ */
+static void
+reset_point_size(nir_builder *b, struct lower_output_to_var_slot *outputs)
+{
+   struct lower_output_to_var_slot *psiz = &outputs[VARYING_SLOT_PSIZ];
+
+   if (psiz->output_var) {
+      unsigned bit_size = nir_alu_type_get_type_size(psiz->type);
+      nir_store_var(b, psiz->output_var, nir_imm_floatN_t(b, 1.0, bit_size),
+                    nir_component_mask(1));
+   }
+}
+
 static void
 select_rast_output(nir_builder *b, nir_intrinsic_instr *intr,
                    struct lower_gs_rast_state *state)
@@ -550,6 +566,8 @@ select_rast_output(nir_builder *b, nir_intrinsic_instr *intr,
       nir_store_var(b, state->outputs[slot].selected_var, value,
                     nir_component_mask(value->num_components));
    }
+
+   reset_point_size(b, state->outputs);
 }
 
 static bool
@@ -773,6 +791,8 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state)
          shader, nir_var_shader_temp, glsl_vector_type(type, output->nr_components),
          ralloc_asprintf(shader, "%s-selected", slot_name));
    }
+
+   reset_point_size(b, rs.outputs);
 
    nir_shader_intrinsics_pass(shader, lower_to_gs_rast,
                               nir_metadata_control_flow, &rs);
@@ -1238,6 +1258,77 @@ optimize_static_topology(struct poly_gs_info *info, nir_shader *gs)
    }
 
    info->shape = POLY_GS_SHAPE_STATIC_INDEXED;
+}
+
+bool
+poly_nir_store_patch_id(nir_shader *tes)
+{
+   assert(tes->info.stage == MESA_SHADER_TESS_EVAL);
+   nir_builder b =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(tes)));
+
+   nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                    .src_type = nir_type_uint32,
+                    .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                    .io_semantics.num_slots = 1);
+   tes->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID);
+   return nir_progress(true, b.impl, nir_metadata_control_flow);
+}
+
+static bool
+lower_patch_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_def *id = data;
+   /* Not the one that is part of the new number */
+   if (intr->intrinsic != nir_intrinsic_load_primitive_id ||
+       intr->instr.pass_flags)
+      return false;
+
+   nir_def_replace(&intr->def, id);
+   return true;
+}
+
+bool
+poly_nir_load_patch_id(nir_shader *gs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(gs);
+   bool used = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         instr->pass_flags = 0;
+         used |= instr->type == nir_instr_type_intrinsic &&
+                 nir_instr_as_intrinsic(instr)->intrinsic ==
+                    nir_intrinsic_load_primitive_id;
+      }
+   }
+   if (!used)
+      return false;
+
+   /* Whether tessellation comes before is known when drawing. */
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *mask =
+      poly_vertex_outputs(&b, nir_load_vertex_param_buffer_poly(&b));
+   nir_def *patch, *primitive;
+   nir_push_if(&b, nir_i2b(&b, nir_iand_imm(&b, mask, BITFIELD64_BIT(
+                                                 VARYING_SLOT_PRIMITIVE_ID))));
+   {
+      patch = nir_load_per_vertex_input(
+         &b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+         .dest_type = nir_type_uint32,
+         .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+         .io_semantics.num_slots = 1);
+   }
+   nir_push_else(&b, NULL);
+   {
+      primitive = nir_load_primitive_id(&b);
+      nir_def_instr(primitive)->pass_flags = 1;
+   }
+   nir_pop_if(&b, NULL);
+   nir_def *id = nir_if_phi(&b, patch, primitive);
+
+   nir_shader_intrinsics_pass(gs, lower_patch_id, nir_metadata_control_flow,
+                              id);
+   return nir_progress(true, impl, nir_metadata_none);
 }
 
 bool

@@ -583,6 +583,11 @@ vk_common_CreateShadersEXT(VkDevice _device,
                            VkShaderEXT *pShaders)
 {
    VK_FROM_HANDLE(vk_device, device, _device);
+   struct vk_pipeline_robustness_state robustness = vk_robustness_disabled;
+   if (device->always_check_buffers) {
+      robustness.storage_buffers = robustness.uniform_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+   }
    VkResult first_fail_or_success = VK_SUCCESS;
 
    /* From the Vulkan 1.3.274 spec:
@@ -644,7 +649,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
          } else {
             struct vk_sampler_state_array embedded_samplers = {0};
             nir_shader *nir = vk_shader_to_nir(device, vk_info,
-                                               &vk_robustness_disabled,
+                                               &robustness,
                                                &embedded_samplers);
             if (nir == NULL) {
                result = vk_errorf(device, VK_ERROR_UNKNOWN,
@@ -655,7 +660,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
             struct vk_shader_compile_info info;
             struct set_layouts set_layouts;
             vk_shader_compile_info_init(&info, &set_layouts,
-                                        vk_info, &vk_robustness_disabled,
+                                        vk_info, &robustness,
                                         &embedded_samplers, nir);
 
             struct vk_shader *shader;
@@ -698,7 +703,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
          const VkShaderCreateInfoEXT *vk_info = &pCreateInfos[linked[l].idx];
 
          nir_shader *nir = vk_shader_to_nir(device, vk_info,
-                                            &vk_robustness_disabled,
+                                            &robustness,
                                             &embedded_samplers[l]);
          if (nir == NULL) {
             result = vk_errorf(device, VK_ERROR_UNKNOWN,
@@ -707,7 +712,7 @@ vk_common_CreateShadersEXT(VkDevice _device,
          }
 
          vk_shader_compile_info_init(&infos[l], &set_layouts[l],
-                                     vk_info, &vk_robustness_disabled,
+                                     vk_info, &robustness,
                                      &embedded_samplers[l], nir);
       }
 

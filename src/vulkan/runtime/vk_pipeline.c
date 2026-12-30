@@ -888,6 +888,27 @@ struct vk_pipeline_stage {
 };
 
 static void
+vk_pipeline_stage_robustness(const struct vk_device *device,
+                             struct vk_pipeline_robustness_state *rs,
+                             const void *pipeline_pNext,
+                             const void *stage_pNext)
+{
+   vk_pipeline_robustness_state_fill(&device->robustness_state, rs,
+                                     pipeline_pNext, stage_pNext);
+   if (!device->always_check_buffers)
+      return;
+
+   const VkPipelineRobustnessBufferBehaviorEXT off =
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+   const VkPipelineRobustnessBufferBehaviorEXT on =
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+   if (rs->storage_buffers == off)
+      rs->storage_buffers = on;
+   if (rs->uniform_buffers == off)
+      rs->uniform_buffers = on;
+}
+
+static void
 vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
                                       VkPipelineCreateFlags2KHR pipeline_flags,
                                       const void *pipeline_info_pNext,
@@ -895,8 +916,7 @@ vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
                                       struct vk_pipeline_stage *stage)
 {
    struct vk_pipeline_robustness_state rs;
-   vk_pipeline_robustness_state_fill(&device->robustness_state, &rs,
-                                     pipeline_info_pNext, info->pNext);
+   vk_pipeline_stage_robustness(device, &rs, pipeline_info_pNext, info->pNext);
 
    vk_pipeline_hash_shader_stage(pipeline_flags, info,
                                  &rs, stage->precomp_key);
@@ -931,8 +951,7 @@ vk_pipeline_precompile_shader(struct vk_device *device,
       return VK_PIPELINE_COMPILE_REQUIRED;
 
    struct vk_pipeline_robustness_state rs;
-   vk_pipeline_robustness_state_fill(&device->robustness_state, &rs,
-                                     pipeline_info_pNext, info->pNext);
+   vk_pipeline_stage_robustness(device, &rs, pipeline_info_pNext, info->pNext);
 
    const struct nir_shader_compiler_options *nir_options =
       ops->get_nir_options(device->physical, stage->stage, &rs);

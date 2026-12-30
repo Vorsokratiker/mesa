@@ -59,7 +59,7 @@ static _Atomic uint64_t apple9_program_serial;
 #include "util/u_prim.h"
 #include "util/u_transfer.h"
 #include "util/u_upload_mgr.h"
-#include "agx_apple9.h"
+#include "asahi/lib/agx_apple9.h"
 #include "agx_bg_eot.h"
 #include "agx_bo.h"
 #include "agx_device.h"
@@ -463,6 +463,15 @@ agx_wrap_from_pipe(enum pipe_tex_wrap in)
    }
 }
 
+/* Address modes with execution evidence on Apple9. */
+static bool
+agx_apple9_sampler_wrap_supported(unsigned wrap)
+{
+   return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE || wrap == PIPE_TEX_WRAP_REPEAT ||
+          wrap == PIPE_TEX_WRAP_MIRROR_REPEAT ||
+          wrap == PIPE_TEX_WRAP_CLAMP_TO_BORDER || wrap == PIPE_TEX_WRAP_CLAMP;
+}
+
 static enum agx_mip_filter
 agx_mip_filter_from_pipe(enum pipe_tex_mipfilter in)
 {
@@ -725,10 +734,14 @@ agx_pack_texture(void *out, struct agx_resource *rsrc,
       cfg.compressed = rsrc->layout.compressed;
       cfg.extended = cfg.compressed;
 
-      cfg.address = agx_map_texture_gpu(rsrc, first_layer);
+      /* Apple9 descriptors only take the first words of this one, and their own
+       * address can be larger than this field. */
+      if (!agx_device(rsrc->base.screen)->g15_graphics) {
+         cfg.address = agx_map_texture_gpu(rsrc, first_layer);
 
-      if (state->target == PIPE_BUFFER)
-         cfg.address += state->u.buf.offset;
+         if (state->target == PIPE_BUFFER)
+            cfg.address += state->u.buf.offset;
+      }
 
       if (rsrc->layout.compressed) {
          cfg.acceleration_buffer =
@@ -1680,6 +1693,7 @@ agx_apple9_install_vertex_stage(struct agx_device *dev,
       .varyings = part->info.apple9_varyings,
       .apple9_linear_mask = part->info.apple9_linear_mask,
       .apple9_reads_z = part->info.apple9_reads_z,
+      .apple9_reads_w = part->info.apple9_reads_w,
       .apple9_flat_mask = part->info.apple9_flat_mask,
    };
    struct agx_apple9_render_stage *stage = &compiled->apple9_render_stage;
@@ -2252,6 +2266,7 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
             .varyings = apple9_stage.info.apple9_varyings,
             .apple9_linear_mask = apple9_stage.info.apple9_linear_mask,
             .apple9_reads_z = apple9_stage.info.apple9_reads_z,
+            .apple9_reads_w = apple9_stage.info.apple9_reads_w,
             .reads_point_coord = apple9_stage.info.apple9_reads_point_coord,
             .reads_primitive_id = apple9_stage.info.apple9_reads_primitive_id,
             .apple9_flat_mask = apple9_stage.info.apple9_flat_mask,
@@ -2294,6 +2309,7 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
             .varyings = apple9_stage.info.apple9_varyings,
             .apple9_linear_mask = apple9_stage.info.apple9_linear_mask,
             .apple9_reads_z = apple9_stage.info.apple9_reads_z,
+            .apple9_reads_w = apple9_stage.info.apple9_reads_w,
             .apple9_flat_mask = apple9_stage.info.apple9_flat_mask,
             .xfb_capture = key_->vs.apple9_inputs.capture_xfb,
          };
@@ -2490,6 +2506,21 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
       so->info.inputs_flat_shaded = nir->info.inputs_read &
                                     ~nir->info.linear_varyings &
                                     ~nir->info.perspective_varyings;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_interpolated_input)
+               continue;
+            nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
+            if (bary && nir_intrinsic_has_interp_mode(bary) &&
+                nir_intrinsic_interp_mode(bary) != INTERP_MODE_NONE)
+               so->info.colors_qualified |=
+                  VARYING_BITS_COLOR &
+                  BITFIELD64_BIT(nir_intrinsic_io_semantics(intr).location);
+         }
+      }
 
       /* Interpolate varyings at fp16 and write to the tilebuffer at fp16. As an
        * exception, interpolate flat shaded at fp32. This works around a
@@ -2958,7 +2989,8 @@ agx_apple9_varying_key(struct agx_context *ctx,
       layout->outputs_linear = fs->info.inputs_linear_shaded;
    }
    if (ctx->rast->base.flatshade)
-      layout->outputs_flat |= VARYING_BITS_COLOR;
+      layout->outputs_flat |=
+         VARYING_BITS_COLOR & ~(fs ? fs->info.colors_qualified : 0);
 }
 
 static bool
@@ -4132,16 +4164,12 @@ agx_apple9_launch_compute(struct agx_batch *batch, struct agx_grid grid,
       abort();
    }
    bool indirect_local = grid.mode == AGX_CDM_MODE_INDIRECT_LOCAL;
-   unsigned size = indirect_local ? AGX_APPLE9_COMPUTE_INDIRECT_LOCAL_CDM_RECORD_SIZE
-                   : indirect ? AGX_APPLE9_COMPUTE_INDIRECT_CDM_RECORD_SIZE
-                              : AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE;
-   agx_ensure_cmdbuf_has_space(batch, &batch->cdm, size + 4);
-   bool ok = indirect
-      ? agx_apple9_emit_indirect_dispatch(batch->cdm.current, launch, grid.ptr,
-                                         geometry.local, indirect_local, profile)
-      : agx_apple9_emit_direct_dispatch(batch->cdm.current, launch,
-                                        geometry.threads, geometry.local, profile);
-   if (!ok)
+   agx_ensure_cmdbuf_has_space(
+      batch, &batch->cdm,
+      agx_apple9_dispatch_size(&geometry, indirect_local) + 4);
+   size_t size = agx_apple9_emit_dispatch(batch->cdm.current, launch, &geometry,
+                                          grid.ptr, indirect_local, profile);
+   if (!size)
       abort();
    batch->cdm.current += size;
    agx_batch_add_bo(batch, bo);
@@ -6239,44 +6267,39 @@ agx_apple9_upload_graphics_sysvals(
    struct agx_context *ctx = batch->ctx;
    struct agx_ptr sysvals = agx_pool_alloc_aligned(
       &batch->pool, AGX_APPLE9_GRAPHICS_SYSVAL_SIZE, 16);
-   memcpy(sysvals.cpu, ctx->blend_color.color, 16);
+   struct agx_apple9_sysvals *out = sysvals.cpu;
+   memcpy(out->blend_constant, ctx->blend_color.color, 16);
    /* Compute texture operations share this table without raster state. */
-   float point_size = !ctx->rast || ctx->rast->base.point_size_per_vertex
-                         ? 0.0f : ctx->rast->base.point_size;
-   memcpy((uint8_t *)sysvals.cpu + AGX_APPLE9_POINT_SIZE_OFFSET,
-           &point_size, sizeof(point_size));
-   memcpy((uint8_t *)sysvals.cpu + AGX_APPLE9_POLYGON_STIPPLE_OFFSET,
-          ctx->poly_stipple, sizeof(ctx->poly_stipple));
-   float *bias = (float *)((uint8_t *)sysvals.cpu +
-                          AGX_APPLE9_SAMPLER_BIAS_OFFSET);
+   out->point_size = !ctx->rast || ctx->rast->base.point_size_per_vertex
+                        ? 0.0f : ctx->rast->base.point_size;
+   memcpy(out->polygon_stipple, ctx->poly_stipple, sizeof(ctx->poly_stipple));
    for (unsigned i = 0; i < AGX_APPLE9_SAMPLER_BIAS_COUNT; ++i) {
       unsigned api = mapping->samplers[i];
       struct agx_sampler_state *sampler = stage->samplers[api];
-      bias[i] = sampler ? CLAMP(sampler->base.lod_bias, -16.f, 16.f) : 0;
+      out->sampler_bias[i] = sampler ? CLAMP(sampler->base.lod_bias, -16.f, 16.f) : 0;
    }
    for (unsigned i = 0; i < 32; ++i) {
-      uint32_t *info = (uint32_t *)((uint8_t *)sysvals.cpu +
-         AGX_APPLE9_TEXTURE_INFO_OFFSET + i * AGX_APPLE9_TEXTURE_INFO_STRIDE);
-      memset(info, 0, AGX_APPLE9_TEXTURE_INFO_STRIDE);
+      struct agx_apple9_texture_info *info = &out->textures[i];
+      memset(info, 0, sizeof(*info));
       struct agx_sampler_view *view = stage->textures[i];
       if (!view)
          continue;
       struct pipe_resource *texture = &view->rsrc->base;
       if (view->base.target == PIPE_BUFFER) {
-         info[0] = agx_texture_buffer_size_el(view->format, view->base.u.buf.size);
-         info[5] = agx_apple9_texture_is_rgb32(view->format);
-         info[6] = view->base.swizzle_r | (view->base.swizzle_g << 3) |
-                   (view->base.swizzle_b << 6) | (view->base.swizzle_a << 9);
+         info->width = agx_texture_buffer_size_el(view->format, view->base.u.buf.size);
+         info->is_rgb32 = agx_apple9_texture_is_rgb32(view->format);
+         info->swizzle = view->base.swizzle_r | (view->base.swizzle_g << 3) |
+                         (view->base.swizzle_b << 6) | (view->base.swizzle_a << 9);
          continue;
       }
       unsigned level = view->base.u.tex.first_level;
-      info[0] = u_minify(texture->width0, level);
-      info[1] = u_minify(texture->height0, level);
-      info[2] = view->base.target == PIPE_TEXTURE_3D
+      info->width = u_minify(texture->width0, level);
+      info->height = u_minify(texture->height0, level);
+      info->depth = view->base.target == PIPE_TEXTURE_3D
          ? u_minify(texture->depth0, level)
          : view->base.u.tex.last_layer - view->base.u.tex.first_layer + 1;
-      info[3] = view->base.u.tex.last_level - level + 1;
-      info[4] = MAX2(texture->nr_samples, 1);
+      info->levels = view->base.u.tex.last_level - level + 1;
+      info->samples = MAX2(texture->nr_samples, 1);
    }
    return sysvals.gpu;
 }
@@ -6312,7 +6335,6 @@ agx_apple9_upload_textures(struct agx_batch *batch, struct agx_stage *shader,
       }
       uint8_t *descriptor = (uint8_t *)textures.cpu +
                             slot++ * AGX_APPLE9_TEXTURE_TABLE_STRIDE;
-      memset(descriptor, 0, 32);
       struct agx_resource *resource = view->rsrc;
       if (!agx_apple9_texture_view_supported(view)) {
          fprintf(
@@ -6338,15 +6360,12 @@ agx_apple9_upload_textures(struct agx_batch *batch, struct agx_stage *shader,
          }
          struct agx_texture_packed legacy;
          agx_pack_texture(&legacy, resource, format, &physical);
-         memcpy(descriptor, &legacy, 8);
-         uint64_t address = (agx_map_gpu(resource) + physical.u.buf.offset) >> 4;
-         uint64_t stride = AGX_TEXTURE_BUFFER_WIDTH * util_format_get_blocksize(format);
-         address |= ((stride >> 4) - 1) << 46;
-         memcpy(descriptor + 8, &address, sizeof(address));
+         agx_apple9_pack_buffer_texture(
+            descriptor, &legacy, agx_map_gpu(resource) + physical.u.buf.offset,
+            AGX_TEXTURE_BUFFER_WIDTH * util_format_get_blocksize(format),
+            util_format_is_srgb(format));
          continue;
       }
-      /* Format, swizzle, dimensions and layout share the first 64 bits
-       * with Apple8. M4's address starts at bit 64, unlike Apple8's 66. */
       struct pipe_sampler_view physical = view->base;
       bool seamful_cube = rs->texture_mapping.seamful_cubes & BITFIELD_BIT(binding);
       if (seamful_cube)
@@ -6355,39 +6374,24 @@ agx_apple9_upload_textures(struct agx_batch *batch, struct agx_stage *shader,
        * upload. Build from the live view instead of its optional cache. */
       struct agx_texture_packed legacy;
       agx_pack_texture(&legacy, resource, view->format, &physical);
-      memcpy(descriptor, &legacy, 8);
-      /* First/last-level nibbles in the Apple8 header become Apple9
-       * sample/mipmap flags. Apple9's mip count lives separately at +22. */
-      uint32_t dimensions;
-      memcpy(&dimensions, descriptor + 4, 4);
-      dimensions &= 0x00ffffff;
-      if (resource->base.nr_samples == 4)
-         dimensions |= 1u << 24;
-      if (resource->base.last_level)
-         dimensions |= 1u << 26;
-      memcpy(descriptor + 4, &dimensions, 4);
-      uint64_t address = agx_map_texture_gpu(resource, 0) >> 4;
+      struct agx_apple9_texture texture = {
+         .header = &legacy,
+         .address = agx_map_texture_gpu(resource, 0),
+         .linear_stride_B = resource->layout.tiling == AIL_TILING_LINEAR
+                               ? resource->layout.linear_stride_B : 0,
+         .page_aligned_layers = resource->layout.page_aligned_layers,
+         .samples = resource->base.nr_samples,
+         .mipmapped = resource->base.last_level > 0,
+         .first_level = view->base.u.tex.first_level,
+         .last_level = view->base.u.tex.last_level,
+         .srgb = util_format_is_srgb(view->format),
+      };
       if (view->base.target == PIPE_TEXTURE_3D)
-         address |= (uint64_t)(resource->base.depth0 - 1) << 46;
-      if (view->base.target == PIPE_TEXTURE_2D_ARRAY ||
-          view->base.target == PIPE_TEXTURE_1D_ARRAY || seamful_cube)
-         address |= (uint64_t)(MAX2(resource->base.array_size, resource->base.depth0) - 1) << 46;
-      /* Linear rows use bits 110..125, sharing the tiled depth field.
-       * Do not apply the tiled page-alignment flag to this descriptor. */
-      if (resource->layout.tiling == AIL_TILING_LINEAR)
-         address |= ((uint64_t)(resource->layout.linear_stride_B >> 4) - 1) << 46;
-      else if (resource->layout.page_aligned_layers)
-         address |= UINT64_C(1) << 62;
-      if (resource->base.last_level)
-         address |= UINT64_C(1) << 63;
-      /* sRGB remains at bit 108 even though the address moved. */
-      if (util_format_is_srgb(view->format))
-         address |= UINT64_C(1) << 44;
-      memcpy(descriptor + 8, &address, sizeof(address));
-      /* Native level views retain the full allocation's dimensions and
-       * base address; the first/last levels are separate fields. */
-      descriptor[21] = view->base.u.tex.first_level << 4;
-      descriptor[22] = view->base.u.tex.last_level;
+         texture.layers = resource->base.depth0;
+      else if (view->base.target == PIPE_TEXTURE_2D_ARRAY ||
+               view->base.target == PIPE_TEXTURE_1D_ARRAY || seamful_cube)
+         texture.layers = MAX2(resource->base.array_size, resource->base.depth0);
+      agx_apple9_pack_texture(descriptor, &texture);
       if (dev->apple9_trace) {
          fprintf(stderr, "APPLE9_DESCRIPTOR binding=%u ", binding);
          for (unsigned i = 0; i < 32; ++i) fprintf(stderr, "%02x", descriptor[i]);
@@ -6408,44 +6412,28 @@ agx_apple9_upload_textures(struct agx_batch *batch, struct agx_stage *shader,
                             slot++ * AGX_APPLE9_TEXTURE_TABLE_STRIDE;
       struct agx_pbe_packed legacy;
       agx_batch_upload_pbe(batch, &legacy, view, true, false, false, false);
-      memset(descriptor, 0, AGX_APPLE9_TEXTURE_TABLE_STRIDE);
-      memcpy(descriptor, &legacy, 8);
       unsigned level = view->u.tex.level;
-      /* Tiled PBE views retain the complete mip tree, like texture views.
-       * The extended descriptor selects the rendered level separately. */
-      unsigned descriptor_level = resource->layout.tiling == AIL_TILING_LINEAR ? level : 0;
-      uint64_t address = (agx_map_texture_gpu(resource, view->u.tex.first_layer) +
-                         resource->layout.level_offsets_B[descriptor_level] -
-                         resource->layout.level_offsets_B[0]) >> 4;
-      uint32_t header[2];
-      memcpy(header, descriptor, 8);
-      header[0] = (header[0] & 0x00ffffff) |
-                  ((u_minify(resource->base.width0, descriptor_level) - 1) << 24);
-      header[1] = ((u_minify(resource->base.width0, descriptor_level) - 1) >> 8) |
-                  ((u_minify(resource->base.height0, descriptor_level) - 1) << 6) |
-                  (header[1] & 0x01000000);
-      /* Packed tile words already follow the format's memory channel
-       * order. Unlike RGBA8 tile words, they need no PBE swizzle. */
-      enum pipe_format physical = agx_apple9_color_tile_format(view->format);
-      if (agx_apple9_color_is_packed(physical))
-         header[0] = (header[0] & ~0x00ff0000u) | 0x00e40000;
-      if (resource->layout.tiling != AIL_TILING_LINEAR && resource->base.last_level) {
-         header[1] |= 1u << 26;
-         address |= UINT64_C(1) << 63;
-         descriptor[21] = level << 4;
-         descriptor[22] = resource->base.last_level;
-      }
-      memcpy(descriptor, header, 8);
-      /* Apple9 PBE addresses use 40 bits in 16-byte units. Linear
-       * row stride occupies bits 108.., also in 16-byte units. */
-      if (resource->layout.tiling == AIL_TILING_LINEAR) {
-         address |= ((uint64_t)(ail_get_linear_stride_B(&resource->layout, level) >> 4) - 1) << 44;
-      } else if (!view->u.tex.single_layer_view) {
-         address |= (uint64_t)(view->u.tex.last_layer - view->u.tex.first_layer) << 44;
-         if (resource->layout.page_aligned_layers)
-            address |= UINT64_C(1) << 60;
-      }
-      memcpy(descriptor + 8, &address, 8);
+      bool linear = resource->layout.tiling == AIL_TILING_LINEAR;
+      /* Tiled views keep the complete mip tree; the record selects the level. */
+      unsigned descriptor_level = linear ? level : 0;
+      struct agx_apple9_image image = {
+         .header = &legacy,
+         .address = agx_map_texture_gpu(resource, view->u.tex.first_layer) +
+                    resource->layout.level_offsets_B[descriptor_level] -
+                    resource->layout.level_offsets_B[0],
+         .width = u_minify(resource->base.width0, descriptor_level),
+         .height = u_minify(resource->base.height0, descriptor_level),
+         .linear_stride_B =
+            linear ? ail_get_linear_stride_B(&resource->layout, level) : 0,
+         .layered = !view->u.tex.single_layer_view,
+         .layers = view->u.tex.last_layer - view->u.tex.first_layer + 1,
+         .page_aligned_layers = resource->layout.page_aligned_layers,
+         .level = level,
+         .last_level = resource->base.last_level,
+         .packed_tile_format = agx_apple9_color_is_packed(
+            agx_apple9_color_tile_format(view->format)),
+      };
+      agx_apple9_pack_image(descriptor, &image);
       if (dev->apple9_trace) {
          fprintf(stderr, "APPLE9_BLOCK_IMAGE_DRAW draw=%u binding=%u desc=",
                  batch->apple9_draw_count, binding);
@@ -6485,41 +6473,28 @@ agx_apple9_upload_textures(struct agx_batch *batch, struct agx_stage *shader,
        * use normalized coordinates here. Tables use 32-byte slots. */
       uint8_t *descriptor = (uint8_t *)samplers.cpu +
                             slot++ * AGX_APPLE9_SAMPLER_TABLE_STRIDE;
-      memset(descriptor, 0, 32);
-      agx_apple9_pack_sampler(
-         descriptor, state->min_img_filter == PIPE_TEX_FILTER_LINEAR,
-         state->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
-         state->min_mip_filter == PIPE_TEX_MIPFILTER_NONE      ? 0
-         : state->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST ? 1
-                                                               : 2,
-         state->min_lod, state->max_lod, state->wrap_s, state->wrap_t,
-         state->max_anisotropy);
       unsigned preset = apple9_border_preset(state);
       if (preset == 3)
          preset = 0;
       if (rs->texture_mapping.white_samplers & BITFIELD_BIT(binding))
          preset = 2;
-      uint32_t modes;
-      memcpy(&modes, descriptor + 4, 4);
-      modes |= preset << 29;
-      /* Apple9 moves the cube seam mode above the border preset. */
-      modes |= !state->seamless_cube_map ? (1u << 31) : 0;
-      if (state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE) {
-         /* M4 comparator: predicate group in bits40..42, sense in bit39. */
-         static const uint16_t comparisons[] = {
-            [PIPE_FUNC_NEVER] = 0x780,
-            [PIPE_FUNC_LESS] = 0x500,
-            [PIPE_FUNC_EQUAL] = 0x600,
-            [PIPE_FUNC_LEQUAL] = 0x400,
-            [PIPE_FUNC_GREATER] = 0x580,
-            [PIPE_FUNC_NOTEQUAL] = 0x680,
-            [PIPE_FUNC_GEQUAL] = 0x480,
-            [PIPE_FUNC_ALWAYS] = 0x700,
-         };
-         modes = (modes & ~0x780u) | comparisons[state->compare_func];
-      }
-      modes |= agx_wrap_from_pipe(state->wrap_r) << 3;
-      memcpy(descriptor + 4, &modes, 4);
+      const struct agx_apple9_sampler packed = {
+         .min_linear = state->min_img_filter == PIPE_TEX_FILTER_LINEAR,
+         .mag_linear = state->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
+         .mip_filter = agx_mip_filter_from_pipe(state->min_mip_filter),
+         .min_lod = state->min_lod,
+         .max_lod = state->max_lod,
+         .wrap_s = agx_wrap_from_pipe(state->wrap_s),
+         .wrap_t = agx_wrap_from_pipe(state->wrap_t),
+         .wrap_r = agx_wrap_from_pipe(state->wrap_r),
+         .max_anisotropy = state->max_anisotropy,
+         .border = (enum agx_apple9_border)preset,
+         .seamful_cube = !state->seamless_cube_map,
+         .m4 = !dev->g15_graphics,
+         .compare = state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE,
+         .compare_func = (enum compare_func)state->compare_func,
+      };
+      agx_apple9_pack_sampler(descriptor, &packed);
       if (dev->apple9_trace) {
          fprintf(stderr, "APPLE9_SAMPLER ");
          for (unsigned i = 0; i < 8; ++i) fprintf(stderr, "%02x", descriptor[i]);
@@ -6532,9 +6507,11 @@ agx_apple9_upload_textures(struct agx_batch *batch, struct agx_stage *shader,
        * The compiler assigns this entry after the live API samplers. */
       uint8_t *descriptor = (uint8_t *)samplers.cpu +
                             slot * AGX_APPLE9_SAMPLER_TABLE_STRIDE;
-      memset(descriptor, 0, AGX_APPLE9_SAMPLER_TABLE_STRIDE);
-      agx_apple9_pack_sampler(descriptor, false, false, 1, 0, 14,
-         PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE, 1);
+      const struct agx_apple9_sampler fetch = {
+         .mip_filter = AGX_MIP_FILTER_NEAREST,
+         .max_lod = 14,
+      };
+      agx_apple9_pack_sampler(descriptor, &fetch);
    }
 }
 
@@ -7412,21 +7389,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
             }
             record->buffers[stage][slot] = address;
          }
-         bool reuse =
-            previous && previous->buffer_count[stage] == rs->resource_count;
-         for (unsigned slot = 0; reuse && slot < rs->resource_count; slot++)
-            reuse =
-               previous->buffers[stage][slot] == record->buffers[stage][slot];
-         uint64_t address =
-            reuse ? (stage ? previous->fragment_table : previous->vertex_table)
-            : rs->resource_count ? agx_pool_upload_aligned(
-                                      &batch->pool, record->buffers[stage],
-                                      rs->resource_count * sizeof(uint64_t), 64)
-                                 : 0;
-         if (stage)
-            record->fragment_table = address;
-         else
-            record->vertex_table = address;
+         agx_apple9_upload_buffer_table(&batch->pool, record, previous, stage);
       }
       for (unsigned stage = 0; stage < 2; ++stage) {
          const struct agx_apple9_render_stage *rs =
@@ -8036,20 +7999,12 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          abort();
       }
 
-      const unsigned cdm_record_size =
-         is_indirect ? AGX_APPLE9_COMPUTE_INDIRECT_CDM_RECORD_SIZE
-                     : AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE;
-      assert(batch->cdm.current + cdm_record_size + 4 <= batch->cdm.end);
-      bool cdm_built =
-         is_indirect
-            ? agx_apple9_emit_indirect_dispatch(
-                 batch->cdm.current, launch_address, indirect,
-                 geometry.local, false, &cs->apple9_compute_profile)
-            : agx_apple9_emit_direct_dispatch(
-                 batch->cdm.current, launch_address,
-                 geometry.threads, geometry.local,
-                 &cs->apple9_compute_profile);
-      if (!cdm_built) {
+      assert(batch->cdm.current + agx_apple9_dispatch_size(&geometry, false) +
+                4 <= batch->cdm.end);
+      size_t cdm_record_size = agx_apple9_emit_dispatch(
+         batch->cdm.current, launch_address, &geometry, indirect, false,
+         &cs->apple9_compute_profile);
+      if (!cdm_record_size) {
          fprintf(stderr, "Apple9 dispatch encoding failed\n");
          return;
       }

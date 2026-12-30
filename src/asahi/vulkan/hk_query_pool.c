@@ -8,6 +8,7 @@
 
 #include "agx_compile.h"
 #include "agx_pack.h"
+#include "hk_apple9.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -241,8 +242,11 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    VK_FROM_HANDLE(hk_device, dev, device);
    struct hk_query_pool *pool;
 
-   bool occlusion = pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION;
-   bool timestamp = pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP;
+   /* On Apple9, shaders count into ordinary memory. */
+   bool occlusion = pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION &&
+                    !hk_is_apple9(&dev->dev);
+   bool timestamp = pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP &&
+                    hk_has_timestamps(&dev->dev);
    unsigned occlusion_queries = occlusion ? pCreateInfo->queryCount : 0;
 
    pool =
@@ -377,24 +381,18 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   if (!hk_has_timestamps(&dev->dev)) {
+      /* timestampValidBits is 0, so an application may not get here. If it
+       * does, a value without valid bits is better than a refused submission.
+       */
+      emit_zero_queries(cmd, pool, query,
+                        MAX2(util_bitcount(cmd->state.gfx.render.view_mask), 1),
+                        true);
+      return;
+   }
+
    uint64_t report_addr = hk_query_report_addr(dev, pool, query);
    bool after_gfx = cmd->current_cs.gfx != NULL;
-
-   /* When writing timestamps for compute, we split the control stream at each
-    * write. This ensures we never need to copy compute timestamps, which would
-    * require an extra control stream anyway. Unlike graphics, splitting compute
-    * control streams is inexpensive so there's not a strong performance reason
-    * to do otherwise. Finally, batching multiple timestamp writes (like we do
-    * for graphics) would destroy the ability to profile individual compute
-    * dispatches. While that's allowed by the Vulkan spec, it's pretty mean to
-    * apps. So.. don't do that.
-    */
-   if (!after_gfx && cmd->current_cs.cs &&
-       cmd->current_cs.cs->timestamp.end.addr) {
-
-      perf_debug(cmd, "Splitting for compute timestamp");
-      hk_cmd_buffer_end_compute(cmd);
-   }
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs_general(
       cmd, after_gfx ? &cmd->current_cs.gfx : &cmd->current_cs.cs, true);
@@ -402,7 +400,7 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       return;
 
    if (cs->timestamp.end.addr) {
-      assert(after_gfx && "compute is handled above");
+      assert(after_gfx && "a compute stream ends with its timestamp");
 
       libagx_copy_timestamp(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
                             report_addr, cs->timestamp.end.addr);
@@ -412,6 +410,18 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          .handle = pool->handle,
          .offset_B = hk_query_offset(pool, query),
       };
+      /* An empty stream would be dropped, see also hk_optimize_empty_vdm(). */
+      if (!after_gfx && hk_is_apple9(&dev->dev) && !cs->stats.cmds)
+         hk_apple9_fill_stream(cmd, &cmd->current_cs.cs);
+
+      /* The time is taken when the control stream has ended, so whatever is
+       * recorded after the timestamp must not get into the same stream. For
+       * compute, splitting is inexpensive, and with one stream per timestamp
+       * we never need to copy one. That also keeps individual dispatches
+       * measurable.
+       */
+      if (!after_gfx)
+         hk_cmd_buffer_end_compute(cmd);
    }
 
    /* From the Vulkan spec:
@@ -448,6 +458,17 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION: {
+      if (hk_is_apple9(&dev->dev)) {
+         cmd->state.gfx.occlusion.mode =
+            end                                  ? AGX_VISIBILITY_MODE_NONE
+            : flags & VK_QUERY_CONTROL_PRECISE_BIT ? AGX_VISIBILITY_MODE_COUNTING
+                                                 : AGX_VISIBILITY_MODE_BOOLEAN;
+         cmd->state.gfx.descriptors.root.draw.occlusion_query =
+            hk_query_report_addr(dev, pool, query);
+         cmd->state.gfx.descriptors.root_dirty = true;
+         graphics = true;
+         break;
+      }
       assert(query < pool->oq_queries);
 
       if (end) {
@@ -471,12 +492,24 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       break;
    }
 
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+      cmd->state.gfx.prims_query[index] =
+         end ? 0 : hk_query_report_addr(dev, pool, query);
+      graphics = true;
+      break;
+
    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
       struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
       cmd->state.gfx.descriptors.root_dirty = true;
 
       root->draw.pipeline_stats = hk_query_report_addr(dev, pool, query);
-      root->draw.pipeline_stats_flags = pool->vk.pipeline_statistics;
+      root->draw.pipeline_stats_flags = end ? 0 : pool->vk.pipeline_statistics;
+      root->draw.fs_statistic =
+         root->draw.pipeline_stats +
+         8 * util_bitcount(
+                pool->vk.pipeline_statistics &
+                (VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT -
+                 1));
 
       /* XXX: I don't think is correct... when does the query become available
        * exactly?
@@ -493,6 +526,20 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    /* We need to set available=1 after the graphics work finishes. */
    if (end) {
       perf_debug(cmd, "Query ending, type %u", pool->vk.query_type);
+
+      /* Without open graphics work, the write belongs to the current place in
+       * the command buffer: what is recorded next, like a copy of the query,
+       * must see it. The stream for writes after graphics would only end much
+       * later. The compute stream may be older than the last graphics work,
+       * take a new one then.
+       */
+      if (graphics && !cmd->current_cs.gfx && !cmd->current_cs.post_gfx) {
+         struct hk_cs *cs = cmd->current_cs.cs;
+         if (cs && cs->node.next != &cmd->control_streams)
+            hk_cmd_buffer_end_compute(cmd);
+         graphics = false;
+      }
+
       hk_queue_write(cmd, hk_query_available_addr(pool, query), 1, graphics);
    }
 }

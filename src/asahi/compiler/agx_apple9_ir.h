@@ -20,6 +20,9 @@ extern "C" {
 #define AGX_APPLE9_VREG_INVALID UINT32_MAX
 #define AGX_APPLE9_PHYS_INVALID UINT8_MAX
 #define AGX_APPLE9_MAX_VIR_SRCS 10
+/* Which descriptors a texture instruction names by a register pair. */
+#define AGX_APPLE9_TEXTURE_HANDLE 1
+#define AGX_APPLE9_SAMPLER_HANDLE 2
 /*
  * A deliberately small semantic IR for the first real Apple9 compiler.
  *
@@ -146,6 +149,7 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT,
    AGX_APPLE9_VIR_SUBGROUP_SCAN_IADD,
    AGX_APPLE9_VIR_SUBGROUP_BROADCAST,
+   AGX_APPLE9_VIR_QUAD_SHUFFLE,
    AGX_APPLE9_VIR_SUBGROUP_BALLOT,
    AGX_APPLE9_VIR_WORKGROUP_BARRIER,
    AGX_APPLE9_VIR_DEVICE_FENCE,
@@ -351,11 +355,22 @@ struct agx_apple9_vir_instr {
    /* A volatile load keeps its place among all other memory accesses. */
    bool memory_volatile;
    uint8_t texture_index, sampler_index;
+   /* AGX_APPLE9_*_HANDLE: the last sources are GPR pairs with 64-bit indices
+    * into the descriptor tables, the texture first, in place of the immediate
+    * indices above. The other sources are publications. */
+   uint8_t texture_handles;
    uint32_t src[AGX_APPLE9_MAX_VIR_SRCS];
    uint8_t texture_dimension;
    bool texture_shadow;
    bool texture_fetch;
    bool texture_lod_query;
+   /* 0, or 1 + the component to gather. */
+   uint8_t texture_gather;
+   /* The word of the layer and level also has an offset, X in bits 12..15 and
+    * Y in bits 28..31. */
+   bool texture_offset_word;
+   /* Constant texel offset: X, Y, Z with four signed bits each. */
+   uint16_t texture_offset;
    bool texture_multisampled;
    /* Logical RGBA channels returned in ascending channel order, packed at
     * dest. Zero retains the default RGBA selection for VIR callers. */
@@ -616,7 +631,8 @@ uint32_t agx_apple9_vir_emit_texture_volume(
 uint32_t agx_apple9_vir_emit_texture_grad(struct agx_apple9_vir_program *program,
                                           const uint32_t *src, unsigned texture,
                                           unsigned sampler, unsigned dimension,
-                                          bool shadow);
+                                          bool shadow,
+                                bool offset_word);
 
 uint32_t agx_apple9_vir_emit_collect(struct agx_apple9_vir_program *program,
                                      const uint32_t *src, unsigned components);
@@ -704,6 +720,19 @@ struct agx_apple9_packed_instruction {
  * range. */
 bool agx_apple9_pack_branch(bool any, int64_t displacement,
                             struct agx_apple9_packed_instruction *packed);
+
+/* The first source that is a descriptor index, or nr_srcs. */
+static inline unsigned
+agx_apple9_first_handle(const struct agx_apple9_vir_instr *ins)
+{
+   return ins->nr_srcs - 2 * util_bitcount(ins->texture_handles);
+}
+
+/* Replace immediate descriptor indices of the texture instruction that was
+ * emitted last. AGX_APPLE9_VREG_INVALID keeps one. */
+bool agx_apple9_vir_set_texture_handles(struct agx_apple9_vir_program *program,
+                                        uint32_t texture, uint32_t sampler,
+                                        uint32_t zero);
 
 bool agx_apple9_pack_vir_instruction(
    const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,

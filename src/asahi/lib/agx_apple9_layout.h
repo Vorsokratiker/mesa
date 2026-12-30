@@ -13,4 +13,20 @@
 #define AGX_APPLE9_ENTRY_ALIGNMENT   0x00000040u
 #define AGX_APPLE9_ENTRY_MAX_OFFSET  ((0xffffffu - 0x2au) / 2u)
 
+/* Pixels of the utile for this much colour per sample: the largest that keeps
+ * within 32 KiB, or 0 if none does. The kernel rounds the sample size up to a
+ * power of two (macOS trace run Q); 4 samples never use 32x32 utiles. */
+static inline unsigned
+agx_apple9_utile_px(unsigned samples, unsigned sample_bytes)
+{
+   unsigned bytes = 8;
+   while (bytes < sample_bytes && bytes <= 128)
+      bytes *= 2;
+   bytes *= samples;
+   return bytes <= 32 && samples < 4 ? 32 * 32
+          : bytes <= 64              ? 32 * 16
+          : bytes <= 128             ? 16 * 16
+                                     : 0;
+}
+
 #endif
