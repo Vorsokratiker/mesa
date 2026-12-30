@@ -108,6 +108,9 @@ hk_rast_discard(struct hk_cmd_buffer *cmd)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
+   if (dyn->rs.rasterizer_discard_enable)
+      return true;
+
    /* A non-zero rasterization stream acts as a rasterizer discard unless
     * there's a multistream geometry shader bound.
     */
@@ -116,7 +119,7 @@ hk_rast_discard(struct hk_cmd_buffer *cmd)
       return !gs || !gs->variants[HK_GS_VARIANT_COUNT].info.gs.multistream;
    }
 
-   return dyn->rs.rasterizer_discard_enable;
+   return false;
 }
 
 static void
