@@ -29,6 +29,9 @@
 #include "util/blob.h"
 #include "vk_blend.h"
 #include "vk_graphics_state.h"
+#include "util/u_atomic.h"
+#include "hk_physical_device.h"
+#include "hk_instance.h"
 
 /* Uniform buffer with the first vertex (base vertex of an indexed draw), the
  * base instance at 4 and the draw index at 8. */
@@ -1318,8 +1321,17 @@ unsupported_state(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
       return "sample count other than that of the targets";
    if (!dyn->vp.viewport_count && !hk_rast_discard(cmd))
       return "number of viewports";
-   if (dyn->ds.depth.bounds_test.enable)
-      return "depth bounds test";
+   if (dyn->ds.depth.bounds_test.enable) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (!hk_physical_device_instance(hk_device_physical(dev))
+              ->drirc.misc.fake_depth_bounds)
+         return "depth bounds test";
+
+      static bool warned;
+      if (!p_atomic_xchg(&warned, true))
+         vk_logw(VK_LOG_OBJS(dev), "the depth bounds test is ignored (%f to %f)",
+                 dyn->ds.depth.bounds_test.min, dyn->ds.depth.bounds_test.max);
+   }
    for (unsigned rt = 0; rt < gfx->render.color_att_count; ++rt) {
       if (dyn->cal.color_map[rt] != rt)
          return "colour attachment map";

@@ -209,6 +209,7 @@ hk_apple9_limit_features(const struct agx_device *dev,
    /* Vertex shaders run once, unlike on the older chips. */
    features->vertexPipelineStoresAndAtomics = true;
    features->depthClipControl = true;
+   KEEP(depthBounds); /* hk_fake_depth_bounds */
    KEEP(depthBiasClamp);
    KEEP(graphicsPipelineLibrary);
    KEEP(depthClamp);

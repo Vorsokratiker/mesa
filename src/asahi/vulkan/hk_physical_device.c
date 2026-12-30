@@ -254,7 +254,7 @@ hk_get_device_features(
       .depthClamp = true,
       .depthBiasClamp = true,
       .fillModeNonSolid = true,
-      .depthBounds = false,
+      .depthBounds = instance->drirc.misc.fake_depth_bounds,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = true,
