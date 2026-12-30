@@ -449,6 +449,9 @@ struct hk_cs {
     * shade it first: so no draw after it is opaque. */
    bool apple9_keep_hidden;
    bool apple9_writes_memory; /* a vertex or fragment shader stores */
+   /* HK_G15_PRINT_JOBS: a line for each draw. Never freed. */
+   char *apple9_log;
+   size_t apple9_log_size;
 };
 
 /*

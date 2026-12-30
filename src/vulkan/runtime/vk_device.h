@@ -498,6 +498,11 @@ PFN_vkVoidFunction
 vk_device_get_proc_addr(const struct vk_device *device,
                         const char *name);
 
+/* Debugging: MESA_VK_CPU_TIMELINE=1 prints when a program submits and waits.
+ * Returns the start time, or 0 if this is off. */
+int64_t vk_timeline_begin(void);
+void vk_timeline_end(const char *name, int64_t start_ns, int result);
+
 #ifdef __cplusplus
 }
 #endif

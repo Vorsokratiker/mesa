@@ -323,8 +323,8 @@ vk_common_GetSemaphoreCounterValue(VkDevice _device,
    return vk_sync_get_value(device, sync, pValue);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-vk_common_WaitSemaphores(VkDevice _device,
+static VkResult
+vk_common_WaitSemaphores_timed(VkDevice _device,
                          const VkSemaphoreWaitInfo *pWaitInfo,
                          uint64_t timeout)
 {
@@ -368,6 +368,17 @@ vk_common_WaitSemaphores(VkDevice _device,
       return device_status;
 
    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_WaitSemaphores(VkDevice _device,
+                         const VkSemaphoreWaitInfo *pWaitInfo,
+                         uint64_t timeout)
+{
+   const int64_t start = vk_timeline_begin();
+   VkResult timed_result = vk_common_WaitSemaphores_timed(_device, pWaitInfo, timeout);
+   vk_timeline_end("WaitSemaphores", start, timed_result);
+   return timed_result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

@@ -173,6 +173,7 @@ void hk_apple9_lower_prerast(nir_shader *nir, unsigned local_size);
 void hk_apple9_lower_poly_sysvals(nir_shader *nir);
 #define HK_APPLE9_VS_GROUP_SIZE 64
 void hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader);
+void hk_apple9_replay_shaders(struct hk_device *dev, const char *names);
 VkResult hk_apple9_upload_shader(struct hk_device *dev,
                                  struct hk_shader *shader);
 

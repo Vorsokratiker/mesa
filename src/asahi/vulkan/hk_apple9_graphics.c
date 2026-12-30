@@ -27,6 +27,7 @@
 #include "nir_builder.h"
 #include "nir_serialize.h"
 #include "util/blob.h"
+#include "util/os_file.h"
 #include "vk_blend.h"
 #include "vk_graphics_state.h"
 #include "util/u_atomic.h"
@@ -568,6 +569,16 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
    struct agx_shader_part part = {0};
    struct agx_apple9_texture_mapping mapping;
    const char *reason = NULL;
+   /* HK_G15_DUMP_SHADERS=DIR: the NIR as text and serialized, the key and the
+    * machine code of each variant */
+   const char *dump = debug_get_option("HK_G15_DUMP_SHADERS", NULL);
+   struct blob dump_blob;
+   char *dump_text = NULL;
+   if (dump) {
+      blob_init(&dump_blob);
+      nir_serialize(&dump_blob, nir, false);
+      dump_text = nir_shader_as_str(nir, NULL);
+   }
    if (fs)
       lower_cull_flags(nir, &fs->varyings);
    if (fs && fs->late_zs)
@@ -694,6 +705,31 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
       v->stage.clip_distance_count = info->apple9_clip_distance_count;
    }
 
+   if (dump) {
+      const char *stage = fs ? "fs" : vs ? "vs" : "cs";
+      const struct {
+         const char *ext;
+         const void *data;
+         size_t size;
+      } files[] = {
+         {"txt", dump_text, strlen(dump_text)},
+         {"nir", dump_blob.data, dump_blob.size},
+         {"key", key, key_size},
+         {"bin", v->stage.binary, v->stage.binary_size},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(files); ++i) {
+         char path[512];
+         snprintf(path, sizeof(path), "%s/%u.%s.%s", dump,
+                  (unsigned)v->stage.program_id, stage, files[i].ext);
+         FILE *f = fopen(path, "wb");
+         if (f) {
+            fwrite(files[i].data, 1, files[i].size, f);
+            fclose(f);
+         }
+      }
+      blob_finish(&dump_blob);
+      ralloc_free(dump_text);
+   }
    v->stage.bo = agx_bo_create(&dev->dev, v->stage.binary_size, 0,
                                AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK,
                                "Apple9 shader");
@@ -711,6 +747,59 @@ compile_variant(struct hk_device *dev, nir_shader *nir,
    *list = v;
    *out = v;
    return VK_SUCCESS;
+}
+
+static void *
+read_file(const char *base, const char *ext, size_t *size)
+{
+   char path[512];
+   snprintf(path, sizeof(path), "%s.%s", base, ext);
+   return os_read_file(path, size);
+}
+
+/* HK_G15_REPLAY_SHADERS=FILE,...: compile shaders of HK_G15_DUMP_SHADERS again,
+ * without the extension of the files, and leave the program. */
+void
+hk_apple9_replay_shaders(struct hk_device *dev, const char *names)
+{
+   char *copy = strdup(names), *save = NULL;
+   for (char *name = strtok_r(copy, ",", &save); name;
+        name = strtok_r(NULL, ",", &save)) {
+      size_t nir_size, key_size;
+      void *data = read_file(name, "nir", &nir_size);
+      void *key = read_file(name, "key", &key_size);
+      const bool fs = strstr(name, ".fs"), vs = strstr(name, ".vs");
+      if (!data || !key ||
+          key_size != (fs   ? sizeof(struct fragment_key)
+                       : vs ? sizeof(struct vertex_key)
+                            : sizeof(struct compute_key))) {
+         fprintf(stderr, "replay %s: cannot read\n", name);
+         continue;
+      }
+      struct blob_reader reader;
+      blob_reader_init(&reader, data, nir_size);
+      nir_shader *nir = nir_deserialize(
+         NULL, fs || vs ? hk_apple9_graphics_nir_options() : &agx_nir_options,
+         &reader);
+      struct hk_apple9_variant *list = NULL, *v = NULL;
+      const VkResult result = compile_variant(
+         dev, nir, vs ? key : NULL, fs ? key : NULL, key, key_size, &list, &v);
+      fprintf(stderr, "replay %s: result %d, %u bytes\n", name, result,
+              v ? (unsigned)v->stage.binary_size : 0);
+      const char *out = debug_get_option("HK_G15_REPLAY_OUT", NULL);
+      if (v && out) {
+         FILE *f = fopen(out, "wb");
+         if (f) {
+            fwrite(v->stage.binary, 1, v->stage.binary_size, f);
+            fclose(f);
+         }
+      }
+      free_variants(dev, list);
+      free(data);
+      free(key);
+   }
+   free(copy);
+   exit(0);
 }
 
 static VkResult
@@ -2195,6 +2284,30 @@ emit_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint16_t draw_id,
    const bool stores = (fs && fs->info.writes_memory) || pass->key.query;
    record.reads_tile |= stores || cs->apple9_keep_hidden;
    cs->apple9_keep_hidden |= stores;
+   if (debug_get_bool_option("HK_G15_PRINT_JOBS", false)) {
+      char line[256];
+      const int n = snprintf(
+         line, sizeof(line),
+         "draw: vs %u (%u B) fs %u (%u B, scratch %u)%s%s%s%s%s%s z %s%u%s "
+         "blend %u verts %u x %u\n",
+         (unsigned)vertex->program_id, (unsigned)vertex->binary_size,
+         (unsigned)fragment->program_id, (unsigned)fragment->binary_size,
+         fragment->scratch_size, fs && fs->info.writes_memory ? " stores" : "",
+         fs && fs->info.fs_early_tests ? " early" : "",
+         fs && fs->info.fs_kills ? " kills" : "",
+         pass->key.own_z ? " own_z" : "", pass->key.late_zs ? " late_zs" : "",
+         record.reads_tile ? " reads_tile" : "",
+         gfx->render.depth_att.iview && dyn->ds.depth.test_enable ? "" : "off ",
+         dyn->ds.depth.compare_op, dyn->ds.depth.write_enable ? " write" : "",
+         dyn->cb.attachments[0].blend_enable, indirect ? 0 : draw.b.count[0],
+         indirect ? 0 : draw.b.count[1]);
+      char *log = realloc(cs->apple9_log, cs->apple9_log_size + n + 1);
+      if (log) {
+         memcpy(log + cs->apple9_log_size, line, n + 1);
+         cs->apple9_log = log;
+         cs->apple9_log_size += n;
+      }
+   }
    if (pass->query_only) {
       /* The draw after this one writes depth and stencil. */
       for (unsigned face = 0; face < 2; ++face) {

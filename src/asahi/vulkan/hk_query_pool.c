@@ -4,6 +4,7 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
+#include "vk_device.h"
 #include "hk_query_pool.h"
 
 #include "agx_compile.h"
@@ -634,8 +635,8 @@ cpu_write_query_result(void *dst, uint32_t idx, VkQueryResultFlags flags,
    }
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
+static VkResult
+hk_GetQueryPoolResults_timed(VkDevice device, VkQueryPool queryPool,
                        uint32_t firstQuery, uint32_t queryCount,
                        size_t dataSize, void *pData, VkDeviceSize stride,
                        VkQueryResultFlags flags)
@@ -681,6 +682,18 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
    }
 
    return status;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
+                       uint32_t firstQuery, uint32_t queryCount,
+                       size_t dataSize, void *pData, VkDeviceSize stride,
+                       VkQueryResultFlags flags)
+{
+   const int64_t start = vk_timeline_begin();
+   VkResult timed_result = hk_GetQueryPoolResults_timed(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
+   vk_timeline_end("QueryResults", start, timed_result);
+   return timed_result;
 }
 
 VKAPI_ATTR void VKAPI_CALL

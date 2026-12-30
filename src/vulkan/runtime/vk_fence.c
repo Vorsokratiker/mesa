@@ -226,8 +226,8 @@ vk_common_ResetFences(VkDevice _device,
    return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-vk_common_GetFenceStatus(VkDevice _device,
+static VkResult
+vk_common_GetFenceStatus_timed(VkDevice _device,
                          VkFence _fence)
 {
    VK_FROM_HANDLE(vk_device, device, _device);
@@ -247,7 +247,17 @@ vk_common_GetFenceStatus(VkDevice _device,
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-vk_common_WaitForFences(VkDevice _device,
+vk_common_GetFenceStatus(VkDevice _device,
+                         VkFence _fence)
+{
+   const int64_t start = vk_timeline_begin();
+   VkResult timed_result = vk_common_GetFenceStatus_timed(_device, _fence);
+   vk_timeline_end("FenceStatus", start, timed_result);
+   return timed_result;
+}
+
+static VkResult
+vk_common_WaitForFences_timed(VkDevice _device,
                         uint32_t fenceCount,
                         const VkFence *pFences,
                         VkBool32 waitAll,
@@ -289,6 +299,19 @@ vk_common_WaitForFences(VkDevice _device,
       return device_status;
 
    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_WaitForFences(VkDevice _device,
+                        uint32_t fenceCount,
+                        const VkFence *pFences,
+                        VkBool32 waitAll,
+                        uint64_t timeout)
+{
+   const int64_t start = vk_timeline_begin();
+   VkResult timed_result = vk_common_WaitForFences_timed(_device, fenceCount, pFences, waitAll, timeout);
+   vk_timeline_end("WaitForFences", start, timed_result);
+   return timed_result;
 }
 
 VKAPI_ATTR void VKAPI_CALL

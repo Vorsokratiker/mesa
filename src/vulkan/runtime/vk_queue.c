@@ -1274,8 +1274,8 @@ vk_queue_set_emulated(struct vk_queue *emulated, struct vk_queue *real)
    emulated->real_queue = real;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-vk_common_QueueSubmit2(VkQueue _queue,
+static VkResult
+vk_common_QueueSubmit2_timed(VkQueue _queue,
                           uint32_t submitCount,
                           const VkSubmitInfo2 *pSubmits,
                           VkFence _fence)
@@ -1325,6 +1325,18 @@ vk_common_QueueSubmit2(VkQueue _queue,
    }
 
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_QueueSubmit2(VkQueue _queue,
+                          uint32_t submitCount,
+                          const VkSubmitInfo2 *pSubmits,
+                          VkFence _fence)
+{
+   const int64_t start = vk_timeline_begin();
+   VkResult timed_result = vk_common_QueueSubmit2_timed(_queue, submitCount, pSubmits, _fence);
+   vk_timeline_end("Submit", start, timed_result);
+   return timed_result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1461,8 +1473,8 @@ get_cpu_wait_type(struct vk_physical_device *pdevice)
    UNREACHABLE("You must have a non-timeline CPU wait sync type");
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-vk_common_QueueWaitIdle(VkQueue _queue)
+static VkResult
+vk_common_QueueWaitIdle_timed(VkQueue _queue)
 {
    MESA_TRACE_FUNC();
 
@@ -1494,4 +1506,13 @@ vk_common_QueueWaitIdle(VkQueue _queue)
       return device_status;
 
    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_QueueWaitIdle(VkQueue _queue)
+{
+   const int64_t start = vk_timeline_begin();
+   VkResult timed_result = vk_common_QueueWaitIdle_timed(_queue);
+   vk_timeline_end("QueueWaitIdle", start, timed_result);
+   return timed_result;
 }

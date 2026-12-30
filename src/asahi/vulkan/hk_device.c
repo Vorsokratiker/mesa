@@ -22,6 +22,7 @@
 #include "asahi/lib/agx_device.h"
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
+#include "util/u_debug.h"
 #include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
@@ -415,6 +416,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    result = hk_apple9_init_device(dev);
    if (result != VK_SUCCESS)
       goto fail_pipeline_cache;
+
+   const char *replay = debug_get_option("HK_G15_REPLAY_SHADERS", NULL);
+   if (replay && hk_is_apple9(&dev->dev))
+      hk_apple9_replay_shaders(dev, replay);
 
    result = hk_device_init_meta(dev);
    if (result != VK_SUCCESS)

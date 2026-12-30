@@ -34,6 +34,7 @@
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
 #include "vk_util.h"
+#include "util/os_time.h"
 #include "util/compiler.h"
 #include "util/detect_os.h"
 #include "util/u_debug.h"
@@ -650,6 +651,30 @@ vk_common_GetImageSparseMemoryRequirements(VkDevice _device,
       pSparseMemoryRequirements[i] = mem_reqs2[i].memoryRequirements;
 
    STACK_ARRAY_FINISH(mem_reqs2);
+}
+
+int64_t
+vk_timeline_begin(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = getenv("MESA_VK_CPU_TIMELINE") != NULL;
+   /* Two seconds out of ten */
+   const int64_t now = enabled ? os_time_get_nano() : 0;
+   return now / 1000000000 % 10 < 2 ? now : 0;
+}
+
+void
+vk_timeline_end(const char *name, int64_t start_ns, int result)
+{
+   if (!start_ns)
+      return;
+   const int64_t end = os_time_get_nano();
+   static __thread char tag;
+   fprintf(stderr, "cpu: %04x %.3f %.3f ms %s %d\n",
+           (unsigned)((uintptr_t)&tag >> 12) & 0xffff,
+           (double)(start_ns % 1000000000000ll) / 1e6,
+           (double)(end - start_ns) / 1e6, name, result);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

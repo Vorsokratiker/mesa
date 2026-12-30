@@ -27,6 +27,9 @@
 #include "hk_physical_device.h"
 
 #include <xf86drm.h>
+#include "util/u_debug.h"
+#include "util/simple_mtx.h"
+#include "util/os_time.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/u_dynarray.h"
@@ -752,10 +755,132 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
    return VK_SUCCESS;
 }
 
+/* HK_G15_PRINT_JOBS=1: every 5 seconds, the GPU jobs per second by kind, and
+ * the jobs of a few frames with their times. The GPU stamps the end of each
+ * job, a job starts when the one before it has ended, or when it is submitted.
+ */
+#define JOB_SLOTS 600
+
+struct job {
+   uint64_t submitted;
+   uint32_t width, height, cmds;
+   bool compute, first, stamped;
+   char *log;
+};
+
+static void
+hk_print_jobs(struct hk_device *dev, struct vk_queue_submit *submit)
+{
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   static int64_t start;
+   static unsigned submits, cmdbufs, renders, computes, draws, dispatches;
+   static uint64_t pixels;
+   static struct job jobs[JOB_SLOTS];
+   static unsigned nr_jobs = JOB_SLOTS;
+   static struct agx_bo *bo;
+   static uint32_t handle;
+
+   simple_mtx_lock(&lock);
+   const int64_t now = os_time_get_nano();
+   if (!start) {
+      start = now;
+      bo = agx_bo_create(&dev->dev, align(JOB_SLOTS * 8, AIL_PAGESIZE), 0,
+                         AGX_BO_WRITEBACK | AGX_BO_SHARED, "job times");
+      if (bo && agx_bind_timestamps(&dev->dev, bo, &handle))
+         handle = 0;
+      if (!handle)
+         fprintf(stderr, "no memory for the job times\n");
+   }
+
+   uint64_t *times = bo ? agx_bo_map(bo) : NULL;
+   const uint64_t submitted =
+      nr_jobs < JOB_SLOTS ? agx_get_gpu_timestamp(&dev->dev) : 0;
+
+   submits++;
+   cmdbufs += submit->command_buffer_count;
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      struct hk_cmd_buffer *cmdbuf =
+         (struct hk_cmd_buffer *)submit->command_buffers[i];
+      bool first = true;
+
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         const bool compute = cs->type == HK_CS_CDM;
+         if (compute) {
+            computes++;
+            dispatches += cs->stats.cmds;
+         } else {
+            renders++;
+            draws += cs->stats.cmds;
+            pixels += (uint64_t)cs->cr.width * cs->cr.height;
+         }
+
+         if (nr_jobs < JOB_SLOTS && handle) {
+            struct job *job = &jobs[nr_jobs];
+            free(job->log);
+            *job = (struct job){
+               .log = cs->apple9_log ? strdup(cs->apple9_log) : NULL,
+               .submitted = submitted,
+               .width = compute ? 0 : cs->cr.width,
+               .height = compute ? 0 : cs->cr.height,
+               .cmds = cs->stats.cmds,
+               .compute = compute,
+               .first = first,
+               .stamped = !cs->timestamp.end.handle,
+            };
+            if (job->stamped) {
+               times[nr_jobs] = 0;
+               cs->timestamp.end = (struct agx_timestamp_req){
+                  .addr = bo->va->addr + nr_jobs * 8,
+                  .handle = handle,
+                  .offset_B = nr_jobs * 8,
+               };
+            }
+            nr_jobs++;
+         }
+         first = false;
+      }
+   }
+
+   if (now - start >= 5000000000ll) {
+      const double t = (now - start) / 1e9;
+      fprintf(stderr,
+              "jobs/s: %.0f submits, %.0f command buffers, %.0f renders, %.0f "
+              "draws, %.0f computes, %.0f dispatches, %.0f Mpixel\n",
+              submits / t, cmdbufs / t, renders / t, draws / t, computes / t,
+              dispatches / t, pixels / t / 1e6);
+
+      uint64_t last = 0;
+      for (unsigned i = 0; i < nr_jobs && handle; ++i) {
+         const struct job *job = &jobs[i];
+         const uint64_t end = job->stamped ? times[i] : 0;
+         const uint64_t begin = MAX2(last, job->submitted);
+         fprintf(stderr, "job: %s%s %ux%u %u cmds %.3f ms idle %.3f\n",
+                 job->first ? "- " : "", job->compute ? "compute" : "render",
+                 job->width, job->height, job->cmds,
+                 end > begin ? (end - begin) / 1e6 : -1.0,
+                 last && job->submitted > last ? (job->submitted - last) / 1e6
+                                               : 0.0);
+         if (job->log && job->cmds > 1)
+            fputs(job->log, stderr);
+         if (end)
+            last = end;
+      }
+
+      submits = cmdbufs = renders = computes = draws = dispatches = 0;
+      pixels = 0;
+      start = now;
+      nr_jobs = 0;
+   }
+   simple_mtx_unlock(&lock);
+}
+
 static VkResult
 queue_submit(struct hk_device *dev, struct hk_queue *queue,
              struct vk_queue_submit *submit)
 {
+   if (debug_get_bool_option("HK_G15_PRINT_JOBS", false))
+      hk_print_jobs(dev, submit);
+
    /* TODO: Support asynchronous sparse queue? */
    if (submit->buffer_bind_count || submit->image_bind_count ||
        submit->image_opaque_bind_count) {

@@ -2306,8 +2306,8 @@ wsi_common_acquire_next_image2(const struct wsi_device *wsi,
    return result;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-wsi_AcquireNextImage2KHR(VkDevice _device,
+static VkResult
+wsi_AcquireNextImage2KHR_timed(VkDevice _device,
                          const VkAcquireNextImageInfoKHR *pAcquireInfo,
                          uint32_t *pImageIndex)
 {
@@ -2316,6 +2316,17 @@ wsi_AcquireNextImage2KHR(VkDevice _device,
 
    return wsi_common_acquire_next_image2(device->physical->wsi_device,
                                          _device, pAcquireInfo, pImageIndex);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wsi_AcquireNextImage2KHR(VkDevice _device,
+                         const VkAcquireNextImageInfoKHR *pAcquireInfo,
+                         uint32_t *pImageIndex)
+{
+   const int64_t start = vk_timeline_begin();
+   VkResult timed_result = wsi_AcquireNextImage2KHR_timed(_device, pAcquireInfo, pImageIndex);
+   vk_timeline_end("Acquire", start, timed_result);
+   return timed_result;
 }
 
 static VkResult
@@ -2916,14 +2927,40 @@ wsi_common_queue_present(const struct wsi_device *wsi,
    return final_result;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-wsi_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+static VkResult
+wsi_QueuePresentKHR_timed(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 {
+   static int print_fps = -1;
+   if (print_fps < 0)
+      print_fps = debug_get_bool_option("MESA_VK_WSI_PRINT_FPS", false);
+   if (print_fps) {
+      static int64_t start;
+      static unsigned frames;
+      const int64_t now = os_time_get_nano();
+      if (!start)
+         start = now;
+      frames++;
+      if (now - start >= 5000000000ll) {
+         fprintf(stderr, "%.1f fps\n", frames * 1e9 / (now - start));
+         start = now;
+         frames = 0;
+      }
+   }
+
    MESA_TRACE_FUNC();
    VK_FROM_HANDLE(vk_queue, queue, _queue);
 
    return wsi_common_queue_present(queue->base.device->physical->wsi_device,
                                    queue, pPresentInfo);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wsi_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   const int64_t start = vk_timeline_begin();
+   VkResult timed_result = wsi_QueuePresentKHR_timed(_queue, pPresentInfo);
+   vk_timeline_end("Present", start, timed_result);
+   return timed_result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
