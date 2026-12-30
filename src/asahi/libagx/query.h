@@ -16,6 +16,8 @@ struct libagx_xfb_counter_copy {
 struct libagx_imm_write {
    DEVICE(uint32_t) address;
    uint32_t value;
+   uint32_t pad; /* 32-bit x86 would leave it out */
 };
+static_assert(sizeof(struct libagx_imm_write) == 16);
 
 #define LIBAGX_QUERY_UNAVAILABLE (uint64_t)((int64_t)-1)

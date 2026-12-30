@@ -45,13 +45,15 @@ struct vk_properties;
  * of the device, which have all image views and samplers. Their indices, and
  * what else depends on the texture or sampler, come from the descriptor. */
 struct hk_apple9_image_descriptor {
-   const struct hk_image_view *view;
-   const struct hk_sampler *sampler;
+   /* For the driver. 8 bytes each also in 32-bit programs, so that the shader
+    * finds the rest at the same place. */
+   alignas(8) const struct hk_image_view *view;
+   alignas(8) const struct hk_sampler *sampler;
    /* Instead of an image */
-   const struct hk_buffer_view *buffer;
+   alignas(8) const struct hk_buffer_view *buffer;
 
    /* Read by the shader. Zero is a null texture. */
-   uint32_t texture; /* HK_APPLE9_TEXTURE_* */
+   alignas(8) uint32_t texture; /* HK_APPLE9_TEXTURE_* */
    uint32_t sampler_word; /* HK_APPLE9_SAMPLER_* */
    float lod_bias;
    uint32_t pad[3];

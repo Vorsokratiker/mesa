@@ -85,6 +85,7 @@ struct hk_root_descriptor_table {
          /* Pipeline statistics queries. This is a base address with flags. */
          uint64_t pipeline_stats;
          VkQueryPipelineStatisticFlags pipeline_stats_flags;
+         uint32_t _pad0;
 
          /* The counter of the fragment shader among them (Apple9) */
          uint64_t fs_statistic;
@@ -117,6 +118,7 @@ struct hk_root_descriptor_table {
       struct {
          uint64_t group_count_addr;
          uint32_t base_group[3];
+         uint32_t _pad;
       } cs;
    };
 
@@ -129,6 +131,14 @@ struct hk_root_descriptor_table {
    /* Start index in dynamic_buffers where each set starts */
    uint8_t set_dynamic_buffer_start[HK_MAX_SETS];
 };
+
+/* 32-bit x86 aligns uint64_t to 4 bytes. The shaders need the same layout. */
+static_assert(
+   offsetof(struct hk_root_descriptor_table, draw.fs_statistic) % 8 == 0,
+   "no holes");
+static_assert(offsetof(struct hk_root_descriptor_table, push) % 8 == 0,
+              "no holes");
+static_assert(sizeof(struct hk_root_descriptor_table) == 1792, "no holes");
 
 /* helper macro for computing root descriptor byte offsets */
 #define hk_root_descriptor_offset(member)                                      \
