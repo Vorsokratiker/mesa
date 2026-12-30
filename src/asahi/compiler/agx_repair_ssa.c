@@ -188,12 +188,15 @@ agx_opt_trivial_phi(agx_context *ctx)
                 * So skip them for correctness in case NIR misses something
                 * (which can happen depending on pass order).
                 *
+                * Sources replaced earlier in this round wait for the next one,
+                * after their uses have been rewritten.
+                *
                 * ---
                 *
                 * TODO: Handle cycles faster.
                 */
                if (phi->src[s].type != AGX_INDEX_NORMAL ||
-                   agx_is_null(remap[phi->src[s].value])) {
+                   !agx_is_null(remap[phi->src[s].value])) {
                   all_same = false;
                   break;
                }
@@ -211,7 +214,7 @@ agx_opt_trivial_phi(agx_context *ctx)
                same = phi->src[s];
             }
 
-            if (all_same) {
+            if (all_same && !agx_is_null(same)) {
                remap[phi->dest[0].value] = same;
                agx_remove_instruction(phi);
                progress = true;
@@ -224,7 +227,9 @@ agx_opt_trivial_phi(agx_context *ctx)
 
       agx_foreach_instr_global(ctx, I) {
          agx_foreach_ssa_src(I, s) {
-            if (!agx_is_null(remap[I->src[s].value])) {
+            /* The replacement may itself have been replaced later on */
+            while (I->src[s].type == AGX_INDEX_NORMAL &&
+                   !agx_is_null(remap[I->src[s].value])) {
                agx_replace_src(I, s, remap[I->src[s].value]);
             }
          }
