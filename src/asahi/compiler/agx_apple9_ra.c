@@ -1429,6 +1429,12 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
    if (!ra.ctx || !apple9_shared_dataflow(&ra, nir, reason))
       goto cleanup;
    ra.ctx->ra_target.cost_register_constraints = cost_constraints;
+   /* For testing: fewer registers, so that ordinary shaders spill */
+   const char *limit_env = getenv("AGX_APPLE9_MAX_GPRS");
+   if (limit_env)
+      ra.ctx->ra_target.max_registers =
+         CLAMP(ROUND_DOWN_TO(atoi(limit_env), 8) * 2, 32,
+               AGX_APPLE9_HALF_REGISTER_COUNT);
    const char *evict_env = getenv("ASAHI_G15_EVICT_RANGE");
    ra.ctx->ra_target.evict_in_use_range = !evict_env || strcmp(evict_env, "0");
    const char *web_env = getenv("ASAHI_G15_PHI_WEB");
@@ -1565,6 +1571,19 @@ apple9_allocate_candidate(struct agx_apple9_vir_program *program,
       block->program = result;
    memset(&out, 0, sizeof(out));
    success = true;
+   if (getenv("AGX_APPLE9_STATS")) {
+      unsigned copies = 0, spills = 0;
+      for (unsigned i = 0; i < result->instruction_count; ++i) {
+         const struct agx_apple9_vir_instr *I = result->instructions[i];
+         copies += apple9_identity(I);
+         spills += I->op == AGX_APPLE9_VIR_SPILL_STORE ||
+                   I->op == AGX_APPLE9_VIR_SPILL_LOAD;
+      }
+      fprintf(stderr,
+              "APPLE9_CANDIDATE banks=%u latency=%u instructions=%u copies=%u "
+              "spills=%u gprs=%u\n", cost_constraints, latency,
+              result->instruction_count, copies, spills, result->peak_live_gprs);
+   }
 cleanup:
    agx_apple9_vir_finish(&out);
    ralloc_free(ra.ctx);
@@ -1582,11 +1601,20 @@ apple9_allocation_cost(const struct agx_apple9_vir_program *p)
 {
    struct apple9_allocation_cost cost = {.registers = p->max_phys_gpr + 1};
    unsigned nesting = 0;
+   /* An outermost loop has no mask push: find loops by their back edges. */
+   int *depth = calloc(p->instruction_count + 1, sizeof(*depth));
+   for (unsigned i = 0; depth && i < p->instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *I = p->instructions[i];
+      if (I->op == AGX_APPLE9_VIR_JMP_EXEC_ANY && I->branch_target) {
+         ++depth[I->branch_target->start_index];
+         --depth[i + 1];
+      }
+   }
    unsigned ready[AGX_APPLE9_GPR_COUNT] = {0}, issue = 0;
    for (unsigned i = 0; i < p->instruction_count; ++i) {
       const struct agx_apple9_vir_instr *I = p->instructions[i];
-      if (I->op == AGX_APPLE9_VIR_LOOP_MASK_POP && nesting)
-         --nesting;
+      if (depth)
+         nesting += depth[i];
       /* Static loop weighting, not a cycle/occupancy estimate. It prevents
        * saving one setup move by adding a move on every loop iteration. */
       unsigned weight = 1u << (3 * MIN2(nesting, 3));
@@ -1606,9 +1634,8 @@ apple9_allocation_cost(const struct agx_apple9_vir_program *p)
       cost.instructions += weight;
       cost.bytes += weight * agx_apple9_encoding_info(I->encoding)->length;
       cost.has_copies |= apple9_identity(I) && I->dest != I->src[0];
-      if (I->op == AGX_APPLE9_VIR_LOOP_MASK_PUSH)
-         ++nesting;
    }
+   free(depth);
    return cost;
 }
 
@@ -1616,7 +1643,13 @@ static bool
 apple9_allocation_cheaper(struct apple9_allocation_cost a,
                           struct apple9_allocation_cost b, bool latency_first)
 {
-   if (a.spills != b.spills) return a.spills < b.spills;
+   /* A few spills are better than hundreds of copies between registers. The
+    * weight is an estimate like that of the scheduler, not a measured time. */
+   if (a.spills != b.spills) {
+      const uint64_t ca = a.instructions + 16 * a.spills;
+      const uint64_t cb = b.instructions + 16 * b.spills;
+      return ca != cb ? ca < cb : a.spills < b.spills;
+   }
    /* With a latency pressure limit, compare modelled cycles: issued
     * instructions plus dependency stalls, and 4 per register, since more
     * registers mean fewer resident SIMD-groups. Measured on G15: loads
