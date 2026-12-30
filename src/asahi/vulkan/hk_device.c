@@ -311,6 +311,16 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (hk_is_apple9(&pdev->dev) && dev->vk.enabled_features.nullDescriptor)
       dev->vk.always_check_buffers = true;
 
+   /* The G15 kernel takes a limited number of jobs at a time and the ioctl
+    * waits for a free slot. With a hundred jobs in a frame that is nearly the
+    * whole GPU time of the frame, so do not make the application wait for it.
+    * MESA_VK_ENABLE_SUBMIT_THREAD=0 turns this off. */
+   if (hk_is_apple9(&pdev->dev) &&
+       debug_get_bool_option("MESA_VK_ENABLE_SUBMIT_THREAD", true)) {
+      vk_device_enable_threaded_submit(&dev->vk);
+      dev->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_THREADED;
+   }
+
    dev->vk.shader_ops = &hk_device_shader_ops;
    dev->vk.command_dispatch_table = &dev->cmd_dispatch;
 
