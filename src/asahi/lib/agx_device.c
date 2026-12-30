@@ -576,13 +576,17 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
 
    /* The G15 kernel refuses SUBMIT from a client that has not opted in to
-    * its experimental contract (DRM_IOCTL_ASAHI_G15_OPT_IN, private UAPI). */
-   if ((dev->g15_graphics || dev->g15_compute) && !dev->is_virtio) {
+    * its experimental contract (DRM_IOCTL_ASAHI_G15_OPT_IN, private UAPI).
+    * In a VM the host's virglrenderer has to know the call too. */
+   if (dev->g15_graphics || dev->g15_compute) {
       struct {
          uint32_t version, flags;
       } opt_in = {.version = 1};
-      if (drmIoctl(dev->fd, DRM_IOW(DRM_COMMAND_BASE + 13, opt_in), &opt_in)) {
-         fprintf(stderr, "G15 opt-in failed: %s\n", strerror(errno));
+      if (asahi_simple_ioctl(dev, DRM_IOW(DRM_COMMAND_BASE + 13, opt_in),
+                             &opt_in)) {
+         fprintf(stderr, "G15 opt-in failed%s: %s\n",
+                 dev->is_virtio ? " (host without G15 support?)" : "",
+                 strerror(errno));
          return false;
       }
    }

@@ -55,7 +55,7 @@ TEST(G15Compute, OptInRequiresCompleteKnownNativeContract)
    for (size_t size : {size_t(0), size_t(592), size_t(600), size_t(607)})
       EXPECT_FALSE(agx_g15_compute_select(&p, size, true, false, &selected));
    EXPECT_FALSE(agx_g15_compute_select(&p, 608, false, false, &selected));
-   EXPECT_FALSE(agx_g15_compute_select(&p, 608, true, true, &selected));
+   EXPECT_TRUE(agx_g15_compute_select(&p, 608, true, true, &selected)); /* VM */
    p.max_attachments = 1;
    EXPECT_FALSE(agx_g15_compute_select(&p, 608, true, false, &selected));
    p.max_attachments = 0;
@@ -212,7 +212,7 @@ TEST(G15Graphics, RequiresExplicitModeAndActual624ByteTail)
    ASSERT_TRUE(selected);
    EXPECT_FALSE(agx_g15_graphics_select(&p, sizeof(p), true, true, false, &selected));
    EXPECT_FALSE(selected);
-   EXPECT_FALSE(agx_g15_graphics_select(&p, sizeof(p), true, false, true, &selected));
+   EXPECT_TRUE(agx_g15_graphics_select(&p, sizeof(p), true, false, true, &selected)); /* VM */
    for (size_t size : {size_t(592), size_t(608), size_t(616), size_t(623)})
       EXPECT_FALSE(agx_g15_graphics_select(&p, size, true, false, false, &selected));
    drm_asahi_params_global old_reply = {};

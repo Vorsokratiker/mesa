@@ -33,7 +33,7 @@ agx_g15_compute_select(const struct drm_asahi_params_global *params,
       return false;
    if (params->gpu_generation != 15)
       return true;
-   if (!requested || virtio ||
+   if (!requested ||
        returned_size < offsetof(struct drm_asahi_params_global, render_context_start) ||
        params->features != DRM_ASAHI_FEATURE_SOFT_FAULTS ||
        params->max_commands_per_submission != 1 || params->max_attachments != 0)
