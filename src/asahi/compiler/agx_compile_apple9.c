@@ -4720,6 +4720,58 @@ apple9_emit_loop(struct apple9_dag_lower *lower, struct util_dynarray *stores,
    return true;
 }
 
+/* Masked regions run even if no lane is left. Returns where a branch after
+ * instruction i can go in that case: the end of its region, or 0 if there is
+ * none or a branch does not pay off. As agx_opt_jmp_none() for older chips, with
+ * its costs. No completion is pending when an execution mask changes, so
+ * nothing outside of the region depends on a wait in it.
+ */
+static unsigned
+apple9_skip_target(const struct agx_apple9_vir_program *program, unsigned i)
+{
+   const enum agx_apple9_vir_opcode op = program->instructions[i]->op;
+   if (op != AGX_APPLE9_VIR_EXEC_MASK_PUSH &&
+       op != AGX_APPLE9_VIR_EXEC_MASK_ELSE)
+      return 0;
+
+   unsigned depth = 0, cost = 0;
+   for (unsigned j = i + 1; j < program->instruction_count; ++j) {
+      switch (program->instructions[j]->op) {
+      case AGX_APPLE9_VIR_EXEC_MASK_PUSH:
+         ++depth;
+         ++cost;
+         break;
+      case AGX_APPLE9_VIR_EXEC_MASK_ELSE:
+      case AGX_APPLE9_VIR_EXEC_MASK_POP:
+         if (!depth)
+            return cost >= 2 * 19 ? j : 0;
+         if (program->instructions[j]->op == AGX_APPLE9_VIR_EXEC_MASK_POP)
+            --depth;
+         ++cost;
+         break;
+      /* These belong to the whole fragment. */
+      case AGX_APPLE9_VIR_TILE_ACCESS:
+      case AGX_APPLE9_VIR_TILE_STORE:
+      case AGX_APPLE9_VIR_TILE_FENCE:
+      case AGX_APPLE9_VIR_COVERAGE:
+      case AGX_APPLE9_VIR_DEPTH_STORE:
+      case AGX_APPLE9_VIR_HALT:
+      case AGX_APPLE9_VIR_WORKGROUP_BARRIER:
+         return 0;
+      case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
+         cost += 50;
+         break;
+      case AGX_APPLE9_VIR_DEVICE_LOAD:
+         cost += 10;
+         break;
+      default:
+         ++cost;
+         break;
+      }
+   }
+   return 0;
+}
+
 static bool
 apple9_emit_if(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                nir_if *nif)
@@ -6004,6 +6056,10 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       goto fail;
    }
 
+   /* Branches over regions without active lanes: byte offset, target */
+   struct util_dynarray skips = UTIL_DYNARRAY_INIT;
+   const bool no_skips = getenv("AGX_APPLE9_NO_SKIPS") != NULL;
+
    for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
       vir_offsets[i] = emitter.bytes.size;
       const struct agx_apple9_vir_instr *instruction =
@@ -6041,6 +6097,20 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          util_dynarray_fini(&emitter.bytes);
          free(vir_offsets);
          goto fail;
+      }
+      const unsigned skip =
+         no_skips ? 0 : apple9_skip_target(&lower.program, i);
+      if (skip) {
+         util_dynarray_append(&skips, (unsigned)emitter.bytes.size);
+         util_dynarray_append(&skips, skip);
+         if (!agx_apple9_pack_branch(false, 0, &packed) ||
+             !apple9_emit_packed(&emitter, &packed)) {
+            *reason = "could not emit an Apple9 skip";
+            util_dynarray_fini(&skips);
+            util_dynarray_fini(&emitter.bytes);
+            free(vir_offsets);
+            goto fail;
+         }
       }
       if (agx_apple9_trace_enabled()) {
          fprintf(stderr, "APPLE9_VIR i=%u op=%u enc=%u dst=", i,
@@ -6105,6 +6175,17 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       memcpy((uint8_t *)emitter.bytes.data + vir_offsets[i], packed.bytes,
              packed.length);
    }
+   for (unsigned i = 0; i < util_dynarray_num_elements(&skips, unsigned);
+        i += 2) {
+      const unsigned from = *util_dynarray_element(&skips, unsigned, i);
+      const unsigned to = *util_dynarray_element(&skips, unsigned, i + 1);
+      ASSERTED const bool ok = agx_apple9_pack_branch(
+         false, (int64_t)vir_offsets[to] - from, &packed);
+      assert(ok);
+      memcpy((uint8_t *)emitter.bytes.data + from, packed.bytes, packed.length);
+   }
+   const unsigned skip_count = util_dynarray_num_elements(&skips, unsigned) / 2;
+   util_dynarray_fini(&skips);
    /* List final packed bytes after branch fixups, without changing codegen.
     * A row can contain multiple instructions for an expanded VIR pseudo. */
    if (getenv("AGX_APPLE9_ASM") != NULL) {
@@ -6152,10 +6233,10 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          saves += ins->op == AGX_APPLE9_VIR_SPILL_STORE;
          fills += ins->op == AGX_APPLE9_VIR_SPILL_LOAD;
       }
-      fprintf(stderr, "%s_CODEGEN stage=%u bytes=%u instructions=%u copies=%u waits=%u saves=%u fills=%u gprs=%u scratch=%u\n",
+      fprintf(stderr, "%s_CODEGEN stage=%u bytes=%u instructions=%u copies=%u waits=%u saves=%u fills=%u skips=%u gprs=%u scratch=%u\n",
               preamble ? "APPLE9_PREAMBLE" : "APPLE9",
               nir->info.stage, emitter.bytes.size, lower.program.instruction_count,
-              copies, waits, saves, fills, lower.program.peak_live_gprs,
+              copies, waits, saves, fills, skip_count, lower.program.peak_live_gprs,
               lower.program.scratch_size);
    }
 
