@@ -6251,7 +6251,7 @@ agx_apple9_collect_color_targets(const struct agx_batch *batch,
       if (!surface->texture)
          continue;
       struct agx_resource *resource = agx_resource(surface->texture);
-      pipeline->color_formats[rt] = surface->format;
+      pipeline->color_formats[rt] = util_format_linear(surface->format);
       pipeline->color_targets[rt] =
          agx_map_texture_gpu(resource, surface->first_layer) +
          ail_get_level_offset_B(&resource->layout, surface->level);

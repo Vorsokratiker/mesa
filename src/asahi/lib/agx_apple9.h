@@ -200,8 +200,7 @@ agx_g15_extra_rt_format(enum pipe_format format)
 }
 
 /* Formats that the tile programs and the fragment compiler know besides those
- * of agx_g15_extra_rt_format. The OpenGL driver does not use them as targets
- * yet. */
+ * of agx_g15_extra_rt_format. */
 static inline bool
 agx_apple9_more_rt_format(enum pipe_format format)
 {
@@ -246,6 +245,15 @@ agx_apple9_more_rt_format(enum pipe_format format)
    default:
       return false;
    }
+}
+
+/* The same for the OpenGL driver: "more" in ASAHI_G15_RT_FORMATS. */
+static inline bool
+agx_g15_more_rt_format(enum pipe_format format)
+{
+   const char *list = AGX_ENV("ASAHI_G15_RT_FORMATS");
+   return agx_apple9_more_rt_format(format) &&
+          (!list || agx_g15_feature_allowed(list, "more"));
 }
 
 /* The G15 gate actually applied: fragment shaders that read the tile

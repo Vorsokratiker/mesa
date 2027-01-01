@@ -2126,6 +2126,23 @@ agx_g15_stencil_storable(const struct pipe_framebuffer_state *fb)
           ((fb->width >= 128 && fb->height >= 128) || agx_g15_small_zs());
 }
 
+/* Colour formats that can be drawn to. agx_is_format_supported offers only
+ * these as render targets: an offered format that is refused here means
+ * skipped draws (Google Maps' R11G11B10 map was black). */
+static bool
+agx_g15_color_format_ok(const struct agx_device *dev, enum pipe_format format)
+{
+   format = util_format_linear(format);
+   if (format == PIPE_FORMAT_R8G8B8A8_UNORM)
+      return true;
+   /* Scanout (GBM/KMS) buffers are the X variants of the same layouts. */
+   return dev->g15_formats &&
+          (format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+           format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+           format == PIPE_FORMAT_R8G8B8X8_UNORM ||
+           agx_g15_extra_rt_format(format) || agx_g15_more_rt_format(format));
+}
+
 static bool agx_g15_color_target_ok(const struct pipe_framebuffer_state *fb,
                                     const struct pipe_surface *surf);
 
@@ -2256,19 +2273,15 @@ agx_g15_color_target_ok(const struct pipe_framebuffer_state *fb,
    bool linear = res->modifier == DRM_FORMAT_MOD_LINEAR;
    bool tiled = res->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED &&
                 res->layout.tiling == AIL_TILING_GPU && !res->layout.compressed;
-   bool rgba = surf->format == PIPE_FORMAT_R8G8B8A8_UNORM &&
-               res->layout.format == PIPE_FORMAT_R8G8B8A8_UNORM;
-   /* Scanout (GBM/KMS) buffers are the X variants of the same layouts. */
-   bool bgra = formats && surf->format == res->layout.format &&
-               (surf->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-                surf->format == PIPE_FORMAT_B8G8R8X8_UNORM ||
-                surf->format == PIPE_FORMAT_R8G8B8X8_UNORM);
-   /* More colour formats (agx_g15_extra_rt_format): GPU-tiled, or linear
-    * when they have RGBA8's 4 bytes per pixel (RGB10A2), since the linear
-    * stride check assumes 4. KWin's 10-bit scanout buffers are linear. */
-   bool extra = formats && surf->format == res->layout.format &&
-                (tiled || (linear && util_format_get_blocksize(surf->format) == 4)) &&
-                agx_g15_extra_rt_format(surf->format);
+   /* sRGB targets hold encoded values in the tile (the fragment compiler
+    * encodes them), so they are stored like their linear formats. */
+   enum pipe_format format = util_format_linear(surf->format);
+   bool same = format == util_format_linear(res->layout.format);
+   /* GPU-tiled, or linear with RGBA8's 4 bytes per pixel (RGB10A2), since the
+    * linear stride check assumes 4. KWin's 10-bit scanout buffers are linear. */
+   bool format_ok =
+      same && agx_g15_color_format_ok(agx_device(surf->texture->screen), format) &&
+      (tiled || (linear && util_format_get_blocksize(format) == 4));
    /* Levels above 0 of a GPU-tiled texture (ASAHI_G15_MIPS, default 1): the end-of-
     * tile store addresses the level through its descriptor's level field and
     * the background loads it with lod = level, both over the whole tree. */
@@ -2282,7 +2295,7 @@ agx_g15_color_target_ok(const struct pipe_framebuffer_state *fb,
                 surf->first_layer, surf->last_layer,
                 linear ? ail_get_linear_stride_B(&res->layout, 0) : 0,
                 res->layout.size_B - res->layout.level_offsets_B[0],
-                rgba || bgra || extra, linear);
+                format_ok, linear);
    if (!ok && AGX_ENV("AGX_G15_TRACE_TARGET"))
       fprintf(stderr, "G15 colour target refused: %s/%s tiling %d comp %d "
               "linear %d fb %ux%u layers %u samples %u level %u\n",
@@ -3289,6 +3302,23 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
        (format == PIPE_FORMAT_A8B8G8R8_UNORM ||
         format == PIPE_FORMAT_A8R8G8B8_UNORM))
       return false;
+
+   if (agx_device(pscreen)->g15_graphics && (usage & PIPE_BIND_RENDER_TARGET) &&
+       !agx_g15_color_format_ok(agx_device(pscreen), format))
+      return false;
+
+   /* Nor sample from RGBX formats (integer, snorm, 16 and 32 bits) that cannot
+    * be drawn to: GL then stores RGB textures as RGBA, which can. */
+   if (agx_device(pscreen)->g15_graphics && target != PIPE_BUFFER &&
+       (usage & PIPE_BIND_SAMPLER_VIEW)) {
+      const struct util_format_description *desc = util_format_description(format);
+      if (desc->layout == UTIL_FORMAT_LAYOUT_PLAIN && desc->nr_channels == 4 &&
+          desc->channel[3].type == UTIL_FORMAT_TYPE_VOID &&
+          desc->channel[3].size >= 8 &&
+          desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
+          !agx_g15_color_format_ok(agx_device(pscreen), format))
+         return false;
+   }
 
    if (agx_apple9_direct_render_enabled(agx_device(pscreen))) {
       if (usage & PIPE_BIND_SHADER_IMAGE)
